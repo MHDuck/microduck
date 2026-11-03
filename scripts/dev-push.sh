@@ -2,6 +2,8 @@
 # Build the daemon on this laptop and install it on a board, without CI.
 #
 # Usage:  scripts/dev-push.sh [--docker] [--dry-run] [--bootstrap] [user@host]
+#         scripts/dev-push.sh --package-only  # signed bundle, no board connection
+# Release packaging: docs/robot/gitee-ota.md
 #         scripts/dev-push.sh --name duck-c51b       # find the board over Bluetooth
 #         DUCK_ROBOT=duck-c51b scripts/dev-push.sh
 #
@@ -29,7 +31,7 @@
 # **What it deliberately does not do** is anything a release does for provenance. The version
 # carries a timestamp, not a tag; the artifact is signed with the dev key, which a customer
 # robot refuses; nothing is published, so nobody else can install what you just ran. Cutting a
-# release is still a tag and `release.yml`.
+# release uses DUCK_RELEASE_VERSION and DUCK_CHANGELOG_FILE; see docs/robot/gitee-ota.md.
 #
 # The version is `<crate>-dev.local.<epoch>.g<sha7>`: a prerelease, so it sorts below the
 # release it precedes and can never look like an upgrade for the fleet, and unique per *push*
@@ -292,6 +294,11 @@ elif ! docker version >/dev/null 2>&1; then
     exit 1
 fi
 
+if [ -n "${DUCK_RELEASE_VERSION:-}" ] && [ -z "${DUCK_DEV_SECRET_KEY:-}" ]; then
+    echo "For a release, set DUCK_DEV_SECRET_KEY to the private key trusted by the target boards." >&2
+    exit 1
+fi
+
 if [ ! -f "$KEY" ]; then
     if [ -z "${DUCK_DEV_SECRET_KEY:-}" ] && [ ! -f "$HOME/.duck-keys/local.dev.pub" ]; then
         cargo run --locked -p xtask -- keygen --kind dev --name local --out "$HOME/.duck-keys"
@@ -339,7 +346,20 @@ SHA7="$(git rev-parse --short=7 --verify HEAD 2>/dev/null || printf uncommitted)
 # a member's manifest finds `version.workspace = true` and grepping the root finds a line that
 # is only the workspace version by convention.
 CRATE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "updater"))')"
-VERSION="${CRATE}-dev.local.$(date +%s).g${SHA7}"
+VERSION="${DUCK_RELEASE_VERSION:-${CRATE}-dev.local.$(date +%s).g${SHA7}}"
+
+# Release artifacts use the existing origin, and keep notes inside the signature.
+set --
+if [ -n "${DUCK_CHANGELOG_FILE:-}" ]; then
+    set -- --changelog-file "$DUCK_CHANGELOG_FILE"
+fi
+if [ -n "${DUCK_RELEASE_VERSION:-}" ]; then
+    case "$VERSION" in *[!0-9.]* ) echo "DUCK_RELEASE_VERSION must be a stable major.minor.patch version" >&2; exit 1 ;; esac
+    ORIGIN="$(git remote get-url origin)"
+    [ "$ORIGIN" = "https://gitee.com/moheng_robot/microduck_rust.git" ] || { echo "origin does not match deploy/updater-source.toml" >&2; exit 1; }
+    [ -n "${DUCK_CHANGELOG_FILE:-}" ] || { echo "DUCK_CHANGELOG_FILE is required for a release" >&2; exit 1; }
+    set -- "$@" --base-url "${ORIGIN%.git}/releases/download/daemon-v${VERSION}"
+fi
 
 rm -rf staged dist
 
@@ -412,18 +432,26 @@ cp "$BIN"/pet-features staged/
 # fitted runs it anyway and says so, which is cheaper than a special case.
 cp "$BIN"/tofd staged/
 
-# No `--base-url`: the manifest `LocalDir` reads names the artifact by bare filename, and
-# `package` leaves it bare when no base is given.
+# Dev builds use bare filenames; release builds above set a Gitee base URL.
+# Both also emit a signed local manifest for offline installation.
 #
 # `--zstd-level 1` rather than the shipping default of 19. This artifact is read once, by one
 # board, and thrown away; at 19 the compression alone is most of the wall-clock of this script,
 # which is the one thing it exists to keep short.
+for policy in policies/*.onnx; do
+    [ -f "$policy" ] || continue
+    set -- "$@" --include "$policy=$policy"
+done
+
 cargo run -p xtask -- package \
     --version "$VERSION" \
     --channel daemon \
     --bin-dir staged \
     --out dist \
     --revision "$SHA" \
+    "$@" \
+    --include "deploy/updater-source.toml=deploy/updater-source.toml" \
+    --include "pet-detect/models/pet_detect.onnx=models/pet_detect.onnx" \
     --zstd-level 1 \
     --include "updater/systemd/updaterd.service=systemd/updaterd.service" \
     --include "updater/systemd/sysusers.d/robot.conf=systemd/sysusers.d/robot.conf" \

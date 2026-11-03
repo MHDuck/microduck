@@ -212,12 +212,11 @@ impl AutoApply {
     }
 }
 
-/// Where artifacts come from. Per-component because the daemon lives on GitHub
-/// Releases and models on HF Hub (`docs/design/updater-design.md` §5.1).
+/// Gitee release attachments, or a local signed bundle for offline recovery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceConfig {
-    GithubReleases {
+    GiteeReleases {
         /// `ORG/REPO`.
         repo: String,
         /// Tag prefix identifying the channel, e.g. `daemon-v`.
@@ -239,18 +238,10 @@ pub enum SourceConfig {
         ///
         /// A third prefix rather than a flag on `tag_prefix`, for the reason the second one
         /// exists: the streams must not be confusable. A candidate is flagged as a prerelease
-        /// on GitHub precisely so `newest_version` cannot reach it, and giving that scan an
+        /// on Gitee precisely so `newest_version` cannot reach it, and giving that scan an
         /// "unless…" would put the fleet one config typo away from tracking candidates.
         #[serde(default = "default_staging_tag_prefix")]
         staging_tag_prefix: String,
-    },
-    HfHub {
-        /// `ORG/MODEL`.
-        repo: String,
-        /// Branch, tag, or commit. A moving branch means "latest".
-        revision: String,
-        #[serde(default = "default_manifest_asset")]
-        manifest_file: String,
     },
     /// A local directory. Not a production source — this is what makes the
     /// engine testable against the real code path with no network, and backs
@@ -347,6 +338,22 @@ impl Config {
             path: path.to_path_buf(),
             source: e,
         })?;
+        // Keep the operator's file intact: an older updater must still be able to
+        // start after rollback. Each signed release carries its own online source.
+        let source_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("deploy/updater-source.toml")));
+        let text = match source_path.filter(|p| p.is_file()) {
+            Some(source_path) => {
+                let source =
+                    std::fs::read_to_string(&source_path).map_err(|source| crate::Error::Io {
+                        path: source_path,
+                        source,
+                    })?;
+                with_release_source(&text, &source)?
+            }
+            None => text,
+        };
         let mut config = Self::from_toml(&text)?;
         // Absolute, because the self-test runs as a fresh process whose working directory is not
         // this one's.
@@ -383,6 +390,13 @@ impl Config {
         }
 
         for (name, component) in &self.components {
+            if let SourceConfig::GiteeReleases { repo, .. } = &component.source
+                && !crate::source::gitee::valid_repo(repo)
+            {
+                return bad(format!(
+                    "component {name}: Gitee repo must be owner/repository"
+                ));
+            }
             // A relative install_dir would resolve against the daemon's cwd,
             // which systemd does not guarantee.
             if !component.install_dir.is_absolute() {
@@ -435,9 +449,45 @@ impl Config {
     }
 }
 
+fn with_release_source(config: &str, release: &str) -> Result<String, crate::Error> {
+    let parse = |text: &str| {
+        toml::from_str::<toml::Value>(text).map_err(|e| crate::Error::Config(e.to_string()))
+    };
+    let mut document = parse(config)?;
+    let release = parse(release)?;
+    let source = release
+        .get("source")
+        .ok_or_else(|| crate::Error::Config("release source missing [source]".into()))?;
+    let _: SourceConfig = source
+        .clone()
+        .try_into()
+        .map_err(|e: toml::de::Error| crate::Error::Config(e.to_string()))?;
+    let daemon = document
+        .get_mut("component")
+        .and_then(|c| c.get_mut("daemon"))
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| crate::Error::Config("release source requires component.daemon".into()))?;
+    daemon.insert("source".into(), source.clone());
+    toml::to_string(&document).map_err(|e| crate::Error::Config(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_release_source_overrides_legacy_without_changing_settings() {
+        let shipped = include_str!("../../deploy/updater.toml");
+        let old = shipped.replace("gitee_releases", "github_releases");
+        let migrated =
+            with_release_source(&old, include_str!("../../deploy/updater-source.toml")).unwrap();
+        let config = Config::from_toml(&migrated).unwrap();
+        assert_eq!(config.auto_apply, AutoApply::Off);
+        assert_eq!(config.allow_users, vec!["btd"]);
+        assert!(matches!(&config.component("daemon").unwrap().source,
+            SourceConfig::GiteeReleases { repo, .. } if repo == "moheng_robot/microduck_rust"));
+        assert!(old.contains("github_releases"));
+    }
 
     /// The example config shipped in the repo must actually parse. Catches drift
     /// between docs and code.
@@ -474,9 +524,7 @@ mod tests {
             daemon.health
         );
 
-        // One component per model, each independently versioned (§5.5).
-        assert!(config.component("model-walk").is_ok());
-        assert!(config.component("model-jump").is_ok());
+        assert_eq!(config.components.len(), 1);
     }
 
     /// **Everything `on_apply` restarts must actually ship.**
@@ -504,20 +552,7 @@ mod tests {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("updater/ has a parent");
-        // Both workflows that build an artifact. A dev build missing `robotd` fails on the
-        // board in exactly the same way as a release missing it — `systemctl restart robotd`
-        // with no such unit — and a teammate hitting that would have no reason to suspect the
-        // packaging rather than their own branch.
-        //
-        // `_build-release.yml`, not `release.yml`: the packaging recipe lives in the reusable
-        // workflow that both the staging and the stable path call, and `release.yml` is now only the
-        // entry point choosing between them. The assertion below fails loudly on a file it cannot
-        // parse, which is what caught this rename rather than silently passing.
-        let workflows = [
-            ".github/workflows/_build-release.yml",
-            ".github/workflows/dev.yml",
-        ]
-        .map(|w| {
+        let workflows = ["scripts/dev-push.sh"].map(|w| {
             (
                 w,
                 std::fs::read_to_string(repo.join(w)).unwrap_or_else(|_| panic!("{w} must exist")),
@@ -549,7 +584,7 @@ mod tests {
             // then fails its own restart step.
             for (name, workflow) in &workflows {
                 assert!(
-                    workflow.contains(&format!("release/{unit} staged/")),
+                    workflow.contains(&format!("/{unit} staged/")),
                     "{name} does not copy the `{unit}` binary into the artifact"
                 );
                 assert!(
@@ -650,14 +685,14 @@ mod tests {
 
         // The stable channel, not staging. A robot on `daemon-staging-v` would install
         // every candidate build.
-        let SourceConfig::GithubReleases {
+        let SourceConfig::GiteeReleases {
             tag_prefix,
             staging_tag_prefix,
             ..
         } = &daemon.source
         else {
             panic!(
-                "the shipped daemon source must be github_releases, got {:?}",
+                "the shipped daemon source must be gitee_releases, got {:?}",
                 daemon.source
             );
         };
@@ -684,33 +719,20 @@ mod tests {
         );
     }
 
-    /// The placeholder in `deploy/updater.toml` must be recognisable as one.
-    ///
-    /// `scripts/install.sh` refuses to install a config still containing `ORG/`, so that a
-    /// robot cannot be provisioned pointing at a repository that does not exist — which
-    /// would install fine and then never find another update. This test exists so that
-    /// substituting the real repo does not silently break that guard by, say, leaving the
-    /// literal in a comment where the script would still match it.
     #[test]
-    fn installer_guard_and_shipped_config_agree_about_the_placeholder() {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
-        let config = std::fs::read_to_string(repo.join("deploy/updater.toml")).unwrap();
-        let script = std::fs::read_to_string(repo.join("scripts/install.sh"))
-            .expect("scripts/install.sh must exist");
-
-        let placeholder_present = config.contains("ORG/");
-        assert!(
-            script.contains("ORG/"),
-            "install.sh must keep checking for the placeholder while one can still appear"
-        );
-        if placeholder_present {
-            assert!(
-                config.contains("repo           = \"ORG/"),
-                "the placeholder should be the `repo` value, not stray text the guard would \
-                 also match"
-            );
+    fn shipped_and_release_sources_match_the_origin_repository() {
+        let config = Config::from_toml(include_str!("../../deploy/updater.toml")).unwrap();
+        let migrated = with_release_source(
+            include_str!("../../deploy/updater.toml"),
+            include_str!("../../deploy/updater-source.toml"),
+        )
+        .unwrap();
+        let migrated = Config::from_toml(&migrated).unwrap();
+        for cfg in [&config, &migrated] {
+            assert!(matches!(&cfg.component("daemon").unwrap().source,
+                SourceConfig::GiteeReleases { repo, tag_prefix, .. }
+                if repo == "moheng_robot/microduck_rust" && tag_prefix == "daemon-v"));
+            assert_eq!(cfg.auto_apply, AutoApply::Off);
         }
     }
 

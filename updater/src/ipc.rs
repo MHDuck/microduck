@@ -637,6 +637,7 @@ impl Server {
             | Call::RobotRelax
             | Call::RobotDo(_)
             | Call::RobotSound(_)
+            | Call::RobotAudio(_)
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
             | Call::RobotTheremin(_)

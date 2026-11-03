@@ -214,7 +214,7 @@ fn permits(call: &proto::Call) -> bool {
         // The theremin sits here rather than with motor control even though it moves the
         // mouth, because what it is is a sound: the mouth is following the note. Same
         // refusal either way, and the same reason to lift it — an app that can play the duck.
-        RobotSound(_) | RobotTheremin(_) | RobotChorale(_) => false,
+        RobotSound(_) | RobotAudio(_) | RobotTheremin(_) | RobotChorale(_) => false,
 
         // The chorale's own namespace is between `btd` and `robotd` — it is how this daemon is told
         // what to advertise and how it reports what it heard. Not a client surface at all, so a

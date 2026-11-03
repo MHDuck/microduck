@@ -2629,10 +2629,7 @@ fn describe_source(source: &crate::config::SourceConfig, from_dir: Option<&Path>
         );
     }
     match source {
-        SourceConfig::GithubReleases { repo, .. } => format!("github.com/{repo}"),
-        SourceConfig::HfHub { repo, revision, .. } => {
-            format!("huggingface.co/{repo} at {revision}")
-        }
+        SourceConfig::GiteeReleases { repo, .. } => format!("gitee.com/{repo}"),
         SourceConfig::LocalDir { path } => path.display().to_string(),
     }
 }

@@ -943,6 +943,9 @@ rsh "command -v robotctl >/dev/null 2>&1" \
     || die "robotctl is not installed or the board is unreachable; provisioning completion could not be verified"
 rsh "systemctl cat servo-web.service >/dev/null" \
     || die "servo-web.service is missing; check the installation output before the reboot"
+say "restricting robot-wifi to 2.4 GHz for the Radxa Zero 3W antenna"
+ssh -t -o StrictHostKeyChecking=accept-new "$HOST" \
+    "sudo nmcli connection modify robot-wifi 802-11-wireless.band bg"
 say "installing this checkout's robotd, mediad, padd, configuration, models and control scripts"
 XH_BIN_DIR="$_root/staged" sh "$_root/xh_push.sh" "$HOST"
 say "installing speech dependencies and verifying the model on the board"

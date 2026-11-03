@@ -74,7 +74,7 @@ install_dir   = "{install}"
 keep_previous = 1
 
 [component.daemon.source]
-type       = "github_releases"
+type       = "gitee_releases"
 repo       = "ORG/robot-daemon"
 tag_prefix = "daemon-v"
 
@@ -106,7 +106,7 @@ timeout = "2s"
     fn point_config_at_published(&self) {
         let text = std::fs::read_to_string(self.config_path()).unwrap();
         let rewritten = text.replace(
-            r#"type       = "github_releases"
+            r#"type       = "gitee_releases"
 repo       = "ORG/robot-daemon"
 tag_prefix = "daemon-v""#,
             &format!(

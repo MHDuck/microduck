@@ -63,7 +63,7 @@ fn permits(call: &proto::Call) -> bool {
         RobotMove(_) | RobotHead(_) | RobotLook(_) | RobotPose(_) | RobotMouth(_) => true,
         // The theremin rides with the sounds: it is one, and a browser that can quack a duck
         // may pick its instrument up too.
-        RobotDo(_) | RobotSound(_) | RobotTheremin(_) => true,
+        RobotDo(_) | RobotSound(_) | RobotAudio(_) | RobotTheremin(_) => true,
 
         // The chorale is between robots, over BLE — a browser is neither in the room nor a duck.
         // Its daemon-to-daemon plumbing has even less business on a WebRTC channel.

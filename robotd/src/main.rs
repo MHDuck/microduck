@@ -28,6 +28,7 @@ mod params;
 mod soc;
 mod sound;
 mod speech;
+mod audio;
 mod theremin;
 mod torque;
 
@@ -420,6 +421,7 @@ struct RobotState {
     /// accepting it into silence. Read once at startup, like the policies: the postinstall
     /// renders the bank and restarts robotd, so a bank cannot appear under a running one.
     has_voice: bool,
+    audio: audio::Audio,
     speech: speech::Speech,
     joints: joints::Joints,
     /// Whether a theremin can be picked up: the params allow one, and the depth stream is
@@ -484,6 +486,7 @@ impl RobotState {
             bus_error: ArcSwapOption::empty(),
             policies: ArcSwap::from_pointee(PolicyNames::of(&params.resolved_policy())),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
+            audio: audio::Audio::default(),
             speech: speech::Speech::new(PathBuf::from("/home/radxa/microduck-speech/current")),
             joints: joints::Joints::default(),
             theremin_ready: AtomicBool::new(false),
@@ -1578,6 +1581,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     // sends a mouth edge, and only the beak servo is powered.
     let mut last_mouth_generation = 0u64;
     let mut mouth_only_torqued = false;
+    let mut last_mouth_written = Instant::now();
     // A mode switch in flight: the mode to end up in, once the robot is home. `None` the rest of
     // the time, which is nearly always.
     let mut mode_change: Option<Mode> = None;
@@ -1783,6 +1787,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // know where the joints have moved to.
         let sensors = coast.sample(fresh);
 
+        if state.audio.take_cancelled()
+            && let Some(voice) = voice.as_mut()
+        {
+            voice.cancel_app();
+            state.audio.publish(voice.status(state.has_voice));
+        }
+
         // This branch owns the bus until its selected joints are confirmed off. No normal
         // policy, HOME ramp or independent mouth writer runs during a debug lease.
         if state.joints.prepare(
@@ -1830,9 +1841,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             if let Some(ensemble) = chorale.as_mut() {
                 ensemble.set_active(false, tick_start, None);
             }
+            state.audio.take();
             if let Some(voice) = voice.as_mut() {
                 voice.theremin_stop();
                 voice.sing_stop();
+                voice.cancel_app();
+                state.audio.publish(voice.status(state.has_voice));
             }
             chorale_mouth = 0.0;
             chorale_head = [0.0; 4];
@@ -2294,6 +2308,11 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
         }
 
+        if voice.is_none() {
+            state.audio.take();
+            state.audio.publish(audio::Status::default());
+        }
+
         // Sounds: the wheee hold as a level, then the one-shot tags queued by clients. In
         // that order, because the ride owns the PCM while it lasts — the one-shots have to
         // see the ride this tick started (they wait) or the release this tick did (they
@@ -2310,6 +2329,36 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             for tag in intents.take_sounds() {
                 voice.play(tag.as_str(), false);
             }
+
+            if let Some((request, mouth_generation)) = state.audio.take() {
+                match request.op {
+                    proto::AudioOp::Stop => {
+                        voice.stop();
+                        intents.request_sound(proto::SoundParams {
+                            tag: proto::SoundTag::Wheee,
+                            hold: Some(false),
+                        });
+                    }
+                    proto::AudioOp::Play => {
+                        // Recheck on the owner thread: conditions can change after the RPC reply.
+                        if powered_off
+                            || shutdown_sit.is_some()
+                            || protection.is_some()
+                            || state.speech.enabled()
+                        {
+                            voice.refuse_app("状态已变化，已取消排队的音频播放");
+                        } else if let Some(tag) = request.tag {
+                            voice.play_app(tag.as_str(), request.mouth, mouth_generation);
+                        }
+                    }
+                    proto::AudioOp::Status => {}
+                }
+            }
+            if powered_off || shutdown_sit.is_some() || protection.is_some() {
+                voice.cancel_app();
+            }
+            voice.poll();
+            state.audio.publish(voice.status(state.has_voice));
 
             // Petting: coo, exactly when the prototype coos — not fallen, no scripted move
             // in flight. The verdict is used bare here (not the armed fall gate): this is a
@@ -3001,13 +3050,28 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // The mouth is not part of any policy. With the body up it travels in the normal target
         // set. With the body limp, a fresh edge powers and commands the beak alone: standalone
         // speech must never enable a walking policy or energise the other fourteen joints.
+        if (state.audio.take_cancelled() || powered_off || shutdown_sit.is_some())
+            && let Some(voice) = voice.as_mut()
+        {
+            voice.cancel_app();
+            state.audio.publish(voice.status(state.has_voice));
+        }
         if theremin_state.is_none() && chorale_state.is_none() {
-            let mouth = duck_control::model::mouth_target(snapshot.mouth);
+            let mouth_snapshot = intents.snapshot();
+            let cue = voice
+                .as_mut()
+                .and_then(|v| v.mouth_cue(mouth_snapshot.mouth_generation));
+            let mouth =
+                duck_control::model::mouth_target(cue.map_or(mouth_snapshot.mouth, |c| c.0));
             if bringup == Bringup::Limp {
-                if snapshot.mouth_generation != last_mouth_generation {
+                if mouth_snapshot.mouth_generation != last_mouth_generation
+                    || cue.is_some_and(|c| c.1)
+                {
                     let result = if mouth_only_torqued {
                         safety.write_joint(duck_control::model::MOUTH_INDEX, mouth)
                     } else {
+                        // A failed response does not prove the torque-on write missed hardware.
+                        mouth_only_torqued = true;
                         safety
                             .set_joint_torque(duck_control::model::MOUTH_INDEX, true)
                             .and_then(|_| {
@@ -3015,11 +3079,30 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                             })
                     };
                     match result {
-                        Ok(()) => mouth_only_torqued = true,
-                        Err(e) => tracing::warn!(error = %e, "isolated mouth write failed"),
+                        Ok(()) => {
+                            mouth_only_torqued = true;
+                            last_mouth_written = tick_start;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "isolated mouth write failed; releasing beak");
+                            if let Some(voice) = voice.as_mut() {
+                                voice.refuse_app("嘴部写入失败，已停止联动");
+                                voice.clear_mouth();
+                                state.audio.publish(voice.status(state.has_voice));
+                            }
+                            last_mouth_written = tick_start - MOUTH_ONLY_RELEASE;
+                            if safety
+                                .set_joint_torque(duck_control::model::MOUTH_INDEX, false)
+                                .is_ok()
+                            {
+                                mouth_only_torqued = false;
+                            }
+                        }
                     }
-                    last_mouth_generation = snapshot.mouth_generation;
-                } else if mouth_only_torqued && snapshot.mouth_age >= MOUTH_ONLY_RELEASE {
+                    last_mouth_generation = mouth_snapshot.mouth_generation;
+                } else if mouth_only_torqued
+                    && tick_start.duration_since(last_mouth_written) >= MOUTH_ONLY_RELEASE
+                {
                     match safety.set_joint_torque(duck_control::model::MOUTH_INDEX, false) {
                         Ok(()) => mouth_only_torqued = false,
                         Err(e) => tracing::warn!(error = %e, "cannot release isolated mouth"),
@@ -3027,7 +3110,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 }
             } else {
                 targets[duck_control::model::MOUTH_INDEX] = mouth;
-                last_mouth_generation = snapshot.mouth_generation;
+                last_mouth_generation = mouth_snapshot.mouth_generation;
                 mouth_only_torqued = false;
             }
         }
@@ -3611,6 +3694,27 @@ fn dispatch(
             ),
         );
     }
+    if let proto::Call::RobotAudio(params) = call {
+        return proto::Response::ok(
+            Some(id),
+            &state.audio.request(
+                params,
+                state.has_voice,
+                || {
+                    if state.joints.active() {
+                        Some("请先结束舵机调试会话")
+                    } else if state.speech.enabled() {
+                        Some("请先关闭板载语音控制，再播放声音")
+                    } else if state.protection_latched.load(Ordering::Relaxed) {
+                        Some("保护状态下禁止音频联动")
+                    } else {
+                        None
+                    }
+                },
+                intents.snapshot().mouth_generation,
+            ),
+        );
+    }
     if state.joints.blocks(call) {
         return proto::Response::ok(
             Some(id),
@@ -3622,6 +3726,7 @@ fn dispatch(
         proto::Call::RobotStop | proto::Call::RobotRelax | proto::Call::RobotShutdown
     ) {
         state.joints.cancel();
+        state.audio.cancel();
     }
     if matches!(
         call,
@@ -3638,7 +3743,17 @@ fn dispatch(
     }
     match call {
         proto::Call::RobotSpeech(p) => {
-            proto::Response::ok(Some(id), &state.speech.request(p.enabled))
+            if p.enabled == Some(true) {
+                match state.audio.while_idle(|| state.speech.request(p.enabled)) {
+                    Some(status) => proto::Response::ok(Some(id), &status),
+                    None => proto::Response::ok(
+                        Some(id),
+                        &proto::IntentResult::refused("请先停止音频播放，再开启板载语音控制"),
+                    ),
+                }
+            } else {
+                proto::Response::ok(Some(id), &state.speech.request(p.enabled))
+            }
         }
         proto::Call::RobotVision(p) => proto::Response::ok(Some(id), &speech::vision(p.enabled)),
         proto::Call::RobotMove(_)
@@ -6128,5 +6243,151 @@ mod tests {
         // Neither other state ramps anything.
         assert!(Bringup::Limp.homing_target(since).is_none());
         assert!(Bringup::Ready.homing_target(since).is_none());
+    }
+    #[test]
+    fn audio_status_does_not_move_and_stop_relax_shutdown_cancel_queued_play() {
+        for call in [
+            proto::Call::RobotStop,
+            proto::Call::RobotRelax,
+            proto::Call::RobotShutdown,
+        ] {
+            let mut s = state();
+            s.has_voice = true;
+            let intents = Intents::new();
+            let id = || proto::Id::Number(1);
+            let status = dispatch(
+                &s,
+                &intents,
+                id(),
+                &proto::Call::RobotAudio(proto::AudioParams::default()),
+            );
+            assert_eq!(status.result.unwrap()["state"], "idle");
+            assert!(s.audio.take().is_none());
+            assert_eq!(intents.snapshot().mouth_generation, 0);
+            dispatch(
+                &s,
+                &intents,
+                id(),
+                &proto::Call::RobotAudio(proto::AudioParams {
+                    op: proto::AudioOp::Play,
+                    tag: Some(proto::SoundTag::Greet),
+                    mouth: true,
+                }),
+            );
+            assert!(s.audio.busy());
+            let speech = dispatch(
+                &s,
+                &intents,
+                id(),
+                &proto::Call::RobotSpeech(proto::FeatureParams {
+                    enabled: Some(true),
+                }),
+            );
+            assert_eq!(speech.result.unwrap()["accepted"], false);
+            dispatch(&s, &intents, id(), &call);
+            assert!(s.audio.take().is_none());
+            assert!(s.audio.take_cancelled());
+            assert_eq!(intents.snapshot().mouth_generation, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_audio_stop_is_completed_without_blocking_speech() {
+        let mut io = FakeIo::at(DEFAULT_POSITION).frozen();
+        let mut imu = FakeImu::new();
+        let s = Arc::new(state());
+        let intents = Arc::new(Intents::new());
+        dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotAudio(proto::AudioParams {
+                op: proto::AudioOp::Stop,
+                ..proto::AudioParams::default()
+            }),
+        );
+        let state = Arc::clone(&s);
+        let watcher = tokio::spawn(async move {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            state.shutdown.store(true, Ordering::Relaxed);
+        });
+        control_loop_probe_with(
+            &mut io,
+            &mut imu,
+            Arc::clone(&s),
+            intents,
+            Duration::from_millis(2),
+        )
+        .await;
+        watcher.await.unwrap();
+        assert!(!s.audio.busy());
+        assert!(s.audio.take().is_none());
+        assert!(io.last_joint_written.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_isolated_mouth_write_retries_torque_release_without_touching_body() {
+        struct FaultIo {
+            io: FakeIo,
+            releases: usize,
+        }
+        impl RobotIo for FaultIo {
+            fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+                self.io.read()
+            }
+            fn write(&mut self, t: &duck_control::JointTargets) -> duck_control::io::Result<()> {
+                self.io.write(t)
+            }
+            fn write_joint(&mut self, _: usize, _: f64) -> duck_control::io::Result<()> {
+                Err(duck_control::io::IoError::Simulated)
+            }
+            fn set_joint_torque(&mut self, joint: usize, on: bool) -> duck_control::io::Result<()> {
+                assert_eq!(joint, duck_control::model::MOUTH_INDEX);
+                if !on {
+                    self.releases += 1;
+                    if self.releases == 1 {
+                        return Err(duck_control::io::IoError::Simulated);
+                    }
+                }
+                self.io.set_joint_torque(joint, on)
+            }
+            fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+                self.io.set_torque(on)
+            }
+            fn set_gain(&mut self, gain: u16) -> duck_control::io::Result<()> {
+                self.io.set_gain(gain)
+            }
+            fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+                self.io.slow_sensors()
+            }
+        }
+        let mut io = FaultIo {
+            io: FakeIo::at(DEFAULT_POSITION).frozen(),
+            releases: 0,
+        };
+        let mut imu = FakeImu::new();
+        let s = Arc::new(state());
+        let intents = Arc::new(Intents::new());
+        intents.set_mouth(0.6);
+        let state = Arc::clone(&s);
+        let watcher = tokio::spawn(async move {
+            while state.ticks.load(Ordering::Relaxed) < 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            state.shutdown.store(true, Ordering::Relaxed);
+        });
+        control_loop_probe_with(&mut io, &mut imu, s, intents, Duration::from_millis(2)).await;
+        watcher.await.unwrap();
+        assert!(io.releases >= 2, "failed unload must be retried");
+        assert_eq!(
+            io.io.last_joint_torque,
+            Some((duck_control::model::MOUTH_INDEX, false))
+        );
+        assert!(
+            io.io.last_written.is_none(),
+            "mouth failure must not write body targets"
+        );
     }
 }

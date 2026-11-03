@@ -110,7 +110,7 @@ enum Command {
     Install {
         /// Install from a local directory instead of the configured source.
         ///
-        /// Omit it on a robot with a network: the configured `github_releases` source
+        /// Omit it on a robot with a network: the configured `gitee_releases` source
         /// resolves `latest` itself, which is what the one-line installer relies on —
         /// otherwise it would have to parse a signed manifest in shell to learn the
         /// version and the artifact URL.

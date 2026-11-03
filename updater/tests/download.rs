@@ -308,7 +308,7 @@ async fn get_bytes_reads_small_resources() {
 }
 
 #[tokio::test]
-async fn get_bytes_maps_403_to_a_token_hint() {
+async fn get_bytes_maps_403_to_a_public_repository_hint() {
     let (addr, _counters) = serve().await;
     let err = http::get_bytes(
         &http::client().unwrap(),
@@ -318,5 +318,8 @@ async fn get_bytes_maps_403_to_a_token_hint() {
     .await
     .unwrap_err();
 
-    assert!(err.to_string().contains("GITHUB_TOKEN"), "{err}");
+    assert!(
+        err.to_string().contains("repository must be public"),
+        "{err}"
+    );
 }

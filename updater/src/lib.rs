@@ -136,7 +136,7 @@ pub enum Error {
          not finished uploading them — publishing a release creates it before that build \
          starts, so the first few minutes of every release look like this and nothing is wrong \
          with it. The release page lists the assets as they land:\n  \
-         https://github.com/{repo}/releases/tag/{tag}\nRun the same command again once they \
+         https://gitee.com/{repo}/releases/tag/{tag}\nRun the same command again once they \
          are there."
     )]
     ReleaseNotReady { repo: String, tag: String },

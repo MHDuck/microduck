@@ -27,6 +27,7 @@
 //! goodbye peck right before power-off, when there is no tick left to miss — and that one is
 //! bounded, because a wedged PCM must not be able to hold up the power-off.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use sounds::{Personality, Stream};
 
+use crate::audio::{Envelope, Status};
 use crate::intents::WheeeHold;
 
 /// How long the blocking goodbye peck may hold up the power-off. The longest bank sound is
@@ -194,10 +196,18 @@ pub struct Sound {
     /// theremin and the rendered wavs are the same duck. `None` until first asked for;
     /// `Some(None)` once it has been asked for and there is no seed to be had.
     personality: Option<Option<Personality>>,
+    envelopes: HashMap<PathBuf, Envelope>,
+    envelope: Option<(Envelope, Instant)>,
+    mouth_owner: Option<u64>,
+    close_pending: bool,
+    current_tag: Option<String>,
+    playback_error: Option<String>,
+    app_deadline: Option<Instant>,
 }
 
 impl Sound {
     pub fn new(bank: PathBuf, device: String) -> Self {
+        let envelopes = cache_envelopes(&bank);
         Self {
             bank,
             device,
@@ -208,6 +218,13 @@ impl Sound {
             live: None,
             singing: None,
             personality: None,
+            envelopes,
+            envelope: None,
+            mouth_owner: None,
+            close_pending: false,
+            current_tag: None,
+            playback_error: None,
+            app_deadline: None,
         }
     }
 
@@ -234,6 +251,9 @@ impl Sound {
     /// Stop whatever is on the PCM, now. The ride's abrupt exit, and what every one-shot
     /// does to its predecessor.
     fn stop_child(&mut self) {
+        self.close_pending |= self.envelope.take().is_some();
+        self.current_tag = None;
+        self.app_deadline = None;
         self.wheee_held.store(false, Ordering::Relaxed);
         // A theremin writer blocked in `write_all` on a pipe whose reader is about to die
         // needs telling as well: clearing this is what gets it out of its loop, and the
@@ -302,18 +322,149 @@ impl Sound {
             }
             return;
         };
+        self.start_file(tag, &wav, blocking, None);
+    }
+
+    fn start_file(&mut self, tag: &str, wav: &Path, blocking: bool, envelope: Option<Envelope>) {
+        self.playback_error = None;
         let child = Command::new("aplay")
             .args(["-q", "-D", &self.device])
-            .arg(&wav)
+            .arg(wav)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
         match child {
             Ok(mut c) if blocking => wait_bounded(&mut c, BLOCKING_PLAY_MAX),
-            Ok(c) => self.child = Some(c),
-            Err(e) => tracing::debug!(error = %e, tag, "aplay failed"),
+            Ok(c) => {
+                self.child = Some(c);
+                self.current_tag = Some(tag.into());
+                self.envelope = envelope.map(|e| (e, Instant::now()));
+            }
+            Err(e) => {
+                self.playback_error = Some(format!("无法启动扬声器播放：{e}"));
+                tracing::debug!(error = %e, tag, "aplay failed");
+            }
         }
+    }
+
+    /// Explicit APP one-shot: unlike the gamepad's held wheee, every tag ends by itself.
+    pub fn play_app(&mut self, tag: &str, mouth: bool, generation: u64) {
+        self.stop_child();
+        self.playback_error = None;
+        let Some(wav) = self.pick(tag) else {
+            self.playback_error = Some(format!("声音库中没有 {tag}"));
+            return;
+        };
+        let envelope = if mouth {
+            match self.envelopes.get(&wav) {
+                Some(envelope) => Some(envelope.clone()),
+                None => {
+                    self.playback_error =
+                        Some("音频不是有效的单声道16位PCM，无法进行嘴部联动".into());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let duration = self
+            .envelopes
+            .get(&wav)
+            .map_or(Duration::from_secs(120), Envelope::duration);
+        self.start_file(tag, &wav, false, envelope);
+        if self.child.is_some() {
+            self.app_deadline = Some(Instant::now() + duration + Duration::from_secs(2));
+        }
+        if self.envelope.is_some() {
+            self.mouth_owner = Some(generation);
+            self.close_pending = false;
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_child();
+        self.playback_error = None;
+    }
+
+    pub fn cancel_app(&mut self) {
+        if self.app_deadline.is_some() {
+            self.stop_child();
+        }
+        self.clear_mouth();
+    }
+
+    pub fn clear_mouth(&mut self) {
+        self.mouth_owner = None;
+        self.envelope = None;
+        self.close_pending = false;
+    }
+
+    pub fn refuse_app(&mut self, reason: &str) {
+        self.stop_child();
+        self.playback_error = Some(reason.into());
+    }
+
+    /// Observe the child, including failed device opens; never pretend spawn means playback.
+    pub fn poll(&mut self) {
+        if self
+            .app_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.stop_child();
+            self.playback_error = Some("音频播放超时，已停止扬声器和嘴部联动".into());
+            return;
+        }
+        if let Some(result) = self.child.as_mut().map(|child| child.try_wait()) {
+            match result {
+                Ok(None) => {}
+                done => {
+                    self.playback_error = match done {
+                        Ok(Some(status)) if status.success() => None,
+                        Ok(Some(_)) => Some("扬声器播放失败，请检查音频设备是否被占用".into()),
+                        Err(e) => Some(format!("无法读取播放状态：{e}")),
+                        _ => None,
+                    };
+                    self.stop_child();
+                }
+            }
+        }
+    }
+
+    pub fn status(&self, available: bool) -> Status {
+        Status {
+            available,
+            playing: self.current_tag.clone(),
+            mouth: self.envelope.is_some(),
+            state: if self.playback_error.is_some() {
+                "error"
+            } else if self.current_tag.is_some() {
+                "playing"
+            } else {
+                "idle"
+            },
+            reason: self.playback_error.clone(),
+            ..Status::default()
+        }
+    }
+
+    /// A manual mouth command takes ownership immediately on the next IO tick.
+    /// The final zero remains the body-up target, but refreshes isolated torque only once.
+    pub fn mouth_cue(&mut self, manual_generation: u64) -> Option<(f64, bool)> {
+        if self.mouth_owner != Some(manual_generation) {
+            self.mouth_owner = None;
+            self.envelope = None;
+            self.close_pending = false;
+            return None;
+        }
+        if let Some((envelope, started)) = &self.envelope {
+            if started.elapsed() < envelope.duration() {
+                return Some((envelope.at(started.elapsed()), true));
+            }
+            self.envelope = None;
+            self.close_pending = true;
+        }
+        Some((0.0, std::mem::take(&mut self.close_pending)))
     }
 
     /// Take the PCM for a live theremin, if this robot has a voice to play it in.
@@ -820,6 +971,12 @@ impl Sound {
     }
 }
 
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+
 /// Wait for a child, but not forever. The goodbye peck runs with `poweroff()` on the next
 /// line: if the PCM wedges — it is single-client, and the ride this just killed does not
 /// release the device synchronously — an unbounded `wait()` leaves the robot powered on with
@@ -845,27 +1002,77 @@ fn wait_bounded(child: &mut Child, timeout: Duration) {
 /// Read a PCM wav: (sample_rate, raw S16LE payload). A minimal RIFF chunk walk — enough for
 /// the mono 16-bit files the voice bank contains.
 fn read_wav_pcm(path: &Path) -> Option<(u32, Vec<u8>)> {
+    if std::fs::metadata(path).ok()?.len() > 8 * 1024 * 1024 {
+        return None;
+    }
     let b = std::fs::read(path).ok()?;
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return None;
     }
-    let mut rate = 0u32;
+    let end = (u32::from_le_bytes(b[4..8].try_into().ok()?) as usize).checked_add(8)?;
+    if end != b.len() {
+        return None;
+    }
+    let mut rate = None;
+    let mut data = None;
     let mut pos = 12usize;
-    while pos + 8 <= b.len() {
-        let sz = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().ok()?) as usize;
+    while pos.checked_add(8)? <= end {
+        let size = u32::from_le_bytes(b[pos + 4..pos + 8].try_into().ok()?) as usize;
         let body = pos + 8;
+        let next = body.checked_add(size)?;
+        if next > end {
+            return None;
+        }
         match &b[pos..pos + 4] {
-            b"fmt " if body + 8 <= b.len() => {
-                rate = u32::from_le_bytes(b[body + 4..body + 8].try_into().ok()?);
+            b"fmt " => {
+                if size < 16 {
+                    return None;
+                }
+                let u16_at = |at| u16::from_le_bytes([b[body + at], b[body + at + 1]]);
+                let hz = u32::from_le_bytes(b[body + 4..body + 8].try_into().ok()?);
+                let bytes_per_s = u32::from_le_bytes(b[body + 8..body + 12].try_into().ok()?);
+                if u16_at(0) != 1
+                    || u16_at(2) != 1
+                    || u16_at(12) != 2
+                    || u16_at(14) != 16
+                    || !(8000..=192000).contains(&hz)
+                    || bytes_per_s != hz * 2
+                {
+                    return None;
+                }
+                rate = Some(hz);
             }
-            b"data" if rate > 0 => {
-                return Some((rate, b[body..(body + sz).min(b.len())].to_vec()));
+            b"data" => {
+                if size == 0 || size % 2 != 0 {
+                    return None;
+                }
+                data = Some(b[body..next].to_vec());
             }
             _ => {}
         }
-        pos = body + sz + (sz & 1);
+        pos = next.checked_add(size & 1)?;
     }
-    None
+    Some((rate?, data?))
+}
+
+fn cache_envelopes(bank: &Path) -> HashMap<PathBuf, Envelope> {
+    let mut result = HashMap::new();
+    for tag in [
+        "alarm", "greet", "inquire", "peck", "chirp", "coo", "laugh", "wheee",
+    ] {
+        let Ok(files) = std::fs::read_dir(bank.join(tag)) else {
+            continue;
+        };
+        for file in files.filter_map(Result::ok).take(256) {
+            let path = file.path();
+            if path.extension().is_some_and(|ext| ext == "wav")
+                && let Some((rate, pcm)) = read_wav_pcm(&path)
+            {
+                result.insert(path, Envelope::from_pcm(rate, &pcm));
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -943,5 +1150,67 @@ mod tests {
         assert_eq!(sound.ride, Ride::Off);
         assert!(!sound.wheee_held.load(Ordering::Relaxed));
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn linked_envelope_closes_once_and_manual_mouth_takes_over() {
+        let mut sound = Sound::new(PathBuf::from("/nonexistent/bank"), "null".into());
+        assert_eq!(sound.mouth_cue(0), None, "pure sound has no beak command");
+        let pcm = [12000i16; 2400]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let envelope = Envelope::from_pcm(24000, &pcm);
+        sound.mouth_owner = Some(3);
+        sound.envelope = Some((envelope.clone(), Instant::now()));
+        assert!(sound.mouth_cue(3).unwrap().0 > 0.5);
+        assert_eq!(sound.mouth_cue(4), None, "manual mouth wins over audio");
+        assert!(sound.envelope.is_none());
+        sound.mouth_owner = Some(4);
+        sound.envelope = Some((envelope, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(sound.mouth_cue(4), Some((0.0, true)));
+        assert_eq!(
+            sound.mouth_cue(4),
+            Some((0.0, false)),
+            "do not renew torque after PCM ends"
+        );
+        sound.clear_mouth();
+        assert_eq!(
+            sound.mouth_cue(4),
+            None,
+            "relax must not write a closing target"
+        );
+    }
+
+    #[test]
+    fn stop_finishes_only_an_owned_link_and_timeout_is_bounded() {
+        let mut sound = Sound::new(PathBuf::from("/nonexistent/bank"), "null".into());
+        sound.stop();
+        assert_eq!(sound.mouth_cue(0), None);
+        let envelope = Envelope::from_pcm(24000, &[0; 480]);
+        sound.mouth_owner = Some(2);
+        sound.envelope = Some((envelope, Instant::now()));
+        sound.app_deadline = Some(Instant::now() - Duration::from_secs(1));
+        sound.current_tag = Some("greet".into());
+        sound.poll();
+        assert_eq!(sound.status(true).state, "error");
+        assert_eq!(sound.status(true).playing, None);
+        assert_eq!(sound.mouth_cue(2), Some((0.0, true)));
+        assert_eq!(sound.mouth_cue(2), Some((0.0, false)));
+    }
+
+    #[test]
+    fn pcm_reader_rejects_stereo_wrong_depth_and_truncated_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sound.wav");
+        sounds::to_wav(&[0.2; 480], &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for (index, value) in [(22, 2), (34, 8)] {
+            let mut bytes = original.clone();
+            bytes[index] = value;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_wav_pcm(&path).is_none());
+        }
+        std::fs::write(&path, &original[..original.len() - 1]).unwrap();
+        assert!(read_wav_pcm(&path).is_none());
     }
 }

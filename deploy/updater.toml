@@ -84,10 +84,12 @@ keep_previous = 1
 # change that ships 1.0.0.
 # golden = "1.0.0"
 
-# Local signed releases; install.sh sets the actual payload directory.
+# Release repository resolved from this checkout's origin. Offline apply --from remains available.
 [component.daemon.source]
-type = "local_dir"
-path = "/var/lib/robot/provision-local/dist"
+type = "gitee_releases"
+repo = "moheng_robot/microduck_rust"
+tag_prefix = "daemon-v"
+manifest_asset = "manifest.json"
 
 # `updaterd` restarts neither itself nor `btd`, both of which ship in this same artifact:
 # restarting itself would kill the executor mid-update, and restarting `btd` would drop

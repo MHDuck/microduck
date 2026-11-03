@@ -1,6 +1,6 @@
 //! Where artifacts come from.
 //!
-//! One trait, three backends: GitHub Releases (daemon), HF Hub (models), and a
+//! One trait, two backends: Gitee Releases and a
 //! local directory. The local backend is not a toy — it is how the engine gets
 //! tested against its real code path with no network
 //! (`docs/design/updater-design.md` §16.1).
@@ -11,13 +11,11 @@ use crate::Error;
 use crate::config::SourceConfig;
 use crate::manifest::Manifest;
 
-pub(crate) mod github;
-mod hf_hub;
+pub(crate) mod gitee;
 pub mod http;
 mod local;
 
-pub use github::GithubReleases;
-pub use hf_hub::HfHub;
+pub use gitee::GiteeReleases;
 pub use local::LocalDir;
 
 /// Reports download progress as `(bytes_so_far, total_if_known)`.
@@ -49,7 +47,7 @@ pub trait Source: Send + Sync {
     async fn manifest_at_ref(&self, git_ref: &str) -> Result<SignedBytes<Manifest>, Error> {
         Err(Error::Incompatible(format!(
             "this source cannot resolve the ref {git_ref:?}; \
-             only a github_releases source publishes per-branch builds"
+             only a gitee_releases source publishes per-branch builds"
         )))
     }
 
@@ -60,7 +58,7 @@ pub trait Source: Send + Sync {
     async fn staging_manifest(&self) -> Result<SignedBytes<Manifest>, Error> {
         Err(Error::Incompatible(
             "this source has no staging channel; \
-             only a github_releases source publishes release candidates"
+             only a gitee_releases source publishes release candidates"
                 .to_owned(),
         ))
     }
@@ -109,27 +107,18 @@ pub struct FetchedArtifact {
 /// Build a source from config.
 pub fn from_config(config: &SourceConfig) -> Box<dyn Source> {
     match config {
-        SourceConfig::GithubReleases {
+        SourceConfig::GiteeReleases {
             repo,
             tag_prefix,
             manifest_asset,
             ref_tag_prefix,
             staging_tag_prefix,
-        } => Box::new(GithubReleases::new(
+        } => Box::new(GiteeReleases::new(
             repo.clone(),
             tag_prefix.clone(),
             manifest_asset.clone(),
             ref_tag_prefix.clone(),
             staging_tag_prefix.clone(),
-        )),
-        SourceConfig::HfHub {
-            repo,
-            revision,
-            manifest_file,
-        } => Box::new(HfHub::new(
-            repo.clone(),
-            revision.clone(),
-            manifest_file.clone(),
         )),
         SourceConfig::LocalDir { path } => Box::new(LocalDir::new(path.clone())),
     }

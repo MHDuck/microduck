@@ -1,53 +1,6 @@
-//! Package a release the way CI does, then open the tarball and check what is inside it.
-//!
-//! Every other packaging test in this repository asserts that two *source files* agree —
-//! `.github/workflows/*.yml` against `scripts/install.sh`, or a unit's `ExecStart` against a `cp`
-//! line. Those are worth having and they are the weaker form: they describe packaging without
-//! observing it, so they pass whenever the description is self-consistent, including when the
-//! description is wrong. `docs/project/install-path-gap.md` option A is this file.
-//!
-//! Two bugs reached a board through that gap on the same afternoon. A release shipped units its
-//! artifact did not contain, and then — two commits after a test was added to stop the first one
-//! recurring — binaries its units tried to exec. `btd.service` failed with `203/EXEC`, which reads
-//! on a board as a broken daemon rather than as an incomplete release.
-//!
-//! What this adds over the string-matching tests, verified by breaking each one and watching the
-//! old suite stay green:
-//!
-//! - **a binary no unit execs.** The existing check derives its list from `ExecStart` lines, so it
-//!   structurally cannot see `robotctl` — which nothing execs and `install.sh` symlinks onto the
-//!   operator's `PATH`. Dropping it from the workflow's staging passes all six existing tests and
-//!   yields an artifact where `/usr/local/bin/robotctl` points at nothing;
-//! - **hook mode.** A `hooks/postinstall` shipped without its executable bit fails inside the
-//!   update gate, unattended, on every board. Nothing else in the tree looks at a mode;
-//! - **the generated hook.** `hooks/preinstall` is rendered by `package` rather than passed as an
-//!   `--include`, and `every_hook_in_the_repo_is_packaged` skips `.in` templates — so no test
-//!   checked that the rendered hook ships;
-//! - **`package` running at all.** The `src=dest` split, the mode assignment, the version-drift
-//!   guard, the `binaries` list written into `version.toml`: all of it was reachable only by
-//!   cutting a release.
-//!
-//! What it does *not* add: a typo in an `--include` dest is already caught, because
-//! `every_unit_install_sh_expects_is_packaged` matches the exact expected `=systemd/<unit>` string.
-//! The overlap is deliberate — these run in 0.4s together and the failure messages point at
-//! different things.
-//!
-//! The inputs still come from the workflow YAML, because those files *are* the production
-//! packaging recipe — reproducing the list here by hand would recreate exactly the drift these
-//! tests exist to catch. What is no longer taken on trust is the result.
-//!
-//! **Both workflows.** `dev.yml` maintains its own copy of the staging and
-//! `--include` lists, and says in a comment why they must match:
-//!
-//! > Same contents as a real release: a dev build that omitted the units or robotd would fail its
-//! > own restart step on the board and roll itself back, which is a confusing way to learn that the
-//! > packaging differed.
-//!
-//! Nothing enforced that. Two hand-maintained parallel lists is the same drift class as a list that
-//! disagrees with `install.sh`, and it matters more than it looks: every bug in
-//! `install-path-gap.md` was found while installing a **dev** build onto a board, because that is
-//! the artifact a branch actually ships. A test that covered only the release path would have
-//! watched all four of them go past.
+//! Package the actual local release recipe, then inspect the archive.
+//! Stub binaries keep these checks independent of cross compilation and hardware.
+//! Units, hooks, policy files, signed-source configuration and release notes must ship together.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -55,33 +8,46 @@ use std::path::{Path, PathBuf};
 /// Where in the release CI stages the binaries it is about to package.
 const STAGED: &str = " staged/";
 
-/// Every file that packages an artifact a board can install, by repository path.
-///
-/// `dev.yml` first, deliberately: it is the one that runs on every push and the one whose output
-/// reaches a board during development.
-/// `_build-release.yml` rather than `release.yml`: the recipe moved into the reusable workflow that
-/// both the staging and the stable path call, and `release.yml` is now only the entry point that
-/// decides between them. A constant that kept naming the old file would have left every assertion
-/// here vacuous — which is why the parse below fails loudly when it matches nothing.
-///
-/// `scripts/dev-push.sh` is the third, and it is not a workflow — it is the laptop-to-board path,
-/// which assembles the same artifact from the same lists so that what a developer runs on a board
-/// is what a release would put there. Being a shell script changes nothing here: the parsers below
-/// read `cp … staged/` and `--include "src=dest"` lines, and the script writes them in the same
-/// literal form CI does precisely so this file covers it. Three hand-maintained copies is a worse
-/// drift risk than the two this file was written for, and the copy that drifts unnoticed is
-/// whichever one nobody is cutting a release from that week.
-const PACKAGING_SITES: [&str; 3] = [
-    ".github/workflows/dev.yml",
-    ".github/workflows/_build-release.yml",
-    "scripts/dev-push.sh",
-];
+/// The single packaging recipe used by local installs and Gitee releases.
+const PACKAGING_SITES: [&str; 1] = ["scripts/dev-push.sh"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask/ has a parent")
         .to_path_buf()
+}
+
+#[test]
+fn rejects_empty_and_oversized_release_notes() {
+    let scratch = tempfile::tempdir().unwrap();
+    let bins = scratch.path().join("bin");
+    std::fs::create_dir(&bins).unwrap();
+    std::fs::write(bins.join("updaterd"), "stub").unwrap();
+    let notes = scratch.path().join("notes.txt");
+    for content in ["  \n".to_string(), "鸭".repeat(1366)] {
+        std::fs::write(&notes, content).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(root())
+            .args([
+                "package",
+                "--version",
+                "1.2.3",
+                "--allow-version-drift",
+                "--zstd-level",
+                "1",
+            ])
+            .arg("--bin-dir")
+            .arg(&bins)
+            .arg("--out")
+            .arg(scratch.path().join("dist"))
+            .arg("--changelog-file")
+            .arg(&notes)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("1-4096 UTF-8 bytes"));
+    }
 }
 
 /// The binaries a workflow copies into the staging directory, by name.
@@ -97,13 +63,25 @@ fn staged_binaries(workflow: &str) -> Vec<String> {
 
 /// The `--include src=dest` pairs a workflow passes, in order.
 fn includes(workflow: &str) -> Vec<(String, String)> {
-    workflow
+    let mut files: Vec<_> = workflow
         .lines()
-        .filter(|l| l.contains("--include"))
+        .filter(|l| l.trim_start().starts_with("--include "))
         .filter_map(|l| l.split('"').nth(1))
         .filter_map(|pair| pair.split_once('='))
         .map(|(src, dest)| (src.to_owned(), dest.to_owned()))
-        .collect()
+        .collect();
+    assert!(
+        workflow.contains("for policy in policies/*.onnx;"),
+        "release recipe must include policies"
+    );
+    for item in std::fs::read_dir(root().join("policies")).unwrap() {
+        let path = item.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("onnx") {
+            let name = format!("policies/{}", path.file_name().unwrap().to_str().unwrap());
+            files.push((name.clone(), name));
+        }
+    }
+    files
 }
 
 /// The text of one packaging site.
@@ -154,6 +132,8 @@ fn packaged_release(site: &str) -> BTreeMap<String, (u32, Vec<u8>)> {
         .as_str()
         .expect("workspace version");
 
+    let notes = scratch.path().join("notes.txt");
+    std::fs::write(&notes, "修复连接问题\n新增 APP 更新入口").unwrap();
     let out = scratch.path().join("dist");
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"));
     // `package` resolves `--include` sources and `hooks/preinstall.in` relative to the working
@@ -170,6 +150,12 @@ fn packaged_release(site: &str) -> BTreeMap<String, (u32, Vec<u8>)> {
         .arg(&out)
         // Level 1: the artifact is read once and thrown away. At the shipping default of 19 this
         // test would dominate the suite, which is how a test stops being run.
+        .arg("--changelog-file")
+        .arg(&notes)
+        .arg("--base-url")
+        .arg(format!(
+            "https://gitee.com/moheng_robot/microduck_rust/releases/download/daemon-v{version}"
+        ))
         .arg("--zstd-level")
         .arg("1");
     for (src, dest) in includes(&workflow) {
@@ -182,6 +168,22 @@ fn packaged_release(site: &str) -> BTreeMap<String, (u32, Vec<u8>)> {
         "xtask package failed for {site}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let local: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out.join(format!("{version}.manifest.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["changelog"], "修复连接问题\n新增 APP 更新入口");
+    assert_eq!(manifest["changelog"], local["changelog"]);
+    assert!(
+        manifest["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://gitee.com/moheng_robot/microduck_rust/")
+    );
+    assert_eq!(local["url"], format!("{channel}-{version}.tar.zst"));
 
     let artifact = out.join(format!("{channel}-{version}.tar.zst"));
     let file = std::fs::File::open(&artifact)
@@ -209,6 +211,26 @@ fn the_artifact_carries_what_install_sh_reads() {
     for workflow in PACKAGING_SITES {
         let entries = packaged_release(workflow);
 
+        let robot: toml::Value =
+            toml::from_str(&std::fs::read_to_string(root().join("deploy/robotd.toml")).unwrap())
+                .unwrap();
+        for path in robot["policy"]
+            .as_table()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_str())
+        {
+            if let Some(relative) = path.strip_prefix("/opt/robot/daemon/current/") {
+                assert!(
+                    entries.contains_key(relative),
+                    "release is missing configured policy {relative}"
+                );
+            }
+        }
+        assert!(
+            entries.contains_key("deploy/updater-source.toml"),
+            "the signed release must carry its online source"
+        );
         // install.sh dies outright without these two: "a robot without it has nothing to run".
         for unit in ["systemd/updaterd.service", "systemd/robotd.service"] {
             assert!(

@@ -180,7 +180,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 ///
 /// # v20 — leased individual-joint adjustment
 /// `robot.joints` exposes mechanical limits and exclusive, expiring debug sessions.
-pub const API_VERSION: u32 = 20;
+/// # v21 — one-shot audio with optional PCM-driven beak motion
+/// `robot.audio` queries playback, plays a bank tag, or stops it; old `robot.sound` is unchanged.
+pub const API_VERSION: u32 = 21;
 
 /// The longest an update may legitimately go quiet, in seconds — the pre-install hook's ceiling.
 ///
@@ -391,6 +393,7 @@ pub mod method {
     /// is diagnostics, not danger), but "accepted" from a robot that cannot make a sound
     /// would make `robotctl quack` lie about which duck answered.
     pub const ROBOT_SOUND: &str = "robot.sound";
+    pub const ROBOT_AUDIO: &str = "robot.audio";
     /// Pick the ToF theremin up, or put it down: the head's depth sensor becomes an
     /// instrument, and the distance of a hand in front of the beak is the pitch — and the
     /// mouth opening, which rises with it, so the note is visible as well as audible.
@@ -654,6 +657,7 @@ pub enum Call {
     RobotMouth(MouthParams),
     /// Play a voice-bank sound.
     RobotSound(SoundParams),
+    RobotAudio(AudioParams),
     /// Pick the ToF theremin up or put it down. Discrete; the answer is [`ThereminResult`].
     RobotTheremin(ThereminParams),
     /// Start or stop looking for other ducks to sing with. Discrete; the answer is
@@ -793,6 +797,7 @@ impl Call {
             Call::RobotPose(_) => method::ROBOT_POSE,
             Call::RobotMouth(_) => method::ROBOT_MOUTH,
             Call::RobotSound(_) => method::ROBOT_SOUND,
+            Call::RobotAudio(_) => method::ROBOT_AUDIO,
             Call::RobotTheremin(_) => method::ROBOT_THEREMIN,
             Call::RobotChorale(_) => method::ROBOT_CHORALE,
             Call::ChoraleSubscribe => method::CHORALE_SUBSCRIBE,
@@ -917,6 +922,7 @@ impl Call {
             | Call::RobotPose(_)
             | Call::RobotMouth(_)
             | Call::RobotSound(_)
+            | Call::RobotAudio(_)
             | Call::RobotTheremin(_)
             | Call::RobotChorale(_)
             | Call::RobotSetMode(_)
@@ -1008,6 +1014,7 @@ impl Call {
             Call::RobotMouth(p) => encode(p),
             Call::RobotSetMode(p) => encode(p),
             Call::RobotSound(p) => encode(p),
+            Call::RobotAudio(p) => encode(p),
             Call::RobotTheremin(p) => encode(p),
             Call::RobotChorale(p) => encode(p),
             Call::ChoraleBeaconSet(p) => encode(p),
@@ -1086,6 +1093,7 @@ impl Call {
             method::ROBOT_POSE => Call::RobotPose(decode(params)?),
             method::ROBOT_MOUTH => Call::RobotMouth(decode(params)?),
             method::ROBOT_SOUND => Call::RobotSound(decode(params)?),
+            method::ROBOT_AUDIO => Call::RobotAudio(decode(params)?),
             method::ROBOT_THEREMIN => Call::RobotTheremin(decode(params)?),
             method::ROBOT_CHORALE => Call::RobotChorale(decode(params)?),
             method::CHORALE_SUBSCRIBE => Call::ChoraleSubscribe,
@@ -1235,6 +1243,7 @@ pub mod test_support {
                 tag: SoundTag::Chirp,
                 hold: None,
             }),
+            Call::RobotAudio(AudioParams::default()),
             Call::RobotShutdown,
             Call::RobotMode,
             Call::RobotSubscribe(SubscribeParams { hz: Some(10) }),
@@ -1643,6 +1652,27 @@ pub struct SoundParams {
     /// so a client that dies mid-ride does not leave the robot going "wheee" forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<bool>,
+}
+
+/// One-shot playback control. An empty request only reads state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOp {
+    #[default]
+    Status,
+    Play,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioParams {
+    #[serde(default)]
+    pub op: AudioOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<SoundTag>,
+    #[serde(default)]
+    pub mouth: bool,
 }
 
 /// See [`method::ROBOT_THEREMIN`].
@@ -4097,7 +4127,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            49,
+            50,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

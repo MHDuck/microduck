@@ -1,0 +1,69 @@
+# Gitee 主板 OTA 与安卓入口
+
+当前在线更新源是 `origin` 对应的 [microduck_rust 发行版](https://gitee.com/moheng_robot/microduck_rust/releases)。`origin` 保持 `https://gitee.com/moheng_robot/microduck_rust.git`。不再提供 GitHub Releases 或 Hugging Face 更新源；本地签名包 `--from` 保留用于首次迁移和离线恢复。
+
+## APP 中使用
+
+Android 源码在 `APP/android`，设置页最下面的「软件更新」升级**鸭子主板软件**。手机 APP 自身仍通过 APK 安装更新。
+
+1. 通过蓝牙连接鸭子，确保鸭子自己的网络可以访问发行版地址。
+2. 点击「检查更新 / 查询结果」，查看当前版本、可用版本和更新内容。
+3. 放稳鸭子、停止运动并关闭语音，点击「安装更新」并确认版本。
+4. APP 关闭当前遥控连接，通过现有 BLE `update.apply` 安装确认过的版本，显示下载进度和结果。板端仍执行签名、哈希、兼容性、运行状态检查与回退。
+5. 安装过程中蓝牙断开不代表安装失败。重新连接后点击查询，读取主板记录的结果；APP 不会自动重试安装。
+
+默认 `auto_apply = "off"`：定期检查不会自动安装。用户配置的自动升级策略不会在迁移中被改写。发布说明来自已验证签名的 manifest，按纯文本显示，不执行 HTML。
+
+## 旧主板首次迁移
+
+仅安装新版 APK 不能替换主板上的旧 `updaterd`。先使用现有本地签名包部署流程将本次完整 daemon 包安装到主板，之后才由主板在线检查 Gitee。
+
+每个新包包含 `deploy/updater-source.toml`。新版 `updaterd` 从自己的发行版目录读取它，只在内存中替换 daemon 的更新源；`/etc/robot/updater.toml` 保留原样，旧版本回退时仍能读取原配置。单独复制 `updaterd` 二进制不能替代完整包迁移。
+
+如果主板曾运行 `APP/board/install-runtime.sh`，先检查 `robotd`、`mediad` 的实际启动路径：该脚本生成的 `90-duck-app-runtime.conf` 会指向 `/opt/duck-app/bin`，覆盖标准发行版路径。正式启用 OTA 前，需备份并解除这两个临时运行时覆盖，使服务从 `/opt/robot/daemon/current/bin` 启动。不要删除其它硬件定制配置。此次代码修改没有操作真实主板。
+
+## 制作发行包
+
+Linux/WSL 中复用 `scripts/dev-push.sh --package-only`，不需要 GitHub CI。构建工具和板端依赖准备沿用现有开发流程。
+
+1. 修改根 `Cargo.toml` 的工作区版本，例如 `0.10.0`。正式标签采用 `daemon-v0.10.0`，使用三段数字版本；开发预发布不会出现在 APP 正式更新列表。
+2. 编写 UTF-8 更新说明文件。不能为空，最多 4096 字节，以控制蓝牙消息大小。
+3. 指定主板信任公钥所对应的签名私钥；私钥保存在仓库外。下面的私钥路径与说明文件路径需要替换为实际文件：
+
+```sh
+DUCK_RELEASE_VERSION=0.10.0 \
+DUCK_CHANGELOG_FILE=/path/to/release-notes.txt \
+DUCK_DEV_SECRET_KEY=/path/to/release.key \
+sh scripts/dev-push.sh --package-only
+```
+
+脚本检查 `origin` 与已配置仓库一致，生成在线 manifest、供离线安装的版本 manifest 和签名文件。已有模型按原路径装入包，不改硬件参数、模型选择或 61D / 14D 合约。命令会重新生成工作区的 `staged/`、`dist/`，正式产物应另行留存。
+
+准备好发行版后，在同一个标签下上传以下四个附件：
+
+- `manifest.json`
+- `manifest.json.minisig`
+- `daemon-0.10.0.tar.zst`
+- `daemon-0.10.0.tar.zst.minisig`
+
+`0.10.0.manifest.json` 及其签名留作本地安装；APP 读取的是 `manifest.json`。不要在签名后直接修改更新说明或附件。仓库公开状态和附件下载能力在真正发布时验证，本次没有上传或发布。
+
+Gitee 后端通过发行版标签 API 和 `attach_files` API 查找附件，不把 Gitee 的 `assets` 当作 GitHub 结构；manifest 中的发行版路径用于定位附件名称，实际下载地址由 Gitee 返回。公开读取不需要在 APK 或主板中放仓库令牌。扫描最多覆盖最近 500 个发行版，超出时需清理历史开发发行版或调整分页上限。
+
+## 更新范围与依赖
+
+daemon 包包含打包列表中的守护程序、编译进程序的网页、服务文件、安装钩子和已有策略文件。独立部署的 Python 语音环境、8081 扩展服务、用户数据和 Android APK 不会因此被整体替换。
+
+系统库仍由已有安装钩子处理。第三方 ONNX Runtime / GStreamer 的安装脚本及其上游地址不属于 daemon 更新源，本次没有改写；已有本地依赖缓存可继续使用，缺失依赖仍可能需要外网或系统软件源。`apt` 等系统级变更不会随 daemon 目录回退而完全撤销。发布前应在相同板卡上验证依赖升级与回退，并检查发行包大小符合仓库的附件限制。
+
+## 本地验证
+
+```sh
+cargo check -p updater -p xtask
+cargo test -p updater -p xtask
+node --test APP/android/app/src/main/assets/tests/*.test.cjs
+```
+
+Windows 上设置 `DUCK_TEST_OTA_ONLY=1` 后运行 `APP/android/app/src/main/assets/tests/ui-smoke.cjs`，可用模拟蓝牙桥验证设置页、更新说明、确认/取消、进度与结果，不连接机器人。APK 用 `APP/android/build-apk.ps1` 生成。
+
+`APP/` 当前由仓库 `.gitignore` 忽略。安卓源文件和 APK 已在本地修改，但普通 `git add` 不会包含它们；分享安卓源码时需按项目约定另行归档或调整跟踪范围。

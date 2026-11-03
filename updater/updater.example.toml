@@ -85,7 +85,7 @@ check_interval = "6h"
 # is rolled back. And a release that already failed its gate on this robot is never
 # retried unattended, whatever the policy — that is what stops a bad release from becoming
 # an endless apply/rollback loop that re-downloads and rewrites the eMMC every interval.
-auto_apply = "mandatory"
+auto_apply = "off"
 
 # Bounds on what an artifact may expand to. Not a security boundary — the signature
 # already established provenance — but a guard against an accidentally enormous
@@ -104,8 +104,8 @@ keep_previous = 1
 golden        = "1.0.0"         # never pruned (§8.2)
 
 [component.daemon.source]
-type           = "github_releases"
-repo           = "ORG/robot-daemon"
+type           = "gitee_releases"
+repo           = "moheng_robot/microduck_rust"
 tag_prefix     = "daemon-v"
 manifest_asset = "manifest.json"
 # Tag prefix for per-branch dev builds, so `--ref my-branch` resolves to
@@ -147,68 +147,3 @@ units  = ["robotd"]
 [component.daemon.health]
 probe   = "socket"
 timeout = "30s"
-
-
-# ── models ────────────────────────────────────────────────────────────────────
-# One component per model, because each is versioned independently and all of them
-# are loaded at once (walk, jump, stand, …). A component is exactly "a thing with its
-# own version line", so no special layout is needed — each gets its own rollback,
-# golden, pin, boot trial and known-bad history for free.
-#
-# `reload` rather than `restart` so swapping weights does not interrupt motor
-# control (§5.5).
-#
-# Trying an older version of one model is `robotctl update select model-walk 1.1.0` —
-# `select` repoints at any installed release without downloading.
-
-[component.model-walk]
-install_dir   = "/opt/robot/model/walk"
-keep_previous = 3
-
-[component.model-walk.source]
-type          = "hf_hub"
-repo          = "ORG/gait-walk"
-revision      = "main"
-manifest_file = "manifest.json"
-
-# Bootstrap-inert until robotd exists — see the daemon component above.
-[component.model-walk.on_apply]
-action = "none"
-# action = "reload"
-# unit   = "robotd"
-# signal = "SIGHUP"
-
-[component.model-walk.health]
-probe = "none"
-
-[component.model-jump]
-install_dir   = "/opt/robot/model/jump"
-keep_previous = 3
-
-[component.model-jump.source]
-type          = "hf_hub"
-repo          = "ORG/gait-jump"
-revision      = "main"
-
-# Bootstrap-inert until robotd exists — see the daemon component above.
-[component.model-jump.on_apply]
-action = "none"
-# action = "reload"
-# unit   = "robotd"
-# signal = "SIGHUP"
-
-[component.model-jump.health]
-probe = "none"
-
-
-# ── local (dev / CI) ──────────────────────────────────────────────────────────
-# Not a production source. Drives the real engine code path with no network, so
-# CI tests can't drift from production behaviour (§16.1), and backs the dev
-# sideload flow (§15).
-#
-# Signature verification is NOT relaxed: sideloading works because the dev key is
-# in the trusted set, not because checks are skipped.
-#
-# [component.daemon.source]
-# type = "local_dir"
-# path = "/var/tmp/robot-releases"

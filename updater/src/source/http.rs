@@ -96,17 +96,11 @@ pub async fn get_bytes(
     if let Some(accept) = accept {
         request = request.header(reqwest::header::ACCEPT, accept);
     }
-    if let Some(token) = github_token() {
-        // Only sent to github.com; see `github_token`.
-        if url.contains("github.com") {
-            request = request.bearer_auth(token);
-        }
-    }
 
     let response = request
         .send()
         .await
-        .map_err(|e| Error::Network(format!("GET {url}: {e}")))?;
+        .map_err(|e| Error::Network(format!("GET {url}: {}", e.without_url())))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -138,10 +132,7 @@ pub async fn get_bytes(
 /// caller verifies the hash and signature, which is the authoritative check.
 /// Stream `url` to `dest`, resuming a partial file if one is there.
 ///
-/// `accept` exists for GitHub's release-asset API, which serves the *metadata* for an asset
-/// unless the request asks for `application/octet-stream`. Getting that wrong yields a JSON
-/// blob written to disk with an artifact's name, which then fails its hash check — a
-/// confusing way to discover a missing header.
+/// Optional Accept header for callers that need a specific response type.
 pub async fn download_to(
     client: &reqwest::Client,
     url: &str,
@@ -215,16 +206,10 @@ async fn attempt_download(
     if let Some(accept) = accept {
         request = request.header(reqwest::header::ACCEPT, accept);
     }
-    if let Some(token) = github_token()
-        && url.contains("github.com")
-    {
-        request = request.bearer_auth(token);
-    }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| AttemptError::transient(Error::Network(format!("GET {url}: {e}"))))?;
+    let response = request.send().await.map_err(|e| {
+        AttemptError::transient(Error::Network(format!("GET {url}: {}", e.without_url())))
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -346,26 +331,11 @@ async fn attempt_download(
     Ok(written)
 }
 
-/// Optional token for private repos and to lift anonymous rate limits.
-///
-/// Read from the environment rather than config so it never lands in a file that
-/// gets copied around. Only ever attached to github.com requests — sending it to a
-/// redirect target would leak it.
-fn github_token() -> Option<String> {
-    std::env::var("GITHUB_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-}
-
 /// Turn a status code into something diagnosable from a support ticket.
 fn describe_failure(url: &str, status: reqwest::StatusCode) -> String {
     let hint = match status.as_u16() {
-        401 | 403 => " (private repo, or rate-limited — set GITHUB_TOKEN?)",
-        // GitHub answers 404 — not 403 — for a private resource the caller cannot see, so
-        // as not to disclose that it exists. So the one status that most often means "you
-        // need a token" was the one suggesting a typo. That cost a real debugging round
-        // trip on the first board: the repo name was right and the message said it was not.
-        404 => " (wrong repo, tag, or asset name? or a private repo — set GITHUB_TOKEN?)",
+        401 | 403 => " (repository must be public; access denied or rate-limited)",
+        404 => " (wrong repo, tag, or asset name? repository must be public)",
         429 => " (rate-limited; retry later)",
         500..=599 => " (server-side; retry later)",
         _ => "",
@@ -389,30 +359,14 @@ mod tests {
         assert!(user_agent().starts_with("updaterd/"));
     }
 
-    /// Failure messages must be actionable — "HTTP 404" alone sends someone hunting.
-    ///
-    /// **404 must mention the token.** GitHub answers 404, not 403, for a private resource
-    /// the caller cannot see, so as not to disclose that it exists — which means the status
-    /// most likely to mean "you need a token" was the one suggesting a typo. On the first
-    /// real board that message sent someone checking a repository name that was correct.
     #[test]
     fn failures_carry_a_hint() {
-        let msg = describe_failure("https://x/y", reqwest::StatusCode::NOT_FOUND);
-        assert!(msg.contains("wrong repo"), "{msg}");
+        let msg = describe_failure("https://gitee.com/x/y", reqwest::StatusCode::NOT_FOUND);
         assert!(
-            msg.contains("GITHUB_TOKEN"),
-            "404 must offer the token too: {msg}"
+            msg.contains("wrong repo") && msg.contains("public"),
+            "{msg}"
         );
-
-        let msg = describe_failure("https://x/y", reqwest::StatusCode::FORBIDDEN);
-        assert!(msg.contains("GITHUB_TOKEN"), "{msg}");
-    }
-
-    #[test]
-    fn blank_token_is_treated_as_absent() {
-        // Guards against `GITHUB_TOKEN=` in a unit file turning into `Bearer `.
-        unsafe { std::env::set_var("GITHUB_TOKEN", "   ") };
-        assert!(github_token().is_none());
-        unsafe { std::env::remove_var("GITHUB_TOKEN") };
+        let msg = describe_failure("https://gitee.com/x/y", reqwest::StatusCode::FORBIDDEN);
+        assert!(msg.contains("public"), "{msg}");
     }
 }

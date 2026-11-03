@@ -77,9 +77,13 @@ enum Command {
         out: PathBuf,
 
         /// Base URL the robot will download from. The manifest records
-        /// `<base>/<artifact>`; for GitHub Releases this is the release's download URL.
+        /// `<base>/<artifact>`; for Gitee Releases this is the release's download URL.
         #[arg(long)]
         base_url: Option<String>,
+
+        /// UTF-8 release notes included in the signed manifest and displayed by the app.
+        #[arg(long)]
+        changelog_file: Option<PathBuf>,
 
         /// Git SHA, recorded for provenance (§16.4).
         #[arg(long)]
@@ -219,6 +223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bin_dir,
             out,
             base_url,
+            changelog_file,
             revision,
             min_hw_rev,
             min_supported,
@@ -231,6 +236,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             bin_dir,
             out,
             base_url,
+            changelog_file,
             revision,
             min_hw_rev,
             min_supported,
@@ -276,6 +282,7 @@ struct PackageArgs {
     bin_dir: PathBuf,
     out: PathBuf,
     base_url: Option<String>,
+    changelog_file: Option<PathBuf>,
     revision: Option<String>,
     min_hw_rev: u32,
     min_supported: Option<semver::Version>,
@@ -426,6 +433,16 @@ fn package(args: PackageArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(floor) = &args.min_supported {
         manifest["min_supported"] = serde_json::json!(floor);
+    }
+
+    if let Some(path) = &args.changelog_file {
+        let notes = std::fs::read_to_string(path)?;
+        if notes.trim().is_empty() || notes.len() > 4096 {
+            return Err(
+                "release notes must contain 1-4096 UTF-8 bytes (BLE response budget)".into(),
+            );
+        }
+        manifest["changelog"] = serde_json::json!(notes);
     }
 
     let manifest_path = args.out.join("manifest.json");
@@ -722,10 +739,8 @@ fn promote(
         .ok_or("staging manifest has no usable url")?;
 
     // Point at the artifact on the *stable* release — which makes that release
-    // self-contained, and staging disposable once promotion succeeds. `promote.yml`
-    // uploads these exact bytes under this tag; the two have to agree, and the test
-    // `promote_yml_uploads_the_artifact_it_points_at` is what keeps them agreeing.
-    let url = format!("https://github.com/{repo}/releases/download/{stable_tag}/{artifact_name}");
+    // self-contained. Upload the unchanged artifact and its signature to the stable release.
+    let url = format!("https://gitee.com/{repo}/releases/download/{stable_tag}/{artifact_name}");
 
     let mut manifest = staging.clone();
     manifest["url"] = serde_json::json!(url);
@@ -855,27 +870,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    /// Every file that packages a release, which is where the `--include` list and the staged
-    /// binaries live. Repository paths, because one of them is not a workflow.
-    ///
-    /// Named once, because the tests below all read the same files and the recipe has moved before:
-    /// it used to sit in `release.yml`, and now lives in the reusable `_build-release.yml` that both
-    /// the staging and stable paths call. A test that kept reading the old name would pass while
-    /// guarding nothing, which is worse than failing.
-    ///
-    /// `scripts/dev-push.sh` is the third because it assembles the same artifact from its own copy
-    /// of the same lists — a laptop build a board actually runs. `xtask/tests/artifact.rs` opens the
-    /// tarball each of these produces; the tests below are the cheaper string form of the same
-    /// question, and they have to look at the same set or the copy that drifts is whichever one they
-    /// skip.
-    const PACKAGING_SITES: [&str; 3] = [
-        ".github/workflows/dev.yml",
-        ".github/workflows/_build-release.yml",
-        "scripts/dev-push.sh",
-    ];
-
-    /// Where promotion happens: the stable manifest, the artifact carried forward, the retire step.
-    const PROMOTE_WORKFLOW: &str = "_promote-release.yml";
+    /// The local packager is also the Gitee release recipe.
+    const PACKAGING_SITES: [&str; 1] = ["scripts/dev-push.sh"];
 
     /// Where a unit's `ExecStart` points when it runs a program out of the live release.
     ///
@@ -1160,7 +1156,9 @@ mod tests {
             for policy in &policies {
                 let expected = format!("=policies/{policy}");
                 assert!(
-                    text.contains(&expected),
+                    text.contains(&expected)
+                        || (text.contains("for policy in policies/*.onnx;")
+                            && text.contains("--include \"$policy=$policy\"")),
                     "{site} does not package policies/{policy}. \
                      Add:  --include \"policies/{policy}=policies/{policy}\""
                 );
@@ -1191,44 +1189,37 @@ mod tests {
         }
     }
 
-    /// The stable manifest names an artifact URL under the stable tag — so the workflow
-    /// that creates that release must actually upload the artifact to it.
-    ///
-    /// These two halves live in different languages and different files, and the failure
-    /// mode when they disagree is invisible until a robot tries to update: the release
-    /// looks complete, is correctly signed, and its `url` 404s. That is not hypothetical.
-    /// It is exactly the state `daemon-v0.1.0`, `v0.1.1` and `v0.1.4` were left in when
-    /// the manifest pointed at a staging release someone later deleted.
     #[test]
-    fn promote_yml_uploads_the_artifact_it_points_at() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask/ has a parent");
-        let yml = std::fs::read_to_string(root.join(".github/workflows").join(PROMOTE_WORKFLOW))
-            .unwrap_or_else(|e| panic!("{PROMOTE_WORKFLOW}: {e}"));
-
-        assert!(
-            yml.contains("--stable-tag"),
-            "the promote workflow must pass --stable-tag, or the manifest url is built from the \
-             wrong release"
+    fn promotion_keeps_notes_and_artifact_hash_on_gitee() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("staging.json");
+        let input = serde_json::json!({"version":"1.2.3","url":"daemon-1.2.3.tar.zst",
+            "sha256":"unchanged", "changelog":"升级说明", "min_supported":"1.0.0"});
+        std::fs::write(&staged, serde_json::to_vec(&input).unwrap()).unwrap();
+        let out = temp.path().join("out");
+        super::promote(
+            &"1.2.3".parse().unwrap(),
+            "daemon-staging-v1.2.3",
+            "daemon-v1.2.3",
+            "moheng_robot/microduck_rust",
+            &staged,
+            &out,
+            None,
+        )
+        .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            value["url"],
+            "https://gitee.com/moheng_robot/microduck_rust/releases/download/daemon-v1.2.3/daemon-1.2.3.tar.zst"
         );
-        assert!(
-            yml.contains("\"artifact/$artifact_name\""),
-            "the promote workflow must upload the artifact to the stable release — the manifest's \
-             url points there"
+        assert_eq!(
+            value["sig_url"],
+            format!("{}.minisig", value["url"].as_str().unwrap())
         );
-        assert!(
-            yml.contains("\"artifact/$artifact_name.minisig\""),
-            "the promote workflow must upload the artifact signature too — `sig_url` is derived \
-             from `url` and points at the same release"
-        );
-
-        // Retiring staging is only safe because of the two uploads above. If someone
-        // removes them, this assertion is the one that should look wrong.
-        assert!(
-            yml.contains("gh release delete \"$staging_tag\""),
-            "the promote workflow should retire the staging release once stable is self-contained"
-        );
+        assert_eq!(value["sha256"], input["sha256"]);
+        assert_eq!(value["changelog"], input["changelog"]);
+        assert!(value.get("min_supported").is_none());
     }
 
     /// A unit's `sysusers.d` file must be in the artifact too.

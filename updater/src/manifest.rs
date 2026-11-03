@@ -15,8 +15,8 @@ pub struct Manifest {
 
     pub version: semver::Version,
 
-    /// Artifact location. Absolute, or relative to the manifest for local/HF
-    /// sources.
+    /// Artifact location: a configured Gitee release URL, or a bare attachment
+    /// filename for Gitee/local sources.
     pub url: String,
 
     /// Lowercase hex SHA-256 of the artifact.

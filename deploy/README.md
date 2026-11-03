@@ -1,5 +1,7 @@
 # Deployment: OS-level configuration
 
+Current local fork: see [Gitee OTA and Android updates](../docs/robot/gitee-ota.md). Online releases use the existing Gitee origin; GitHub/Hugging Face source examples below are historical.
+
 Status: draft · Date: 2026-07-28 · Owner: pierre
 
 Config that belongs to the *robot image* rather than to any one service. Service units live
