@@ -77,6 +77,40 @@ of a robot moving in ways nobody could explain.
 
 ## Trying your own
 
+### HOME alignment with servo-web
+
+The hardware HOME is `duck-control/src/model.rs::DEFAULT_POSITION`, the same radians
+as servo-web's built-in standing pose. Every network reads its own `default_joint_pos`
+and `joint_names` ONNX metadata at load and computes, for the 14 policy joints:
+
+```text
+offset = hardware_home - onnx_home
+servo_target = onnx_home + action_scale * action + offset
+policy_position = measured_position - offset
+observation_joint_position = policy_position - onnx_home
+```
+
+This makes zero action target the servo-web stand, and makes that stand read as zero
+joint displacement to the policy. It also keeps the same hardware HOME across network
+switches, init and stop ramps. The mouth (bus ID 34) gets no offset and stays outside the
+61D observation / 14D action contract. Each network's HOME and offset appear in the
+`policy HOME aligned to servo-web stand` load log. Missing both metadata keys uses the
+legacy HOME with a warning; incomplete, nonfinite or incorrectly ordered metadata fails
+loading before inference.
+
+For the HOME in the supplied screenshot, the nonzero offsets would be
+`left_hip_roll=-0.1573`, `neck_pitch=+0.1000`, `head_pitch=+0.3000`, and
+`right_hip_roll=+0.0800` radians. These are an example, not hardcoded values: the current
+vendored models contain a different HOME, so their offsets are calculated from their
+actual metadata. Do not add these offsets again to `DEFAULT_POSITION`.
+
+Servo-web's “站姿” button can instead select a saved pose whose name contains “站姿”.
+That file is separate per-robot state; it is not the built-in stand and is not imported
+by this alignment. Changing servo EEPROM zero calibration also requires rechecking
+the saved pose and hardware HOME.
+
+### Policy paths
+
 No release needed — `deploy/robotd.toml` takes absolute paths:
 
 ```toml

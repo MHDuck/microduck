@@ -32,7 +32,7 @@
 //! after a sit→stand cycle until the next walk. Here scale and gain are recomputed from
 //! the active state every tick — same values on every path that matters, no leftovers.
 
-use duck_control::model::{DEFAULT_POSITION, NUM_JOINTS};
+use duck_control::model::NUM_JOINTS;
 use duck_control::obs::{ACTION_LEN, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError};
 
@@ -428,11 +428,13 @@ impl Controller {
             }
         };
 
+        let alignment = self.policy.joint_alignment(net);
+        let policy_positions = alignment.policy_positions(&sensors.positions);
         let observation = Observation::build(
             &sensors.imu,
-            &sensors.positions,
+            &policy_positions,
             &sensors.velocities,
-            &DEFAULT_POSITION,
+            &alignment.home,
             &self.last_action,
             &effective,
         );
@@ -474,11 +476,7 @@ impl Controller {
         };
         let scale = scale * scale_mult;
 
-        let offsets = Observation::scatter_action(&action);
-        let mut targets = [0.0; NUM_JOINTS];
-        for joint in 0..NUM_JOINTS {
-            targets[joint] = DEFAULT_POSITION[joint] + scale * offsets[joint];
-        }
+        let mut targets = alignment.servo_targets(&action, scale);
 
         if let Some(previous) = self.previous {
             if let Some(alpha) = self.tuning.head_lowpass {
@@ -548,16 +546,8 @@ mod tests {
         assert_eq!(t.action_scale, 1.0);
         assert_eq!(t.standing_action_scale, 1.0);
         assert_eq!(t.standing_gain_ratio, 1.0);
-        assert_eq!(
-            t.head_lowpass,
-            None,
-            "training has no action low-pass"
-        );
-        assert_eq!(
-            t.legs_lowpass,
-            None,
-            "training has no action low-pass"
-        );
+        assert_eq!(t.head_lowpass, None, "training has no action low-pass");
+        assert_eq!(t.legs_lowpass, None, "training has no action low-pass");
 
         let s = SkillTuning::default();
         assert_eq!(s.ground_pick_period, 4.0);

@@ -19,6 +19,7 @@ use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{Value, ValueType};
 
+use crate::model::{DEFAULT_POSITION, JOINT_NAMES, MOUTH_INDEX, NUM_JOINTS};
 use crate::obs::{ACTION_LEN, OBS_LEN, Observation};
 
 /// Below this velocity magnitude the standing policy takes over. The prototype's value.
@@ -49,6 +50,8 @@ pub enum PolicyError {
         expected: String,
         got: String,
     },
+    #[error("{path}: invalid policy HOME metadata: {detail}")]
+    Metadata { path: PathBuf, detail: String },
     #[error("inference failed: {0}")]
     Inference(String),
     /// ONNX Runtime is not installed, or not where it is being looked for.
@@ -202,19 +205,96 @@ pub struct PolicyPaths {
     pub roulade: Option<PathBuf>,
 }
 
+/// Align each network's training HOME to the servo-web built-in standing pose.
+/// The mouth stays in hardware coordinates and never receives a policy offset.
+#[derive(Debug, Clone, Copy)]
+pub struct JointAlignment {
+    pub home: [f64; NUM_JOINTS],
+    pub offset: [f64; NUM_JOINTS],
+}
+
+impl JointAlignment {
+    fn from_metadata(
+        path: &Path,
+        positions: Option<&str>,
+        names: Option<&str>,
+    ) -> Result<Self, PolicyError> {
+        let invalid = |detail: String| PolicyError::Metadata {
+            path: path.to_owned(),
+            detail,
+        };
+        let mut home = DEFAULT_POSITION;
+        match (positions, names) {
+            (None, None) => {
+                tracing::warn!(path = %path.display(), "no HOME metadata; using legacy HOME");
+            }
+            (Some(positions), Some(names)) => {
+                let expected: Vec<_> = JOINT_NAMES
+                    .iter()
+                    .enumerate()
+                    .filter(|(joint, _)| *joint != MOUTH_INDEX)
+                    .map(|(_, name)| *name)
+                    .collect();
+                if names.split(',').map(str::trim).collect::<Vec<_>>() != expected {
+                    return Err(invalid(
+                        "joint_names must match the 14-action order (no mouth)".into(),
+                    ));
+                }
+                let values = positions
+                    .split(',')
+                    .map(|value| value.trim().parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| invalid(format!("default_joint_pos: {e}")))?;
+                if values.len() != ACTION_LEN || values.iter().any(|value| !value.is_finite()) {
+                    return Err(invalid(
+                        "default_joint_pos must contain 14 finite radians".into(),
+                    ));
+                }
+                for (slot, value) in values.into_iter().enumerate() {
+                    let joint = if slot < MOUTH_INDEX { slot } else { slot + 1 };
+                    home[joint] = value;
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "default_joint_pos and joint_names must both be present".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            home,
+            offset: std::array::from_fn(|joint| DEFAULT_POSITION[joint] - home[joint]),
+        })
+    }
+
+    pub fn policy_positions(&self, positions: &[f64; NUM_JOINTS]) -> [f64; NUM_JOINTS] {
+        std::array::from_fn(|joint| positions[joint] - self.offset[joint])
+    }
+
+    pub fn servo_targets(&self, action: &[f32; ACTION_LEN], scale: f64) -> [f64; NUM_JOINTS] {
+        let action = Observation::scatter_action(action);
+        std::array::from_fn(|joint| self.home[joint] + scale * action[joint] + self.offset[joint])
+    }
+}
+
+struct Network {
+    session: Session,
+    alignment: JointAlignment,
+}
+
 /// The loaded networks.
 ///
 /// A configured path that fails to load fails the whole load — the policies ship inside the
 /// release, so a missing or corrupt file is a broken bundle, and the right outcome is
 /// "unhealthy, roll it back", not a robot that silently lost its kick.
 pub struct Policy {
-    walk: Session,
-    stand: Option<Session>,
-    sitstand: Option<Session>,
-    ground_pick: Option<Session>,
-    kick_left: Option<Session>,
-    kick_right: Option<Session>,
-    roulade: Option<Session>,
+    walk: Network,
+    stand: Option<Network>,
+    sitstand: Option<Network>,
+    ground_pick: Option<Network>,
+    kick_left: Option<Network>,
+    kick_right: Option<Network>,
+    roulade: Option<Network>,
     standing_threshold: f64,
     /// Roller mode and fall-recovery mode reserve the standing network (roller has none;
     /// fall recovery keeps it for getting up), so command magnitude must never select it.
@@ -238,15 +318,15 @@ impl Policy {
             // It also proves ONNX Runtime is actually present and usable, which with
             // `load-dynamic` is not known until something is run.
             let zero = Observation::zeroed();
-            fn open_warm(path: &Path, zero: &Observation) -> Result<Session, PolicyError> {
-                let mut session = open(path)?;
-                run(&mut session, path, zero)?;
-                Ok(session)
+            fn open_warm(path: &Path, zero: &Observation) -> Result<Network, PolicyError> {
+                let mut network = open(path)?;
+                run(&mut network.session, path, zero)?;
+                Ok(network)
             }
             fn open_opt(
                 path: &Option<PathBuf>,
                 zero: &Observation,
-            ) -> Result<Option<Session>, PolicyError> {
+            ) -> Result<Option<Network>, PolicyError> {
                 path.as_deref().map(|p| open_warm(p, zero)).transpose()
             }
 
@@ -304,6 +384,20 @@ impl Policy {
         }
     }
 
+    /// Use the same fallback as inference, so observation and action coordinates agree.
+    pub fn joint_alignment(&self, net: Net) -> JointAlignment {
+        let network = match net {
+            Net::Walk => None,
+            Net::Stand => self.stand.as_ref(),
+            Net::SitStand => self.sitstand.as_ref(),
+            Net::GroundPick => self.ground_pick.as_ref(),
+            Net::KickLeft => self.kick_left.as_ref(),
+            Net::KickRight => self.kick_right.as_ref(),
+            Net::Roulade => self.roulade.as_ref(),
+        };
+        network.unwrap_or(&self.walk).alignment
+    }
+
     /// One inference on the named network. A missing optional network falls back to
     /// walking — the scheduler checks `has_*` before asking, so reaching the fallback is a
     /// bug, but a wrong gait beats a dead control thread.
@@ -325,11 +419,11 @@ impl Policy {
             Some(session) => session,
             None => &mut self.walk,
         };
-        run(session, Path::new("<loaded>"), observation)
+        run(&mut session.session, Path::new("<loaded>"), observation)
     }
 }
 
-fn open(path: &Path) -> Result<Session, PolicyError> {
+fn open(path: &Path) -> Result<Network, PolicyError> {
     let session = Session::builder()
         .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
         .and_then(|b| b.with_intra_threads(INTRA_THREADS))
@@ -341,7 +435,24 @@ fn open(path: &Path) -> Result<Session, PolicyError> {
 
     check_width(path, "observation width", session.inputs(), OBS_LEN)?;
     check_width(path, "action count", session.outputs(), ACTION_LEN)?;
-    Ok(session)
+    let metadata = session.metadata().map_err(|source| PolicyError::Load {
+        path: path.to_owned(),
+        source,
+    })?;
+    let alignment = JointAlignment::from_metadata(
+        path,
+        metadata.custom("default_joint_pos").as_deref(),
+        metadata.custom("joint_names").as_deref(),
+    )?;
+    tracing::info!(
+        path = %path.display(),
+        training_home = ?alignment.home,
+        servo_home = ?DEFAULT_POSITION,
+        offset = ?alignment.offset,
+        "policy HOME aligned to servo-web stand"
+    );
+    drop(metadata);
+    Ok(Network { session, alignment })
 }
 
 /// Assert the trailing dimension of a graph's single tensor outlet.
@@ -413,6 +524,99 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SCREENSHOT_HOME: &str =
+        "0,0.0700,-0.4579,-0.0049,0.4530,0.2491,0.0491,0,0,0,0.0073,0.4579,0.0049,-0.4530";
+    const POLICY_NAMES: &str = "left_hip_yaw,left_hip_roll,left_hip_pitch,left_knee,left_ankle,neck_pitch,head_pitch,head_yaw,head_roll,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle";
+
+    fn screenshot_alignment() -> JointAlignment {
+        JointAlignment::from_metadata(
+            Path::new("new-walk.onnx"),
+            Some(SCREENSHOT_HOME),
+            Some(POLICY_NAMES),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn model_home_maps_to_the_servo_web_stand_without_offsetting_the_mouth() {
+        let alignment = screenshot_alignment();
+        for (joint, expected) in [(1, -0.1573), (5, 0.1), (6, 0.3), (11, 0.08)] {
+            assert!((alignment.offset[joint] - expected).abs() < 1e-12);
+        }
+        let targets = alignment.servo_targets(&[0.0; ACTION_LEN], 1.0);
+        for joint in 0..NUM_JOINTS {
+            assert!((targets[joint] - DEFAULT_POSITION[joint]).abs() < 1e-12);
+        }
+        assert_eq!(alignment.offset[MOUTH_INDEX], 0.0);
+        assert_eq!(alignment.home[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX]);
+    }
+
+    #[test]
+    fn feedback_undoes_the_offset_and_preserves_scaled_actions_and_policy_order() {
+        let alignment = screenshot_alignment();
+        let action = std::array::from_fn(|slot| (slot as f32 - 6.0) * 0.025);
+        let mut targets = alignment.servo_targets(&action, 0.4);
+        targets[MOUTH_INDEX] = 0.42;
+        let positions = alignment.policy_positions(&targets);
+        assert_eq!(positions[MOUTH_INDEX], 0.42);
+        let observation = Observation::build(
+            &crate::ImuData::default(),
+            &positions,
+            &[0.0; NUM_JOINTS],
+            &alignment.home,
+            &action,
+            &crate::obs::Command::default(),
+        );
+        assert_eq!(observation.as_slice().len(), 61);
+        for (slot, value) in action.iter().enumerate() {
+            assert!((observation.as_slice()[6 + slot] - 0.4 * value).abs() < 1e-6);
+        }
+        let at_home = alignment.policy_positions(&DEFAULT_POSITION);
+        for joint in 0..NUM_JOINTS {
+            assert!((at_home[joint] - alignment.home[joint]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn another_network_gets_its_own_home_and_legacy_models_keep_zero_offset() {
+        let legacy = JointAlignment::from_metadata(Path::new("legacy.onnx"), None, None).unwrap();
+        assert_eq!(legacy.home, DEFAULT_POSITION);
+        assert_eq!(legacy.offset, [0.0; NUM_JOINTS]);
+        let zero = JointAlignment::from_metadata(
+            Path::new("stand.onnx"),
+            Some("0,0,0,0,0,0,0,0,0,0,0,0,0,0"),
+            Some(POLICY_NAMES),
+        )
+        .unwrap();
+        assert_eq!(zero.home, [0.0; NUM_JOINTS]);
+        assert_eq!(zero.offset, DEFAULT_POSITION);
+        assert_ne!(zero.offset, screenshot_alignment().offset);
+    }
+
+    #[test]
+    fn invalid_home_metadata_fails_with_the_model_path() {
+        for (positions, names) in [
+            (Some(SCREENSHOT_HOME), None),
+            (None, Some(POLICY_NAMES)),
+            (Some("0,0"), Some(POLICY_NAMES)),
+            (Some("bad"), Some(POLICY_NAMES)),
+            (Some("NaN,0,0,0,0,0,0,0,0,0,0,0,0,0"), Some(POLICY_NAMES)),
+            (Some("inf,0,0,0,0,0,0,0,0,0,0,0,0,0"), Some(POLICY_NAMES)),
+            (Some(SCREENSHOT_HOME), Some("mouth")),
+            (
+                Some(SCREENSHOT_HOME),
+                Some(
+                    "left_hip_roll,left_hip_yaw,left_hip_pitch,left_knee,left_ankle,neck_pitch,head_pitch,head_yaw,head_roll,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle",
+                ),
+            ),
+        ] {
+            let error = JointAlignment::from_metadata(Path::new("wrong.onnx"), positions, names)
+                .unwrap_err();
+            assert!(matches!(error, PolicyError::Metadata { .. }));
+            assert!(error.to_string().contains("wrong.onnx"));
+        }
+    }
 
     /// The threshold decides walking versus standing every tick, so it must match what the
     /// prototype uses or the robot changes gait at a different speed than it was tuned for.

@@ -46,12 +46,9 @@ const _: () = {
 /// than an off-by-one someone has to rediscover.
 pub const MOUTH_INDEX: usize = 9;
 
-/// Home pose. The trunk sits ~5 mm further forward than the v1.5 pose so the CoM is over
-/// the ankle axis; the old pose biased the robot backwards.
-///
-/// Must match `HOME_FRAME` in the training env — a policy is trained against these angles
-/// and observes joint positions *relative* to them, so a discrepancy here is a constant
-/// offset on 14 observation slots.
+/// Hardware HOME, matching servo-web's built-in standing pose (radians).
+/// Each policy's ONNX `default_joint_pos` is aligned to this pose by
+/// [`crate::policy::JointAlignment`], in both targets and observation feedback.
 pub const DEFAULT_POSITION: [f64; NUM_JOINTS] = [
     0.0,     // left_hip_yaw
     -0.0873, // left_hip_roll
