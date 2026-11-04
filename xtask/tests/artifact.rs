@@ -232,6 +232,8 @@ fn the_artifact_carries_what_install_sh_reads() {
             "the signed release must carry its online source"
         );
         for path in [
+            "deploy/robotd.toml",
+            "scripts/robot-sync-config",
             "speech/recognize.py",
             "speech/prepare.py",
             "speech/catalog.json",
@@ -244,6 +246,11 @@ fn the_artifact_carries_what_install_sh_reads() {
         ] {
             assert!(entries.contains_key(path), "release is missing {path}");
         }
+        assert_eq!(
+            entries["deploy/robotd.toml"].1,
+            std::fs::read(root().join("deploy/robotd.toml")).unwrap()
+        );
+        assert_eq!(entries["scripts/robot-sync-config"].0 & 0o111, 0o111);
         let catalog: serde_json::Value =
             serde_json::from_slice(&entries["speech/catalog.json"].1).unwrap();
         let model = catalog["default"].as_str().unwrap();

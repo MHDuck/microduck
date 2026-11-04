@@ -36,7 +36,7 @@ for daemon in robotd mediad padd; do
     }
 done
 [ -f deploy/robotd.toml ] || { echo 'Missing deploy/robotd.toml' >&2; exit 1; }
-for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py; do
+for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py capture-stand-calibration.py; do
     [ -f "scripts/$script" ] || { echo "Missing scripts/$script" >&2; exit 1; }
 done
 set -- policies/*.onnx
@@ -57,7 +57,7 @@ incoming=".cache/xh-push/upload-$(date +%Y%m%d-%H%M%S)-$$"
 ssh "$board" "mkdir -p .cache/xh-push && mkdir '$incoming'"
 scp "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" deploy/robotd.toml \
     scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
-    scripts/standup-test.py \
+    scripts/standup-test.py scripts/capture-stand-calibration.py \
     "$@" "$destination:$incoming/"
 
 echo '==> replacing robotd, mediad, padd, ONNX and config'
@@ -81,6 +81,7 @@ sudo install -D -m 644 "$incoming/keyboard-control.py" "$release/scripts/keyboar
 sudo install -D -m 755 "$incoming/duck-voice.py" "$release/scripts/duck-voice.py.xh-new"
 sudo install -D -m 755 "$incoming/camera-detect-test.py" "$release/scripts/camera-detect-test.py.xh-new"
 sudo install -D -m 755 "$incoming/standup-test.py" "$release/scripts/standup-test.py.xh-new"
+sudo install -D -m 755 "$incoming/capture-stand-calibration.py" "$release/scripts/capture-stand-calibration.py.xh-new"
 if [ -f /etc/robot/robotd.toml ]; then
     sudo cp -p /etc/robot/robotd.toml /etc/robot/robotd.toml.xh-backup
 fi
@@ -107,6 +108,7 @@ sudo mv -f "$release/scripts/keyboard-control.py.xh-new" "$release/scripts/keybo
 sudo mv -f "$release/scripts/duck-voice.py.xh-new" "$release/scripts/duck-voice.py"
 sudo mv -f "$release/scripts/camera-detect-test.py.xh-new" "$release/scripts/camera-detect-test.py"
 sudo mv -f "$release/scripts/standup-test.py.xh-new" "$release/scripts/standup-test.py"
+sudo mv -f "$release/scripts/capture-stand-calibration.py.xh-new" "$release/scripts/capture-stand-calibration.py"
 if systemctl is-active --quiet servo-web.service; then
     echo "==> stopping servo-web so robotd can own the servo bus"
     sudo systemctl stop servo-web.service

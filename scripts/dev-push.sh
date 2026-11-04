@@ -451,6 +451,9 @@ cargo run -p xtask -- package \
     --revision "$SHA" \
     "$@" \
     --include "deploy/updater-source.toml=deploy/updater-source.toml" \
+    --include "deploy/robotd.toml=deploy/robotd.toml" \
+    --include "scripts/robot-sync-config=scripts/robot-sync-config" \
+    --include "scripts/capture-stand-calibration.py=scripts/capture-stand-calibration.py" \
     --include "pet-detect/models/pet_detect.onnx=models/pet_detect.onnx" \
     --zstd-level 1 \
     --include "updater/systemd/updaterd.service=systemd/updaterd.service" \

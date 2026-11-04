@@ -166,6 +166,11 @@ pub const REGISTRY: &[Entry] = &[
     entry("policy.kick_right", Kind::OptionalPath, "Right-kick policy"),
     entry("policy.roulade", Kind::OptionalPath, "Forward-roll policy"),
     entry(
+        "policy.stand_calibration",
+        Kind::OptionalPath,
+        "Measured standing correction JSON; requires the matching standing model",
+    ),
+    entry(
         "policy.action_scale",
         Kind::OptionalFloat,
         "Policy output to joint offset; unset resolves per mode",

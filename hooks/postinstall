@@ -37,6 +37,23 @@ SBIN_DIR=/usr/local/sbin
 
 # Hooks run with the release directory as their working directory.
 
+if [ -f deploy/robotd.toml ] && [ -f scripts/robot-sync-config ]; then
+    mkdir -p "$SBIN_DIR"
+    install -m 755 scripts/robot-sync-config "$SBIN_DIR/.robot-sync-config.new"
+    mv -f "$SBIN_DIR/.robot-sync-config.new" "$SBIN_DIR/robot-sync-config"
+    # Both daemons read robotd.toml. Persistent drop-ins also restore it when an old
+    # updater rolls back to a release that predates configuration delivery.
+    for service in robotd mediad; do
+        mkdir -p "$UNIT_DIR/$service.service.d"
+        # Only this root-owned preparation command needs to escape mediad's user/filesystem sandbox.
+        printf '[Service]\nExecStartPre=+/usr/local/sbin/robot-sync-config\n' \
+            > "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf.new"
+        mv -f "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf.new" \
+            "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf"
+    done
+    "$SBIN_DIR/robot-sync-config"
+fi
+
 if [ -f scripts/robot-vision ]; then
     mkdir -p "$SBIN_DIR"
     install -m 755 scripts/robot-vision "$SBIN_DIR/robot-vision"

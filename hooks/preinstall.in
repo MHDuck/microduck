@@ -214,6 +214,10 @@ install_npu() {
     fi
 }
 
+if [ -f deploy/robotd.toml ] && [ -f scripts/robot-sync-config ]; then
+    python3 scripts/robot-sync-config --prepare
+fi
+
 if [ -f scripts/check-feature-runtime.sh ]; then
     sh scripts/check-feature-runtime.sh
 fi

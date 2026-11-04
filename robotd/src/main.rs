@@ -1450,6 +1450,7 @@ fn build_controller(
         let paths = PolicyPaths {
             walk: policy_cfg.walk.clone(),
             stand: policy_cfg.stand.clone(),
+            stand_calibration: policy_cfg.stand_calibration.clone(),
             sitstand: policy_cfg.sitstand.clone(),
             ground_pick: policy_cfg.ground_pick.clone(),
             kick_left: policy_cfg.kick_left.clone(),

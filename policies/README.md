@@ -109,6 +109,52 @@ That file is separate per-robot state; it is not the built-in stand and is not i
 by this alignment. Changing servo EEPROM zero calibration also requires rechecking
 the saved pose and hardware HOME.
 
+### Measured standing-pose calibration
+
+HOME alignment alone does not force a policy's stationary actions to zero. To shift
+the actual standing posture while retaining ONNX control, an optional
+`policy.stand_calibration` JSON adds a measured correction to the standing network's
+alignment, in both actuator targets and observation feedback. It also applies while
+that same network performs StandUp; walking and other skill networks keep their own
+uncorrected alignment. No fixed-pose hold replaces the policy.
+
+First capture the **uncalibrated** robot after Enter has completed and it is standing
+freely, with no commands or hand support. On the board, run the capture script from
+this checkout (or copy it to `/tmp`):
+
+```sh
+python3 /tmp/capture-stand-calibration.py --out /home/radxa/stand-calibration.json
+```
+
+The script sends only `hello` and `robot.subscribe`; it never starts services,
+enables torque or sends motion commands. It reads the board's configured standing
+model and servo-web's official stand/directions, and requires a continuous three-second
+window with fresh IMU data, completed recovery, zero requested/applied movement,
+joint travel within 3 degrees and tracking error within 6 degrees. It writes a new
+candidate file without overwriting an existing one:
+
+```text
+extra_offset = servo_web_official_stand - mean_measured_standing_position
+```
+
+Review the candidate, then add this key **inside the existing `[policy]` section** of
+the local `deploy/robotd.toml` before the next `xh_push.sh --build` deployment:
+
+```toml
+stand_calibration = "/home/radxa/stand-calibration.json"
+```
+
+The runtime rejects a different model SHA-256, a nonfinite value, an incorrect array
+length, or a correction exceeding 0.35 rad per joint. There are 14 values in policy
+order, with no mouth slot. Omission or `"none"` disables measured correction. The JSON
+lives outside the release and is preserved across code updates.
+
+This is a measured candidate, not a guarantee of the final posture: altered geometry
+can change the IMU feedback and policy response. Verify standing and transitions after
+applying it. Capture currently supports first calibration only; it refuses when a
+calibration is already configured. Repeat from an uncalibrated runtime after changing
+servo zeros, directions, model, gains, action scale or IMU mounting.
+
 ### Policy paths
 
 No release needed — `deploy/robotd.toml` takes absolute paths:

@@ -14,6 +14,8 @@ description = "Robot control core: model, bus, sensing"
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 kinematics = { path = "../kinematics" }
 serde = { workspace = true }
+serde_json.workspace = true
+sha2 = "0.11.0"
 thiserror.workspace = true
 tracing.workspace = true
 # `load-dynamic` dlopens libonnxruntime at first use instead of linking it. Two

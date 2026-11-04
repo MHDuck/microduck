@@ -1,0 +1,96 @@
+#!/usr/bin/python3
+"""Keep robotd.toml with the active OTA release, including rollback to legacy releases."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import tempfile
+import tomllib
+
+CONFIG = Path('/etc/robot/robotd.toml')
+CURRENT = Path('/opt/robot/daemon/current')
+STATE = Path('/var/lib/robot/robotd-config/state.json')
+
+
+def atomic_write(path, data, mode):
+    fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as file:
+            os.fchmod(file.fileno(), mode)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, path)
+        sync_directory(path.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def snapshot(path):
+    if not path.exists():
+        return None
+    return {'text': path.read_bytes().decode('utf-8'), 'mode': path.stat().st_mode & 0o777}
+
+
+def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False):
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state_path.parent / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        def save(state):
+            atomic_write(state_path, json.dumps(state, ensure_ascii=False).encode('utf-8'), 0o600)
+
+        if prepare:
+            # The preinstall cwd is the verified staging tree. Reject bad TOML before any swap.
+            tomllib.loads(Path('deploy/robotd.toml').read_text(encoding='utf-8'))
+            if not state_path.exists():
+                previous = str(current.resolve()) if current.exists() else ''
+                original = snapshot(config)
+                save({'active': previous, 'pending': None,
+                      'configs': {'': original, previous: original}})
+            return
+
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        target = str(current.resolve(strict=True))
+        if state['active'] == target and state['pending'] is None:
+            return  # Ordinary restarts must preserve edits made with robotctl configure.
+
+        if target not in state['configs']:
+            source = current / 'deploy/robotd.toml'
+            candidate = snapshot(source) if source.exists() else state['configs']['']
+            if candidate is not None:
+                tomllib.loads(candidate['text'])
+            state['configs'][target] = candidate
+        if state['pending'] is None:
+            state['configs'][state['active']] = snapshot(config)
+        # Persist the old config before replacing it. A retry or rollback after power loss
+        # must never mistake the partially applied new config for the old version's backup.
+        state['pending'] = target
+        save(state)
+        candidate = state['configs'][target]
+        config.parent.mkdir(parents=True, exist_ok=True)
+        if candidate is None:
+            config.unlink(missing_ok=True)
+            sync_directory(config.parent)
+        else:
+            atomic_write(config, candidate['text'].encode('utf-8'), candidate['mode'])
+        state['active'] = target
+        state['pending'] = None
+        save(state)
+        print(f'robot-sync-config: configuration now follows {current.resolve().name}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prepare', action='store_true')
+    args = parser.parse_args()
+    synchronize(prepare=args.prepare)

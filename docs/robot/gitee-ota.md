@@ -69,3 +69,11 @@ node --test APP/android/app/src/main/assets/tests/*.test.cjs
 Windows 上设置 `DUCK_TEST_OTA_ONLY=1` 后运行 `APP/android/app/src/main/assets/tests/ui-smoke.cjs`，可用模拟蓝牙桥验证设置页、更新说明、确认/取消、进度与结果，不连接机器人。APK 用 `APP/android/build-apk.ps1` 生成。
 
 `APP/` 当前由仓库 `.gitignore` 忽略。安卓源文件和 APK 已在本地修改，但普通 `git add` 不会包含它们；分享安卓源码时需按项目约定另行归档或调整跟踪范围。
+
+## robotd 配置随 OTA 更新
+
+后续重新打包的版本包含 `deploy/robotd.toml`，版本切换时完整写入主板 `/etc/robot/robotd.toml`。串口、IMU、策略及其它参数均以新包文件为准；此行为只针对 robotd 配置，不覆盖 updater.toml、网络凭据、摄像头方向 drop-in 或其它用户数据。
+
+安装前检查 TOML 语法并保存旧配置，切换后在服务重启前原子替换。备份及进行中的事务记录保存在 `/var/lib/robot/robotd-config/state.json`（仅 root 可读写）。升级失败、手动回退或断电恢复时，robotd 和 mediad 的启动前检查会恢复所选版本对应的配置；首次回退到未携带配置的旧包，也能恢复安装前的板端配置。普通服务重启不覆盖板端手动修改。
+
+已发布的 0.10.0 / 0.10.1 附件不会随源码编辑改变。需要重新制作并发布新版本才能通过 APP 使用此配置更新机制。

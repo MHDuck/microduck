@@ -4,9 +4,9 @@
 # anything here needs `systemctl restart robotd`. Live reload is deferred
 # (docs/design/robotd-design.md §4.2).
 #
-# It lives here, and not under /opt/robot/daemon/releases/<ver>/, on purpose: this is
-# per-robot configuration rather than a shipped default, so it must survive an update
-# *and* a rollback (docs/design/architecture.md §3). The installer never overwrites it.
+# OTA ships this file and installs it at /etc/robot/robotd.toml when switching versions.
+# The previous board configuration is backed up and restored on rollback. Ordinary
+# service restarts preserve local edits. See docs/robot/gitee-ota.md.
 #
 # Every value below is the built-in default. The file may be deleted entirely — an
 # unprovisioned board comes up on these same numbers rather than refusing to start, which
@@ -74,10 +74,8 @@ address = 0x4B
 mounting = "x_up_y_left_z_back"
 
 # Every value below that is commented out shows the built-in default. LEAVE IT COMMENTED
-# unless this robot genuinely needs a different value: install.sh copies this file to
-# /etc/robot/robotd.toml once and never overwrites it, so an uncommented value is frozen on
-# the board forever while releases move on. That is exactly how a fleet ended up standing at
-# kP 120 while the release default said 160.
+# unless this robot needs a different value. New OTA releases replace the complete file;
+# put settings intended for future releases in this source file before packaging.
 
 [control]
 # Control loop rate, Hz.

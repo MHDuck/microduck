@@ -520,6 +520,8 @@ pub struct PolicyParams {
     pub walk: Option<PathBuf>,
     /// Standing policy. Without one the walking policy runs at every velocity.
     pub stand: Option<PathBuf>,
+    /// Measured standing-pose correction, bound to the standing model's SHA-256.
+    pub stand_calibration: Option<PathBuf>,
     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle, shutdown sit
     /// and the seated-boot rise all need it.
     pub sitstand: Option<PathBuf>,
@@ -585,6 +587,7 @@ pub struct ResolvedPolicy {
     pub mode: Mode,
     pub walk: PathBuf,
     pub stand: Option<PathBuf>,
+    pub stand_calibration: Option<PathBuf>,
     pub sitstand: Option<PathBuf>,
     pub ground_pick: Option<PathBuf>,
     pub kick_left: Option<PathBuf>,
@@ -655,6 +658,11 @@ impl PolicyParams {
             mode: self.mode,
             walk: path(&self.walk, Some(walk_default)).expect("walk always has a default"),
             stand: path(&self.stand, stand),
+            stand_calibration: self
+                .stand_calibration
+                .as_ref()
+                .filter(|p| !is_none_sentinel(p))
+                .cloned(),
             sitstand: path(&self.sitstand, sitstand),
             ground_pick: path(&self.ground_pick, ground_pick),
             kick_left: path(&self.kick_left, kick.then_some("ball_kick_left.onnx")),
@@ -756,6 +764,7 @@ impl Default for PolicyParams {
             mode: Mode::Walk,
             walk: None,
             stand: None,
+            stand_calibration: None,
             sitstand: None,
             ground_pick: None,
             kick_left: None,

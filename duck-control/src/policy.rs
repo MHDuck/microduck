@@ -52,6 +52,8 @@ pub enum PolicyError {
     },
     #[error("{path}: invalid policy HOME metadata: {detail}")]
     Metadata { path: PathBuf, detail: String },
+    #[error("{path}: invalid standing calibration: {detail}")]
+    Calibration { path: PathBuf, detail: String },
     #[error("inference failed: {0}")]
     Inference(String),
     /// ONNX Runtime is not installed, or not where it is being looked for.
@@ -198,6 +200,7 @@ pub enum Net {
 pub struct PolicyPaths {
     pub walk: PathBuf,
     pub stand: Option<PathBuf>,
+    pub stand_calibration: Option<PathBuf>,
     pub sitstand: Option<PathBuf>,
     pub ground_pick: Option<PathBuf>,
     pub kick_left: Option<PathBuf>,
@@ -214,6 +217,40 @@ pub struct JointAlignment {
 }
 
 impl JointAlignment {
+    fn add_calibration(&mut self, data: &str, model: &[u8]) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        #[derive(serde::Deserialize)]
+        struct Calibration {
+            model_sha256: String,
+            offset_rad: [f64; ACTION_LEN],
+        }
+        let calibration: Calibration = serde_json::from_str(data).map_err(|e| e.to_string())?;
+        let model_sha256: String = Sha256::digest(model)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if calibration.model_sha256 != model_sha256 {
+            return Err("standing model SHA-256 differs from the captured model".into());
+        }
+        if calibration
+            .offset_rad
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 0.35)
+        {
+            return Err("each correction must be finite and within 0.35 rad (20 degrees)".into());
+        }
+        for ((_, offset), correction) in self
+            .offset
+            .iter_mut()
+            .enumerate()
+            .filter(|(joint, _)| *joint != MOUTH_INDEX)
+            .zip(calibration.offset_rad)
+        {
+            *offset += correction;
+        }
+        Ok(())
+    }
+
     fn from_metadata(
         path: &Path,
         positions: Option<&str>,
@@ -330,9 +367,25 @@ impl Policy {
                 path.as_deref().map(|p| open_warm(p, zero)).transpose()
             }
 
+            let mut stand = open_opt(&paths.stand, &zero)?;
+            if let Some(path) = &paths.stand_calibration {
+                let result = (|| {
+                    let network = stand.as_mut().ok_or("standing policy is not loaded")?;
+                    let model =
+                        std::fs::read(paths.stand.as_ref().unwrap()).map_err(|e| e.to_string())?;
+                    let data = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                    network.alignment.add_calibration(&data, &model)?;
+                    tracing::warn!(path = %path.display(), offset = ?network.alignment.offset, "measured standing calibration loaded");
+                    Ok::<_, String>(())
+                })();
+                result.map_err(|detail| PolicyError::Calibration {
+                    path: path.clone(),
+                    detail,
+                })?;
+            }
             Ok(Self {
                 walk: open_warm(&paths.walk, &zero)?,
-                stand: open_opt(&paths.stand, &zero)?,
+                stand,
                 sitstand: open_opt(&paths.sitstand, &zero)?,
                 ground_pick: open_opt(&paths.ground_pick, &zero)?,
                 kick_left: open_opt(&paths.kick_left, &zero)?,
@@ -536,6 +589,46 @@ mod tests {
             Some(POLICY_NAMES),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn measured_calibration_changes_real_targets_and_undoes_feedback() {
+        use sha2::{Digest, Sha256};
+        let mut alignment = screenshot_alignment();
+        let mut correction = [0.0; ACTION_LEN];
+        correction[4] = 0.12;
+        correction[9] = -0.08;
+        let model_sha256: String = Sha256::digest(b"stand")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let data = serde_json::json!({"model_sha256": model_sha256, "offset_rad": correction});
+        alignment
+            .add_calibration(&data.to_string(), b"stand")
+            .unwrap();
+        let targets = alignment.servo_targets(&[0.0; ACTION_LEN], 1.0);
+        assert!((targets[4] - DEFAULT_POSITION[4] - 0.12).abs() < 1e-12);
+        assert!((targets[10] - DEFAULT_POSITION[10] + 0.08).abs() < 1e-12);
+        assert_eq!(targets[MOUTH_INDEX], DEFAULT_POSITION[MOUTH_INDEX]);
+        let feedback = alignment.policy_positions(&targets);
+        for joint in 0..NUM_JOINTS {
+            assert!((feedback[joint] - alignment.home[joint]).abs() < 1e-12);
+        }
+        let before = alignment.offset;
+        assert!(
+            alignment
+                .add_calibration(&data.to_string(), b"another-model")
+                .is_err()
+        );
+        assert_eq!(alignment.offset, before);
+        let mut invalid = data;
+        invalid["offset_rad"][0] = serde_json::json!(0.36);
+        assert!(
+            alignment
+                .add_calibration(&invalid.to_string(), b"stand")
+                .is_err()
+        );
+        assert_eq!(alignment.offset, before);
     }
 
     #[test]
