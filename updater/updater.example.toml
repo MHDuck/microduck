@@ -105,7 +105,7 @@ golden        = "1.0.0"         # never pruned (§8.2)
 
 [component.daemon.source]
 type           = "gitee_releases"
-repo           = "moheng_robot/microduck_rust"
+repo           = "offerexe/microduck_rust"
 tag_prefix     = "daemon-v"
 manifest_asset = "manifest.json"
 # Tag prefix for per-branch dev builds, so `--ref my-branch` resolves to

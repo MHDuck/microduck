@@ -1,6 +1,6 @@
-# Source carried by the signed release; origin is https://gitee.com/moheng_robot/microduck_rust.git.
+# Source carried by the signed release; origin is https://gitee.com/offerexe/microduck_rust.git.
 [source]
 type = "gitee_releases"
-repo = "moheng_robot/microduck_rust"
+repo = "offerexe/microduck_rust"
 tag_prefix = "daemon-v"
 manifest_asset = "manifest.json"

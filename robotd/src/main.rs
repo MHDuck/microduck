@@ -487,7 +487,7 @@ impl RobotState {
             policies: ArcSwap::from_pointee(PolicyNames::of(&params.resolved_policy())),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
             audio: audio::Audio::default(),
-            speech: speech::Speech::new(PathBuf::from("/home/radxa/microduck-speech/current")),
+            speech: speech::Speech::new(speech::installed_directory()),
             joints: joints::Joints::default(),
             theremin_ready: AtomicBool::new(false),
             chorale_accepted: params.chorale.accept,

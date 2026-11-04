@@ -1,0 +1,17 @@
+[Unit]
+Description=Microduck vision gaze and follow
+After=network.target mediad.service
+Wants=mediad.service
+
+[Service]
+Type=exec
+User=radxa
+Group=radxa
+WorkingDirectory=/home/radxa/microduck-vision
+ExecStart=/usr/local/sbin/robot-vision --detector aruco --marker-id 0 --marker-mm 50
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

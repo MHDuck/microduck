@@ -356,7 +356,7 @@ fi
 if [ -n "${DUCK_RELEASE_VERSION:-}" ]; then
     case "$VERSION" in *[!0-9.]* ) echo "DUCK_RELEASE_VERSION must be a stable major.minor.patch version" >&2; exit 1 ;; esac
     ORIGIN="$(git remote get-url origin)"
-    [ "$ORIGIN" = "https://gitee.com/moheng_robot/microduck_rust.git" ] || { echo "origin does not match deploy/updater-source.toml" >&2; exit 1; }
+    [ "${ORIGIN%.git}" = "https://gitee.com/offerexe/microduck_rust" ] || { echo "origin does not match deploy/updater-source.toml" >&2; exit 1; }
     [ -n "${DUCK_CHANGELOG_FILE:-}" ] || { echo "DUCK_CHANGELOG_FILE is required for a release" >&2; exit 1; }
     set -- "$@" --base-url "${ORIGIN%.git}/releases/download/daemon-v${VERSION}"
 fi
@@ -372,8 +372,8 @@ rm -rf staged dist
 # the revision and not the build time, and the version string carries the push's epoch.
 if [ "$DOCKER" = no ]; then
     echo "==> building $VERSION for the board (zigbuild)"
-    BIN="target/aarch64-unknown-linux-gnu/release"
-    DUCK_REVISION="$SHA" cargo board --bins
+    BIN="${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release"
+    DUCK_REVISION="$SHA" cargo board --locked --bins
 else
     echo "==> building $VERSION for the board (docker)"
     # A separate target directory, not the one `cargo board` writes. The two builds produce the
@@ -457,6 +457,36 @@ cargo run -p xtask -- package \
     --include "updater/systemd/sysusers.d/robot.conf=systemd/sysusers.d/robot.conf" \
     --include "robotd/systemd/robotd.service=systemd/robotd.service" \
     --include "hooks/postinstall=hooks/postinstall" \
+    --include "scripts/check-feature-runtime.sh=scripts/check-feature-runtime.sh" \
+    --include "scripts/robot-vision=scripts/robot-vision" \
+    --include "speech/recognize.py=speech/recognize.py" \
+    --include "speech/prepare.py=speech/prepare.py" \
+    --include "speech/keyboard_input.py=speech/keyboard_input.py" \
+    --include "speech/remote_input.py=speech/remote_input.py" \
+    --include "speech/catalog.json=speech/catalog.json" \
+    --include "speech/keywords_raw.txt=speech/keywords_raw.txt" \
+    --include "speech/requirements.txt=speech/requirements.txt" \
+    --include "speech/README.md=speech/README.md" \
+    --include "vision_follow/serve.py=vision_follow/serve.py" \
+    --include "vision_follow/aruco_detector.py=vision_follow/aruco_detector.py" \
+    --include "vision_follow/aruco_tools.py=vision_follow/aruco_tools.py" \
+    --include "vision_follow/app.js=vision_follow/app.js" \
+    --include "vision_follow/core.js=vision_follow/core.js" \
+    --include "vision_follow/aruco_client.js=vision_follow/aruco_client.js" \
+    --include "vision_follow/index.html=vision_follow/index.html" \
+    --include "vision_follow/aruco_5x5_50_id0_50mm.svg=vision_follow/aruco_5x5_50_id0_50mm.svg" \
+    --include "vision_follow/chessboard_9x6_20mm.svg=vision_follow/chessboard_9x6_20mm.svg" \
+    --include "vision_follow/requirements.txt=vision_follow/requirements.txt" \
+    --include "vision_follow/README.md=vision_follow/README.md" \
+    --include "speech/models/zh-en-kws-3m-20251220/decoder-epoch-13-avg-2-chunk-8-left-64.onnx=speech/models/zh-en-kws-3m-20251220/decoder-epoch-13-avg-2-chunk-8-left-64.onnx" \
+    --include "speech/models/zh-en-kws-3m-20251220/en.phone=speech/models/zh-en-kws-3m-20251220/en.phone" \
+    --include "speech/models/zh-en-kws-3m-20251220/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx=speech/models/zh-en-kws-3m-20251220/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx" \
+    --include "speech/models/zh-en-kws-3m-20251220/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx=speech/models/zh-en-kws-3m-20251220/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx" \
+    --include "speech/models/zh-en-kws-3m-20251220/keywords.txt=speech/models/zh-en-kws-3m-20251220/keywords.txt" \
+    --include "speech/models/zh-en-kws-3m-20251220/keywords_raw.txt=speech/models/zh-en-kws-3m-20251220/keywords_raw.txt" \
+    --include "speech/models/zh-en-kws-3m-20251220/manifest.json=speech/models/zh-en-kws-3m-20251220/manifest.json" \
+    --include "speech/models/zh-en-kws-3m-20251220/tokens.txt=speech/models/zh-en-kws-3m-20251220/tokens.txt" \
+    --include "vision_follow/systemd/vision-follow.service=systemd/vision-follow.service" \
     --include "scripts/setup-gstreamer.sh=scripts/setup-gstreamer.sh" \
     --include "duck-detect/models/duck_detect.rknn=models/duck_detect.rknn" \
     --include "duck-detect/models/duck_detect.onnx=models/duck_detect.onnx" \

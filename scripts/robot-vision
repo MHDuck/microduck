@@ -1,0 +1,6 @@
+#!/bin/sh
+# Kept outside current so rolling back to a release without vision still starts the old service.
+set -eu
+source=/opt/robot/daemon/current/vision_follow/serve.py
+[ -f "$source" ] || source=/home/radxa/microduck-vision/serve.py
+exec /home/radxa/microduck-vision/.venv/bin/python "$source" "$@"

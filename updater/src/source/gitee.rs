@@ -311,7 +311,7 @@ mod tests {
         ] {
             assert!(!valid_repo(repo));
         }
-        assert!(valid_repo("moheng_robot/microduck_rust"));
+        assert!(valid_repo("offerexe/microduck_rust"));
         for url in [
             "http://gitee.com/a",
             "https://gitee.com.evil.test/a",

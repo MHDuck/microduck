@@ -37,6 +37,11 @@ SBIN_DIR=/usr/local/sbin
 
 # Hooks run with the release directory as their working directory.
 
+if [ -f scripts/robot-vision ]; then
+    mkdir -p "$SBIN_DIR"
+    install -m 755 scripts/robot-vision "$SBIN_DIR/robot-vision"
+fi
+
 # The recovery scripts, copied out for the same reason as the units below and one more: they are what
 # runs when this release cannot start, so they must not be read through `current`. A warning and not
 # a failure — a release that cannot install them is still a release worth having, and `install.sh`

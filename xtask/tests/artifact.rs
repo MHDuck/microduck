@@ -154,7 +154,7 @@ fn packaged_release(site: &str) -> BTreeMap<String, (u32, Vec<u8>)> {
         .arg(&notes)
         .arg("--base-url")
         .arg(format!(
-            "https://gitee.com/moheng_robot/microduck_rust/releases/download/daemon-v{version}"
+            "https://gitee.com/offerexe/microduck_rust/releases/download/daemon-v{version}"
         ))
         .arg("--zstd-level")
         .arg("1");
@@ -181,7 +181,7 @@ fn packaged_release(site: &str) -> BTreeMap<String, (u32, Vec<u8>)> {
         manifest["url"]
             .as_str()
             .unwrap()
-            .starts_with("https://gitee.com/moheng_robot/microduck_rust/")
+            .starts_with("https://gitee.com/offerexe/microduck_rust/")
     );
     assert_eq!(local["url"], format!("{channel}-{version}.tar.zst"));
 
@@ -231,6 +231,30 @@ fn the_artifact_carries_what_install_sh_reads() {
             entries.contains_key("deploy/updater-source.toml"),
             "the signed release must carry its online source"
         );
+        for path in [
+            "speech/recognize.py",
+            "speech/prepare.py",
+            "speech/catalog.json",
+            "scripts/check-feature-runtime.sh",
+            "scripts/robot-vision",
+            "vision_follow/serve.py",
+            "vision_follow/aruco_detector.py",
+            "vision_follow/index.html",
+            "systemd/vision-follow.service",
+        ] {
+            assert!(entries.contains_key(path), "release is missing {path}");
+        }
+        let catalog: serde_json::Value =
+            serde_json::from_slice(&entries["speech/catalog.json"].1).unwrap();
+        let model = catalog["default"].as_str().unwrap();
+        for key in ["encoder", "decoder", "joiner", "tokens", "lexicon"] {
+            let file = catalog["models"][model][key].as_str().unwrap();
+            assert!(entries.contains_key(&format!("speech/models/{model}/{file}")));
+        }
+        for file in ["manifest.json", "keywords.txt", "keywords_raw.txt"] {
+            assert!(entries.contains_key(&format!("speech/models/{model}/{file}")));
+        }
+        assert!(!entries.keys().any(|path| path.contains("/.venv/")));
         // install.sh dies outright without these two: "a robot without it has nothing to run".
         for unit in ["systemd/updaterd.service", "systemd/robotd.service"] {
             assert!(

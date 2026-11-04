@@ -23,6 +23,16 @@ const ADAPTER: &str = concat!(
 );
 const FRESH: Duration = Duration::from_millis(400);
 
+pub fn installed_directory() -> PathBuf {
+    let release = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("speech")));
+    match release.filter(|dir| dir.join("recognize.py").is_file()) {
+        Some(directory) => directory,
+        None => PathBuf::from("/home/radxa/microduck-speech/current"),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Request {
     epoch: u64,
@@ -335,7 +345,11 @@ mod tests {
             directory.path().join(".venv/bin/python"),
         )
         .unwrap();
-        std::fs::write(directory.path().join("recognize.py"), "raise SystemExit(2)\n").unwrap();
+        std::fs::write(
+            directory.path().join("recognize.py"),
+            "raise SystemExit(2)\n",
+        )
+        .unwrap();
         let mut state = RobotState::new(&super::super::Params::default(), false, false);
         state.speech = Speech::new(directory.path().into());
         let state = Arc::new(state);

@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(config.auto_apply, AutoApply::Off);
         assert_eq!(config.allow_users, vec!["btd"]);
         assert!(matches!(&config.component("daemon").unwrap().source,
-            SourceConfig::GiteeReleases { repo, .. } if repo == "moheng_robot/microduck_rust"));
+            SourceConfig::GiteeReleases { repo, .. } if repo == "offerexe/microduck_rust"));
         assert!(old.contains("github_releases"));
     }
 
@@ -731,7 +731,7 @@ mod tests {
         for cfg in [&config, &migrated] {
             assert!(matches!(&cfg.component("daemon").unwrap().source,
                 SourceConfig::GiteeReleases { repo, tag_prefix, .. }
-                if repo == "moheng_robot/microduck_rust" && tag_prefix == "daemon-v"));
+                if repo == "offerexe/microduck_rust" && tag_prefix == "daemon-v"));
             assert_eq!(cfg.auto_apply, AutoApply::Off);
         }
     }

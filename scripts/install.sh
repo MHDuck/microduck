@@ -91,7 +91,7 @@ fetch() {
 
 check_environment() {
     if [ "$(id -u)" != 0 ]; then
-        die "run as root with sudo sh scripts/install.sh"
+        die "run as root with sudo sh /path/to/microduck/scripts/install.sh"
     fi
 
     arch="$(uname -m)"

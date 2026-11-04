@@ -995,7 +995,7 @@ mod tests {
     /// `install_*` steps only a fresh install performs, and why a board that only updates does
     /// not need them. Each of these is a decision belonging to the board rather than to a
     /// release, which is the only reason a release may leave it alone.
-    const FIRST_INSTALL_ONLY: [(&str, &str); 3] = [
+    const FIRST_INSTALL_ONLY: [(&str, &str); 2] = [
         (
             "install_config",
             "/etc/robot/*.toml belongs to the board: install.sh will not overwrite an existing \
@@ -1005,11 +1005,6 @@ mod tests {
             "install_dev_key",
             "a trust anchor is the operator's decision. A release that installed trusted keys \
              would be granting itself trust",
-        ),
-        (
-            "install_token_dropin",
-            "the fetch credential is supplied by whoever runs the install and is never in an \
-             artifact; a customer robot never has one at all",
         ),
     ];
 
@@ -1201,7 +1196,7 @@ mod tests {
             &"1.2.3".parse().unwrap(),
             "daemon-staging-v1.2.3",
             "daemon-v1.2.3",
-            "moheng_robot/microduck_rust",
+            "offerexe/microduck_rust",
             &staged,
             &out,
             None,
@@ -1211,7 +1206,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(
             value["url"],
-            "https://gitee.com/moheng_robot/microduck_rust/releases/download/daemon-v1.2.3/daemon-1.2.3.tar.zst"
+            "https://gitee.com/offerexe/microduck_rust/releases/download/daemon-v1.2.3/daemon-1.2.3.tar.zst"
         );
         assert_eq!(
             value["sig_url"],
@@ -1616,7 +1611,11 @@ mod tests {
                     continue;
                 }
                 for after in line.split("sh ").skip(1) {
-                    let target = after.split_whitespace().next().unwrap_or_default();
+                    let target = after
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_start_matches('"');
                     // Only file-looking targets matter: `sudo sh` with nothing after it is the
                     // documented pipe form, and `$0`/`${VAR}` resolve at runtime.
                     if !target.ends_with(".sh") && !target.ends_with(".sh\"") {

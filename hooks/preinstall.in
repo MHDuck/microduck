@@ -214,6 +214,10 @@ install_npu() {
     fi
 }
 
+if [ -f scripts/check-feature-runtime.sh ]; then
+    sh scripts/check-feature-runtime.sh
+fi
+
 have="$(installed_onnx)"
 
 if at_least "$have" "$ONNX_FLOOR"; then

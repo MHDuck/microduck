@@ -87,7 +87,7 @@ keep_previous = 1
 # Release repository resolved from this checkout's origin. Offline apply --from remains available.
 [component.daemon.source]
 type = "gitee_releases"
-repo = "moheng_robot/microduck_rust"
+repo = "offerexe/microduck_rust"
 tag_prefix = "daemon-v"
 manifest_asset = "manifest.json"
 
