@@ -170,9 +170,11 @@ elif sys.argv[1:3] == ['-m', 'pip']:
 
     def test_host_bootstrap_installs_missing_tools_and_reuses_them(self):
         script = self.write(self.root / "setup-build.sh", (ROOT / "setup-build.sh").read_text())
+        self.write(self.root / "scripts/cn-mirrors.sh", (ROOT / "scripts/cn-mirrors.sh").read_text()
+                   .replace("/etc/apt", '"' + str(self.root / "apt") + '"'))
         self.python_fixture()
-        self.fake("id", "print('1000')\n")
-        self.fake("sudo", "sys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+        self.fake("id", "print('0' if os.environ.get('FAKE_ROOT') else '1000')\n")
+        self.fake("sudo", "sys.exit(subprocess.run(sys.argv[1:], env=dict(os.environ, FAKE_ROOT='1')).returncode)\n")
         self.fake("dpkg-query", "print('installed' if pathlib.Path(os.environ['HOME'], 'apt-done').exists() else '')\n")
         self.fake("apt-get", "if 'openssh-client' in sys.argv: pathlib.Path(os.environ['HOME'], 'apt-done').touch()\n")
         self.fake("add-apt-repository", "pass\n")
@@ -185,7 +187,8 @@ printf ':\\n' > "$HOME/.cargo/env"
         self.fake("rustc", "print('rustc 1.90.0' if pathlib.Path(os.environ['HOME'], 'rust-ready').exists() else 'rustc 1.88.0')\n")
         self.fake("cargo", "pass\n")
         self.fake("cargo-zigbuild", "pass\n")
-        self.fake("uv", "pass\n")
+        self.fake("uv", "assert os.environ['UV_DEFAULT_INDEX'] == os.environ['PIP_INDEX_URL']\n"
+                  "assert os.environ['UV_PYTHON_INSTALL_MIRROR'].startswith('https://mirror.nju.edu.cn/')\n")
         self.env["SYSTEM_PYTHON"] = "3.10"
         self.run_script(script)
         calls = self.calls()
@@ -301,7 +304,7 @@ main "$@"
         self.env["XH_BIN_DIR"] = str(binaries)
         self.write(self.root / "deploy/robotd.toml", "new config")
         self.write(self.root / "policies/walk.onnx", "model")
-        for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py"):
+        for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py", "capture-stand-calibration.py"):
             self.write(self.root / "scripts" / name, f"new {name}")
         board_temp = tempfile.TemporaryDirectory(prefix="duck-push-")
         self.addCleanup(board_temp.cleanup)
@@ -346,6 +349,7 @@ path.write_text(json.dumps(states))
     def test_push_updates_three_binaries_and_restarts_in_order(self):
         script, binaries, release, states = self.push_fixture()
         self.run_script(script, "radxa@board")
+        self.assertTrue((release / "scripts/capture-stand-calibration.py").is_file())
         for name in ("robotd", "mediad", "padd"):
             self.assertEqual((release / "bin" / name).read_bytes(), (binaries / name).read_bytes())
             self.assertTrue(json.loads(states.read_text())[name])
@@ -402,6 +406,7 @@ path.write_text(json.dumps(states))
 
     def provision_fixture(self):
         script = self.write(self.root / "scripts/provision-board.sh", (ROOT / "scripts/provision-board.sh").read_text())
+        self.write(self.root / "scripts/cn-mirrors.sh", (ROOT / "scripts/cn-mirrors.sh").read_text())
         self.write(self.root / "speech/.venv/bin/python", '#!/bin/sh\nexit "${PIP_EXIT:-0}"\n')
         self.write(self.root / "setup-build.sh", '#!/bin/sh\necho bootstrap >> "$CALLS.steps"\n')
         self.write(self.home / ".cargo/env", ":\n")
@@ -444,6 +449,8 @@ if 'wc -c' in cmd: print('0')
         self.assertIn("speech --install radxa@board ", steps)
         self.assertTrue(any("before-provision." in call[-1] for call in self.calls() if call[0] == "ssh"))
         self.assertTrue((self.home / ".ssh/id_ed25519.pub").is_file())
+        stage = next(call[-1] for call in self.calls() if call[0] == "ssh" and "sudo env " in call[-1])
+        self.assertLess(stage.index("cn-mirrors.sh' --apt"), stage.index("deploy-board.sh"))
 
     def test_provision_new_board_and_failure_stop(self):
         script = self.provision_fixture()
@@ -455,6 +462,126 @@ if 'wc -c' in cmd: print('0')
         self.assertNotIn("speech --install", steps)
         self.assertFalse(any("before-provision." in call[-1] for call in self.calls() if call[0] == "ssh"))
         self.assertTrue(any(call[0] == "scp" and call[-1].endswith("/tmp/team.dev.pub") for call in self.calls()))
+
+    def test_apt_mirrors_preserve_suites_keys_vendors_and_original_backup(self):
+        script = self.write(self.root / "scripts/cn-mirrors.sh", (ROOT / "scripts/cn-mirrors.sh").read_text()
+                            .replace("/etc/apt", '"' + str(self.root / "apt") + '"'))
+        self.fake("id", "print('0')\n")
+        original = ("deb [signed-by=/key.gpg] http://archive.ubuntu.com/ubuntu/ noble main universe\n"
+                    "deb http://us.archive.ubuntu.com/ubuntu noble-updates main\n"
+                    "deb http://security.ubuntu.com/ubuntu noble-security main\n"
+                    "deb http://ports.ubuntu.com/ubuntu-ports noble main\n"
+                    "deb https://ftp.cn.debian.org/debian trixie main\n"
+                    "deb https://apt.armbian.com trixie main\n"
+                    "deb https://vendor.example/repo stable main\n")
+        sources = self.write(self.root / "apt/sources.list", original)
+        deb822 = ("Types: deb\nURIs: https://deb.debian.org/debian http://deb.debian.org/debian-security\n"
+                  "Suites: trixie trixie-security\nComponents: main non-free-firmware\nSigned-By: /debian.gpg\n"
+                  "\nTypes: deb\nURIs: http://security.debian.org/debian-security/\nSuites: trixie-security\n")
+        debian = self.write(self.root / "apt/sources.list.d/debian.sources", deb822)
+        self.run_script(script, "--apt")
+        changed = sources.read_text()
+        for suffix in ("/ubuntu/ noble", "/ubuntu noble-updates", "/ubuntu noble-security",
+                       "/ubuntu-ports noble", "/debian trixie", "/armbian trixie"):
+            self.assertIn("https://mirrors.tuna.tsinghua.edu.cn" + suffix, changed)
+        self.assertIn("[signed-by=/key.gpg]", changed)
+        self.assertIn("deb https://vendor.example/repo stable main", changed)
+        changed_debian = debian.read_text()
+        self.assertEqual(changed_debian, deb822.replace("https://deb.debian.org/", "https://mirrors.tuna.tsinghua.edu.cn/")
+                         .replace("http://deb.debian.org/", "https://mirrors.tuna.tsinghua.edu.cn/")
+                         .replace("http://security.debian.org/debian-security/", "https://mirrors.tuna.tsinghua.edu.cn/debian-security"))
+        self.run_script(script, "--apt")
+        self.assertEqual(sources.read_text(), changed)
+        self.assertEqual(Path(str(sources) + ".before-cn.bak").read_text(), original)
+        self.assertEqual(Path(str(debian) + ".before-cn.bak").read_text(), deb822)
+
+    def web_fixture(self):
+        script = self.write(self.root / "scripts/web.sh", (ROOT / "scripts/web.sh").read_text())
+        web = self.root / "tools/servo-web"
+        self.write(web / "server.py", "updated server")
+        self.write(web / "deploy-board.sh", '#!/bin/sh\necho "install $*" >> "$CALLS.steps"\nexit "${INSTALL_EXIT:-0}"\n')
+        self.write(web / "package.py", '''import hashlib, tarfile
+from pathlib import Path
+root = Path(__file__).parent
+(root / "dist").mkdir(exist_ok=True)
+archive = root / "dist/servo-web-board.tar.gz"
+with tarfile.open(archive, "w:gz") as bundle:
+    for name in ("server.py", "deploy-board.sh"):
+        bundle.add(root / name, arcname=name)
+archive.with_suffix(".gz.sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\\n")
+''')
+        app = self.remote / "microduck/tools/servo-web"
+        self.write(app / ".venv/bin/python", "existing environment")
+        for name in ("directions.json", "poses/custom.json", "calib/local.json", "data/record.wav"):
+            self.write(app / name, "board data")
+        self.fake("ssh", "env=dict(os.environ, HOME=os.environ['REMOTE'])\n"
+                  "sys.exit(subprocess.run(['bash', '-c', sys.argv[-1]], env=env).returncode)\n")
+        self.fake("scp", """
+separator = ']:' if ']:' in sys.argv[-1] else ':'
+target = pathlib.Path(os.environ['REMOTE']) / sys.argv[-1].split(separator, 1)[1]
+for name in sys.argv[-3:-1]:
+    shutil.copyfile(name, target / pathlib.Path(name).name)
+if os.environ.get('CORRUPT_UPLOAD'):
+    (target / 'servo-web-board.tar.gz').write_bytes(b'corrupt')
+""")
+        self.fake("systemctl", """
+active = pathlib.Path(os.environ['REMOTE']) / 'active'
+if sys.argv[1] == 'show': print(pathlib.Path(os.environ['REMOTE']) / 'microduck/tools/servo-web')
+elif sys.argv[1] == 'is-active': sys.exit(0 if active.exists() else 3)
+elif sys.argv[1] == 'stop': active.unlink()
+elif sys.argv[1] == 'restart': active.touch()
+else: sys.exit('unexpected systemctl call')
+""")
+        self.fake("sudo", "sys.exit(0 if sys.argv[1:] == ['-v'] else subprocess.run(sys.argv[1:]).returncode)\n")
+        return script, app
+
+    def test_web_update_preserves_data_and_only_restarts_active_service(self):
+        script, app = self.web_fixture()
+        for active in (False, True):
+            with self.subTest(active=active):
+                if active:
+                    (self.remote / "active").touch()
+                self.log.unlink(missing_ok=True)
+                self.run_script(script, "radxa@2001:db8::1")
+                self.assertEqual((app / "server.py").read_text(), "updated server")
+                for name in ("directions.json", "poses/custom.json", "calib/local.json", "data/record.wav"):
+                    self.assertEqual((app / name).read_text(), "board data")
+                self.assertEqual((self.remote / "active").exists(), active)
+                changes = [call for call in self.calls() if call[:2] == ["sudo", "systemctl"]]
+                self.assertEqual(changes, [["sudo", "systemctl", "stop", "servo-web.service"],
+                                           ["sudo", "systemctl", "restart", "servo-web.service"]] if active else [])
+                self.assertFalse(Path(str(self.log) + ".steps").exists())
+                self.assertFalse(list(self.remote.glob(".servo-web-update-*")))
+                self.assertTrue(next(call for call in self.calls() if call[0] == "scp")[-1].startswith("radxa@[2001:db8::1]:"))
+
+    def test_web_bad_checksum_does_not_stop_or_overwrite(self):
+        script, app = self.web_fixture()
+        self.write(app / "server.py", "old server")
+        (self.remote / "active").touch()
+        self.env["CORRUPT_UPLOAD"] = "1"
+        self.run_script(script, "radxa@board", success=False)
+        self.assertEqual((app / "server.py").read_text(), "old server")
+        self.assertTrue((self.remote / "active").exists())
+        self.assertFalse(any(call[0] == "sudo" for call in self.calls()))
+
+    def test_web_missing_install_and_explicit_install(self):
+        script, app = self.web_fixture()
+        (app / ".venv/bin/python").unlink()
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("--install", result.stderr)
+        self.assertFalse((app / "server.py").exists())
+        self.run_script(script, "--install", "radxa@board")
+        self.assertIn("install /dev/ttyS4 --install-only", Path(str(self.log) + ".steps").read_text())
+        self.assertFalse((self.remote / "active").exists())
+
+    def test_web_install_failure_stops_before_restart_and_success_message(self):
+        script, _ = self.web_fixture()
+        (self.remote / "active").touch()
+        self.env["INSTALL_EXIT"] = "7"
+        result = self.run_script(script, "--install", "radxa@board", success=False)
+        self.assertNotIn("update complete", result.stdout)
+        self.assertFalse((self.remote / "active").exists())
+        self.assertFalse(any(call[:3] == ["sudo", "systemctl", "restart"] for call in self.calls()))
 
 
 if __name__ == "__main__":

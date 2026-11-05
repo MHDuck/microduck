@@ -39,8 +39,10 @@
 
 use std::net::SocketAddr;
 
+use crate::diagnostics::Diagnostics;
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::http::header;
 use axum::response::Html;
 use axum::routing::get;
 use duck_ipc_proto as proto;
@@ -72,7 +74,7 @@ pub fn page(signalling_port: u32) -> String {
 /// Returns only on failure — a bind that was refused, or a listener that died. The caller decides
 /// what that costs; in `mediad` it costs the page and not the video, because a robot that streams
 /// and answers control calls with no console is a great deal better than one that does neither.
-pub async fn serve(host: &str, port: u16, page: String) -> Result<()> {
+pub async fn serve(host: &str, port: u16, page: String, diagnostics: Diagnostics) -> Result<()> {
     let address: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("{host}:{port} is not an address to listen on"))?;
@@ -81,14 +83,30 @@ pub async fn serve(host: &str, port: u16, page: String) -> Result<()> {
         .with_context(|| format!("could not listen on {address}"))?;
 
     tracing::info!(%address, "serving the console");
-    axum::serve(listener, router(page))
+    axum::serve(listener, router(page, diagnostics))
         .await
         .context("the console's listener stopped")
 }
 
-/// One route, returning `page`.
-fn router(page: String) -> Router {
-    Router::new().route("/", get(move || std::future::ready(Html(page))))
+/// Diagnostics remain reachable without a camera or a WebRTC connection.
+fn router(page: String, diagnostics: Diagnostics) -> Router {
+    Router::new()
+        .route("/", get(move || std::future::ready(Html(page))))
+        .route(
+            "/api/diagnostics",
+            get(move || {
+                let diagnostics = diagnostics.clone();
+                async move {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        diagnostics.snapshot().await.to_string(),
+                    )
+                }
+            }),
+        )
 }
 
 #[cfg(test)]
@@ -140,7 +158,14 @@ mod tests {
             .expect("a loopback port");
         let address = listener.local_addr().expect("the port it took");
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router(page(8443))).await;
+            let _ = axum::serve(
+                listener,
+                router(
+                    page(8443),
+                    Diagnostics::new("/dev/video0".into(), "default".into()),
+                ),
+            )
+            .await;
         });
 
         let mut stream = tokio::net::TcpStream::connect(address)
@@ -166,6 +191,37 @@ mod tests {
             !answer.contains(PORT_TOKEN),
             "the page went out over the wire with its port token still in it"
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_http_works_without_video_or_robotd_and_is_not_cached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let state = Diagnostics::new(dir.path().join("absent-camera"), "default".into());
+        state.pipeline_failed("camera missing".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router("console".into(), state))
+                .await
+                .unwrap();
+        });
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET /api/diagnostics HTTP/1.1\r\nHost: robot\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        let (headers, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.contains("cache-control: no-store"));
+        assert!(headers.contains("application/json"));
+        let response: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(response["media"]["camera"]["present"], false);
+        assert_eq!(response["media"]["pipeline"]["state"], "failed");
+        assert!(response["robot"]["diagnostics"].is_array());
+        task.abort();
     }
 
     /// The token is in the page, spelled the way this module spells it. Without this, a rename on

@@ -255,6 +255,25 @@ impl Model {
                 input.into()
             }
             Kind::Text | Kind::OptionalPath => input.into(),
+            Kind::JointOffsets => {
+                let numbers = input
+                    .strip_prefix('[')
+                    .and_then(|value| value.strip_suffix(']'))
+                    .unwrap_or(input);
+                let values = numbers
+                    .split(',')
+                    .map(|word| word.trim().parse::<f64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "give 14 comma-separated radians".to_owned())?;
+                if values.len() != 14 || values.iter().any(|value| !value.is_finite()) {
+                    return Err("give exactly 14 finite radians; omit the mouth".to_owned());
+                }
+                let mut array = toml_edit::Array::new();
+                for value in values {
+                    array.push(value);
+                }
+                array.into()
+            }
             Kind::IntegerList => {
                 let mut array = toml_edit::Array::new();
                 for word in input.split(',') {
@@ -883,6 +902,24 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_offset_editor_accepts_fourteen_finite_radians() {
+        let mut model = Model::from_text(Path::new("/test/robotd.toml"), "").unwrap();
+        let entry = robotd_params::registry::entry_for("policy.joint_offset").unwrap();
+        model
+            .edit(entry, "0,-0.1573,0,0,0,0.1,0.3,0,0,0,0.08,0,0,0")
+            .unwrap();
+        let parsed: robotd_params::Params = toml::from_str(&model.rendered()).unwrap();
+        assert_eq!(parsed.policy.joint_offset[6], 0.3);
+        model
+            .edit(entry, "[0,-0.1573,0,0,0,0.1,0.2,0,0,0,0.08,0,0,0]")
+            .unwrap();
+        let parsed: robotd_params::Params = toml::from_str(&model.rendered()).unwrap();
+        assert_eq!(parsed.policy.joint_offset[6], 0.2);
+        assert!(model.edit(entry, "0, 0").is_err());
+        assert!(model.edit(entry, "nan,0,0,0,0,0,0,0,0,0,0,0,0,0").is_err());
+    }
 
     /// The shipped example, which is real config with real comments — the thing edits must
     /// not destroy.

@@ -21,6 +21,35 @@ sudo systemctl status servo-web --no-pager -l
 已用旧脚本初始化、提示 `Unit servo-web.service not found` 的板子无需重刷或重跑整套初始化，
 按下面的独立部署步骤补装即可。
 
+## 从电脑快速更新（Linux / WSL）
+
+```bash
+bash scripts/web.sh radxa@192.168.3.122
+```
+
+仅打包、上传并校验本仓库的 servo-web，不编译 Rust、不重启板子。
+已运行的调试台会短暂停止并重启；原本停止的调试台保持停止。
+更新后刷新浏览器。板端 `directions.json`、`poses/`、`calib/`、`data/` 和持久 IMU 标定保留。
+此快捷方式复用现有虚拟环境和服务；首次安装或依赖、服务配置有变化时使用：
+
+```bash
+bash scripts/web.sh --install radxa@192.168.3.122
+```
+
+`--install` 使用国内 APT / pip 源重新运行安装流程，仍只恢复原本已运行的调试台。
+板端需要普通用户 SSH 登录和 sudo；首次启动调试台前仍需托稳机器人。
+
+部署下载默认：pip / uv 软件包、Ubuntu / Debian / Armbian APT、交叉编译 Debian sysroot
+使用清华源，uv 的 Python 本体使用南京大学镜像，Rust 使用 rsproxy（Cargo 已在 `.cargo/config.toml` 配置）。
+APT 同时支持 `.list` 和 `.sources`，首次修改前保存 `.before-cn.bak`，保留版本、组件及签名配置。
+可用 `PIP_INDEX_URL`、`UV_DEFAULT_INDEX`、`UV_PYTHON_INSTALL_MIRROR`、`RUSTUP_DIST_SERVER`、
+`RUSTUP_UPDATE_ROOT`、`DUCK_DEBIAN_MIRROR` 指定其他下载源。
+模型及厂商专用二进制仍使用项目固定的上游文件或本地缓存，不随包源切换更换模型或版本。
+配置依据：[uv 环境变量](https://docs.astral.sh/uv/reference/environment/#uv_python_install_mirror)、
+[清华 Ubuntu](https://mirrors.tuna.tsinghua.edu.cn/help/ubuntu/)、
+[Debian](https://mirrors.tuna.tsinghua.edu.cn/help/debian/)、
+[Armbian](https://mirrors.tuna.tsinghua.edu.cn/help/armbian/) 镜像帮助。
+
 ## Windows PowerShell
 
 ```powershell
@@ -100,6 +129,24 @@ VL53L5CX 保留原始分区顺序，没有旋转或镜像。
 程序不修改启动 overlay；需要板子已经具备交接文档中的 I²C3、I²C4、I²S3 和 IMX219 驱动配置。
 
 照片和录音保存在 `data/`，只保留最近一次测试文件；无自动录音、自动播放或自动拍照。
+
+## IMU 俯仰/横滚标定
+
+1. 在 servo-web 发送已调好的站姿，等待机身站稳。
+2. 在板端 IMU 面板点击“记录偏移”。这会把当前姿态作为机身水平参考。
+3. 服务读取约 2 秒新鲜静止样本；数据过期或运动过大时不保存，保留原记录。
+4. 保存成功后，结束调试台并按原流程启动 `robotd`。它在下次启动时读取标定，
+   对四元数、重力和角速度使用同一安装旋转补偿；运行中的控制器不会自动切换标定。
+
+此记录是每台机器的参数，路径固定为 `/var/lib/robot/imu-calibration/offset.json`。
+安装脚本只创建该目录，所有者为安装时的普通用户和其主组，目录权限 `0755`；
+网页以普通用户原子保存文件，文件权限 `0644`，供 `robotd` 读取。
+重复安装、新版运行包和 daemon OTA 更新都保留已有文件，不写入默认角度或自动采集。
+运行包只携带标定代码，不携带任何机器的 `offset.json`。尚未记录时不增加补偿。
+
+首次安装新版调试台时运行 `deploy-board.sh`，以准备持久目录权限；只解压文件不会创建目录。
+该标定把选定参考姿态定义为水平，不等于独立测得了 IMU 的机械安装误差。
+页面“显示归零”仅改变可视化参考，不保存此标定，也不改变 `robotd` 的输入。
 
 ## 电机过流保护
 
@@ -247,3 +294,5 @@ python tools/servo-web/package.py
 输出 `tools/servo-web/dist/servo-web-board.tar.gz` 和 SHA256 校验文件。
 `.gitignore` 排除部署包、虚拟环境、运行时配置、校准、日志、照片和录音；
 `defaults/` 的默认方向和姿态、Hello 样本、模型和本地 3D 库保留在源码中。
+`imu_calibration.py` 随包分发；`/var/lib/robot/imu-calibration/offset.json` 是板端独立数据，
+不放入 `defaults/` 或任何发布包，重新安装和升级时不会覆盖。

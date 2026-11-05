@@ -64,9 +64,8 @@ User=mediad
 Group=mediad
 SupplementaryGroups=video render robot
 
-# Restart=always for padd's reason: mediad exits when it cannot start a pipeline, and a missing
-# plugin or an unopenable device node is a state to retry rather than one to stay down in — a
-# provisioning run that installs the plugins should be enough to bring it up without a reboot.
+# Restart after a process failure. A pipeline startup failure keeps the HTTP console and
+# /api/diagnostics available; after fixing the device or plugins, restart mediad to retry video.
 Restart=always
 RestartSec=5s
 
@@ -98,7 +97,7 @@ CapabilityBoundingSet=
 # GStreamer does not search /usr/local/lib/gstreamer-1.0 by default — its built-in path is the
 # distro's /usr/lib/aarch64-linux-gnu/gstreamer-1.0, which the plugins deliberately avoid so that
 # an apt operation cannot replace or remove them. So this is not optional: without it mpph264enc
-# and webrtcsink do not exist, and the daemon says so and exits.
+# and webrtcsink do not exist; the daemon reports the failure through HTTP diagnostics.
 Environment=GST_PLUGIN_PATH=/usr/local/lib/gstreamer-1.0
 Environment=RUST_LOG=info
 StandardOutput=journal
@@ -121,15 +120,14 @@ RuntimeDirectory=mediad
 #
 # It was absent while `mediad` had never started on a board. It has, so it is here.
 #
-# **A missing GStreamer stack prevents startup.** This is visible in `robotctl health` as a unit
-# that is not running, and does not touch the control
-# loop, BLE, the pad or an update:
+# Missing shared libraries can prevent the process starting. Missing plugins instead leave
+# HTTP diagnostics available. Neither failure affects the control loop, BLE, the pad or updates:
 #
 #   * **A board with no GStreamer stack.** Provisioning installs it, and so does the pre-install
 #     hook of every update — `hooks/preinstall` runs the release's own `setup-gstreamer.sh` — so a
 #     board reaching this state has had both fail, most likely for want of network. The pipeline
-#     cannot start, `Restart=always` retries every five seconds, and re-running it by hand is
-#     `sudo /usr/local/sbin/robot-setup-gstreamer`.
+#     cannot start, but HTTP diagnostics remain available. Re-run
+#     `sudo /usr/local/sbin/robot-setup-gstreamer`, then `sudo systemctl restart mediad`.
 # A missing camera is reported when a video consumer connects; it no longer prevents startup.
 #
 # `WantedBy=multi-user.target` rather than a `.wants` symlink somebody adds: the release owns which

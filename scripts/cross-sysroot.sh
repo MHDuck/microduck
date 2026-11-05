@@ -28,7 +28,7 @@ CACHE="${SYSROOT}/.cache"
 # Debian 13. The robot runs Armbian on a trixie userland and takes GStreamer from the Debian
 # archive — `apt-cache policy` on a provisioned board shows deb.debian.org and security.debian.org
 # with no Armbian multimedia overlay — so this is the same archive the board installs from.
-MIRROR="${DUCK_DEBIAN_MIRROR:-https://deb.debian.org/debian}"
+MIRROR="${DUCK_DEBIAN_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/debian}"
 SUITE="${DUCK_DEBIAN_SUITE:-trixie}"
 ARCH=arm64
 TRIPLE=aarch64-linux-gnu

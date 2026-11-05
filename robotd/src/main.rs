@@ -22,6 +22,9 @@
 mod bno085;
 mod chorale;
 mod control;
+mod diagnostics;
+#[cfg(target_os = "linux")]
+mod imu_calibration;
 mod intents;
 mod joints;
 mod params;
@@ -387,6 +390,7 @@ struct RobotState {
     /// run is still growing whenever the next sample lands.
     imu_stale_run: AtomicU64,
     imu_ready: AtomicBool,
+    hardware_diagnostics: ArcSwapOption<diagnostics::Snapshot>,
     shutdown: AtomicBool,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
     state_tx: tokio::sync::broadcast::Sender<proto::RobotState>,
@@ -479,6 +483,7 @@ impl RobotState {
             imu_stale_blocks: AtomicU64::new(0),
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
+            hardware_diagnostics: ArcSwapOption::empty(),
             shutdown: AtomicBool::new(false),
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
             chorale_tx: tokio::sync::broadcast::Sender::new(8),
@@ -507,6 +512,10 @@ impl RobotState {
     }
 
     fn health(&self) -> proto::HealthResult {
+        let hardware = self
+            .hardware_diagnostics
+            .load_full()
+            .map(|snapshot| snapshot.as_of(Instant::now()));
         // Everything the robot can say about itself, attached to every answer whatever the
         // verdict — and consulted by none of the checks below.
         //
@@ -542,7 +551,26 @@ impl RobotState {
                     ready: self.imu_ready.load(Ordering::Relaxed),
                     stale_blocks: self.imu_stale_blocks.load(Ordering::Relaxed),
                     consecutive_stale_blocks: self.imu_stale_run.load(Ordering::Relaxed),
+                    consumed_hz: hardware.as_ref().and_then(|snapshot| snapshot.consumed_hz),
+                    expected_hz: hardware.as_ref().and_then(|snapshot| snapshot.expected_hz),
+                    age_ms: hardware.as_ref().and_then(|snapshot| {
+                        snapshot
+                            .last_new_sample
+                            .map(|time| time.elapsed().as_millis() as u64)
+                    }),
                 }),
+                diagnostics: Some(
+                    hardware
+                        .as_ref()
+                        .map(|snapshot| snapshot.findings.clone())
+                        .unwrap_or_else(|| {
+                            diagnostics::Snapshot::waiting(
+                                self.startup_bus_failures.load(Ordering::Relaxed) > 0,
+                                &[],
+                            )
+                            .findings
+                        }),
+                ),
             };
 
         let unhealthy = |reason: String| describe(false, false, Some(reason));
@@ -983,6 +1011,13 @@ enum BusIo {
 
 #[cfg(target_os = "linux")]
 impl RobotIo for BusIo {
+    fn servo_read_failures(&self) -> Vec<duck_control::io::ServoReadFailure> {
+        match self {
+            BusIo::Ft(b) => b.servo_read_failures(),
+            BusIo::Dxl(b) => b.servo_read_failures(),
+        }
+    }
+
     fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
         match self {
             BusIo::Ft(b) => b.read(),
@@ -1070,6 +1105,10 @@ type BusIo = FakeIo;
 struct ImuIoBox(Box<dyn ImuIo>);
 
 impl ImuIo for ImuIoBox {
+    fn sample_sequence(&self) -> Option<u64> {
+        self.0.sample_sequence()
+    }
+
     fn read(&mut self) -> duck_control::io::Result<ImuData> {
         self.0.read()
     }
@@ -1223,9 +1262,16 @@ async fn open_bus_waiting(port: &str, driver: Driver, state: &RobotState) -> Opt
     while !state.shutdown.load(Ordering::Relaxed) {
         // Logging lives in `open_bus`, which is chatty by design on the first attempt and
         // quiet thereafter — a board waiting overnight must not fill the journal.
-        if let Some(io) = open_bus(port, driver, attempt) {
-            state.startup_bus_failures.store(0, Ordering::Relaxed);
-            return Some(io);
+        match open_bus(port, driver, attempt) {
+            Ok(io) => {
+                state.startup_bus_failures.store(0, Ordering::Relaxed);
+                return Some(io);
+            }
+            Err(error) => {
+                state.hardware_diagnostics.store(Some(Arc::new(
+                    diagnostics::Snapshot::startup_failure(&error),
+                )));
+            }
         }
         attempt += 1;
         // Published before sleeping, so `robot.health` can name the cause immediately.
@@ -1243,7 +1289,7 @@ async fn open_bus_waiting(port: &str, driver: Driver, state: &RobotState) -> Opt
 
 /// Open and verify the bus, or explain why not.
 #[cfg(target_os = "linux")]
-fn open_bus(port: &str, driver: Driver, attempt: u32) -> Option<BusIo> {
+fn open_bus(port: &str, driver: Driver, attempt: u32) -> duck_control::io::Result<BusIo> {
     // First attempt and every thirtieth — about one line per 30 s while waiting.
     let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
 
@@ -1253,7 +1299,7 @@ fn open_bus(port: &str, driver: Driver, attempt: u32) -> Option<BusIo> {
             if loud {
                 tracing::error!(error = %e, port, attempt, "cannot open the bus; waiting");
             }
-            return None;
+            return Err(e);
         }
     };
     match io.check_registers() {
@@ -1267,16 +1313,18 @@ fn open_bus(port: &str, driver: Driver, attempt: u32) -> Option<BusIo> {
                     "motor register check failed; waiting, is servo power on?"
                 );
             }
-            return None;
+            return Err(e);
         }
     }
-    Some(io)
+    Ok(io)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_bus(_port: &str, _driver: Driver, _attempt: u32) -> Option<BusIo> {
+fn open_bus(_port: &str, _driver: Driver, _attempt: u32) -> duck_control::io::Result<BusIo> {
     tracing::error!("no bus on this platform; use --fake");
-    None
+    Err(duck_control::io::IoError::Bus(
+        "no bus on this platform; use --fake".into(),
+    ))
 }
 
 /// How long to wait between attempts to read the startup pose.
@@ -1379,6 +1427,9 @@ async fn adopt_startup_pose<T: RobotIo, U: ImuIo>(
             }
             Err(e) => {
                 attempt += 1;
+                state.hardware_diagnostics.store(Some(Arc::new(
+                    diagnostics::Snapshot::waiting(true, &safety.servo_read_failures()),
+                )));
                 // Published before sleeping, so `robot.health` can name the cause on the
                 // very first failure rather than after the first log line.
                 state.startup_bus_failures.store(attempt, Ordering::Relaxed);
@@ -1448,6 +1499,7 @@ fn build_controller(
             roulade_gain_ratio: policy_cfg.roulade_gain_ratio,
         };
         let paths = PolicyPaths {
+            joint_offset: policy_cfg.joint_offset,
             walk: policy_cfg.walk.clone(),
             stand: policy_cfg.stand.clone(),
             stand_calibration: policy_cfg.stand_calibration.clone(),
@@ -1626,6 +1678,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     // moving the IMU off the servo bus in the first place.
     let mut last_imu = ImuData::default();
     let mut imu_read_errors: u32 = 0;
+    let mut hardware_tracker = diagnostics::Tracker::new(Instant::now(), 1.0 / period.as_secs_f64());
+    let mut next_hardware_report = Instant::now();
 
     // Limp-fall (`[safety] limp_fall`): the predictor that sees a fall start, and where the
     // sequence it drives has got to. Built whether or not the mode is on — it costs a
@@ -1760,14 +1814,17 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // Fuse the IMU sample into the same tick's [`Sensors`]. The IMU lives on its own I²C
         // bus, so a failed read must degrade the tick rather than fail it: keep the last good
         // orientation and count, logging at 1/10 — the migrate-to-I²C point.
+        let mut imu_read = None;
         if let Some(sensors) = fresh.as_mut() {
             match safety.imu().read() {
                 Ok(imu) => {
+                    imu_read = Some(true);
                     sensors.imu = imu;
                     last_imu = imu;
                     imu_read_errors = 0;
                 }
                 Err(e) => {
+                    imu_read = Some(false);
                     sensors.imu = last_imu;
                     imu_read_errors += 1;
                     if imu_read_errors == 1 || imu_read_errors.is_multiple_of(10) {
@@ -1779,6 +1836,23 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     }
                 }
             }
+        }
+
+        hardware_tracker.observe(
+            tick_start,
+            imu_read,
+            safety.imu_ready(),
+            safety.imu().sample_sequence(),
+            fresh.as_ref().map(|sample| &sample.positions),
+        );
+        if tick_start >= next_hardware_report {
+            state
+                .hardware_diagnostics
+                .store(Some(Arc::new(hardware_tracker.snapshot(
+                    tick_start,
+                    &safety.servo_read_failures(),
+                ))));
+            next_hardware_report = tick_start + Duration::from_millis(200);
         }
 
         // Coast over a dropped read on the last good sample — see [`COAST_TICKS`]. The
@@ -5576,6 +5650,12 @@ mod tests {
         );
         // Which is exactly what health needs to name it and to pass the update gate.
         assert!(s.health().degraded);
+        if cfg!(target_os = "linux") {
+            assert!(s.health().diagnostics.unwrap().iter().any(|item| {
+                item.code == "servo_bus_unavailable"
+                    && item.message.contains("/dev/definitely-not-a-bus")
+            }));
+        }
 
         s.shutdown.store(true, Ordering::Relaxed);
         assert!(handle.await.unwrap(), "must give up only on shutdown");
@@ -5618,6 +5698,47 @@ mod tests {
         let s = RobotState::new(&Params::default(), false, false);
         let reason = s.health().reason.unwrap();
         assert!(reason.contains("not completed a cycle"), "{reason}");
+    }
+
+    #[test]
+    fn hardware_findings_do_not_change_the_update_health_verdict() {
+        let state = RobotState::new(&Params::default(), false, false);
+        state.ticks.store(1, Ordering::Relaxed);
+        let before = state.health();
+        state
+            .hardware_diagnostics
+            .store(Some(Arc::new(diagnostics::Snapshot::waiting(
+                true,
+                &[duck_control::io::ServoReadFailure {
+                    id: 20,
+                    detail: "timed out".into(),
+                }],
+            ))));
+        let after = state.health();
+        assert_eq!(
+            (before.healthy, before.degraded, before.reason),
+            (after.healthy, after.degraded, after.reason)
+        );
+        assert!(
+            after
+                .diagnostics
+                .unwrap()
+                .iter()
+                .any(|item| item.servo_id == Some(20))
+        );
+        let mut stopped = diagnostics::Snapshot::waiting(false, &[]);
+        stopped.captured_at = Instant::now() - Duration::from_secs(3);
+        stopped.consumed_hz = Some(50.0);
+        state.hardware_diagnostics.store(Some(Arc::new(stopped)));
+        let stale = state.health();
+        assert_eq!(stale.imu.unwrap().consumed_hz, None);
+        assert!(
+            stale
+                .diagnostics
+                .unwrap()
+                .iter()
+                .any(|item| item.code == "hardware_stale")
+        );
     }
 
     /// A robot whose bus never answers must still shut down promptly. Waiting forever is

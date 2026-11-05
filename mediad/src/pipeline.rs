@@ -269,6 +269,7 @@ pub fn start(
     source: Source,
     producer: &crate::producer::Producer,
     settings: &Settings,
+    diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<(gst::Pipeline, mpsc::Receiver<Channel>, Frames)> {
     let &Settings {
         port,
@@ -343,9 +344,14 @@ pub fn start(
             frames.1.store(true, Ordering::Release);
             src
         }
-        Source::Camera(camera) => {
-            on_demand_camera(camera, &caps, consumers.clone(), frames.clone(), demand_rx)?
-        }
+        Source::Camera(camera) => on_demand_camera(
+            camera,
+            &caps,
+            consumers.clone(),
+            frames.clone(),
+            demand_rx,
+            diagnostics.clone(),
+        )?,
     };
     let capsfilter = gst::ElementFactory::make("capsfilter")
         .property("caps", &caps)
@@ -565,7 +571,7 @@ pub fn start(
     // Neither reaches `tracing`, so the journal showed a session starting, a session ending, and
     // no reason for either. Two rounds of guessing went into diagnosing something GStreamer was
     // already saying out loud.
-    watch_bus(&pipeline);
+    watch_bus(&pipeline, &sink, diagnostics.clone());
 
     pipeline
         .set_state(gst::State::Playing)
@@ -706,21 +712,59 @@ fn bridge_gstreamer_log() {
     );
 }
 
+/// Consumer codec/transport children are isolated from the shared capture/processing graph.
+fn pipeline_bus_failure(
+    msg: &gst::MessageRef,
+    pipeline: &gst::Pipeline,
+    sink: &gst::Element,
+) -> Option<String> {
+    let source = msg.src()?;
+    let is_pipeline = source == pipeline.upcast_ref::<gst::Object>();
+    let shared_source = is_pipeline
+        || source == sink.upcast_ref::<gst::Object>()
+        || (source.has_as_ancestor(pipeline) && !source.has_as_ancestor(sink));
+    match msg.view() {
+        gst::MessageView::Error(error) if shared_source => Some(format!(
+            "{}: {} ({})",
+            source.path_string(),
+            error.error(),
+            error.debug().unwrap_or_default()
+        )),
+        gst::MessageView::Eos(..) if is_pipeline => Some("主视频管线已结束（EOS）".into()),
+        _ => None,
+    }
+}
+
 /// Forward what the pipeline says about itself into the journal.
 ///
 /// A dedicated thread rather than `bus.add_watch`, which needs a GLib main loop this daemon does
 /// not run, and rather than a tokio task, because `timed_pop` blocks.
-fn watch_bus(pipeline: &gst::Pipeline) {
+fn watch_bus(
+    pipeline: &gst::Pipeline,
+    sink: &gst::Element,
+    diagnostics: crate::diagnostics::Diagnostics,
+) {
     let Some(bus) = pipeline.bus() else {
         tracing::warn!("the pipeline has no bus; media failures will be silent");
+        diagnostics.pipeline_failed("无法监测视频管线状态：没有 GStreamer bus".into());
         return;
     };
+    let weak_pipeline = pipeline.downgrade();
+    let weak_sink = sink.downgrade();
+    let monitor_failure = diagnostics.clone();
     std::thread::Builder::new()
         .name("gst-bus".into())
         .spawn(move || {
             // `None` blocks until a message arrives; the loop ends when the bus is flushed on
             // teardown, which is the daemon exiting.
             while let Some(msg) = bus.timed_pop(gst::ClockTime::NONE) {
+                let (Some(pipeline), Some(sink)) = (weak_pipeline.upgrade(), weak_sink.upgrade())
+                else {
+                    break;
+                };
+                if let Some(error) = pipeline_bus_failure(&msg, &pipeline, &sink) {
+                    diagnostics.pipeline_failed(error);
+                }
                 let src = msg
                     .src()
                     .map(|s| s.path_string().to_string())
@@ -752,9 +796,10 @@ fn watch_bus(pipeline: &gst::Pipeline) {
             tracing::debug!("bus watch ended");
         })
         .map(|_| ())
-        .unwrap_or_else(
-            |e| tracing::warn!(error = %e, "no bus watch thread; failures will be silent"),
-        );
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "no bus watch thread; failures will be silent");
+            monitor_failure.pipeline_failed(format!("无法监测视频管线状态：{e}"));
+        });
 }
 
 fn make(name: &str) -> Result<gst::Element> {
@@ -806,6 +851,7 @@ fn on_demand_camera(
     consumers: Consumers,
     frames: Frames,
     changes: std::sync::mpsc::Receiver<()>,
+    diagnostics: crate::diagnostics::Diagnostics,
 ) -> Result<gst::Element> {
     let video = gst_video::VideoInfo::from_caps(caps)?;
     let fps = video.fps().numer() as u32;
@@ -894,6 +940,7 @@ fn on_demand_camera(
                             selector.set_property("active-pad", &idle_pad);
                             let _ = capture.set_state(gst::State::Null);
                             tracing::error!(%error, "could not open camera on demand");
+                            diagnostics.pipeline_failed(format!("摄像头启动失败：{error:#}"));
                         }
                     }
                 } else if !wanted && running {
@@ -1522,6 +1569,47 @@ fn open_control_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_shared_pipeline_errors_and_its_eos_fail_the_media_state() {
+        gst::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let capture = gst::Bin::new();
+        let sink = gst::Bin::new();
+        let client = gst::Bin::new();
+        pipeline.add_many([&capture, &sink]).unwrap();
+        sink.add(&client).unwrap();
+        let detached_client = gst::Bin::new();
+        let failure = |source: &gst::Object| {
+            gst::message::Error::builder(gst::ResourceError::Failed, "device or stream failed")
+                .src(source)
+                .build()
+        };
+        for source in [
+            capture.upcast_ref::<gst::Object>(),
+            sink.upcast_ref(),
+            pipeline.upcast_ref(),
+        ] {
+            assert!(pipeline_bus_failure(&failure(source), &pipeline, sink.upcast_ref()).is_some());
+        }
+        for source in [
+            client.upcast_ref::<gst::Object>(),
+            detached_client.upcast_ref(),
+        ] {
+            assert!(
+                pipeline_bus_failure(&failure(source), &pipeline, sink.upcast_ref()).is_none(),
+                "one client's negotiation error must not declare a shared pipeline failure"
+            );
+            let eos = gst::message::Eos::builder().src(source).build();
+            assert!(pipeline_bus_failure(&eos, &pipeline, sink.upcast_ref()).is_none());
+        }
+        let eos = gst::message::Eos::builder().src(&pipeline).build();
+        assert!(
+            pipeline_bus_failure(&eos, &pipeline, sink.upcast_ref())
+                .unwrap()
+                .contains("EOS")
+        );
+    }
 
     /// A quarter turn swaps the frame's axes; a half turn does not.
     ///

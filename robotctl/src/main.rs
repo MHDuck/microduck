@@ -3621,6 +3621,7 @@ mod tests {
                     ready: true,
                     stale_blocks: 0,
                     consecutive_stale_blocks: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3689,6 +3690,7 @@ mod tests {
                     ready: false,
                     stale_blocks: 0,
                     consecutive_stale_blocks: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3727,6 +3729,7 @@ mod tests {
                     ready: true,
                     stale_blocks: 41,
                     consecutive_stale_blocks: 41,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3762,6 +3765,7 @@ mod tests {
                     stale_blocks: 9,
                     // The board refreshed on the most recent read, so nothing is frozen.
                     consecutive_stale_blocks: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3792,6 +3796,7 @@ mod tests {
                     ready: true,
                     stale_blocks: 2,
                     consecutive_stale_blocks: 1,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -3814,6 +3819,7 @@ mod tests {
                     ready: true,
                     stale_blocks: 3,
                     consecutive_stale_blocks: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),

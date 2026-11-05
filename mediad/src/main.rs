@@ -162,6 +162,10 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(mediad::config::default_path);
     let params = mediad::config::load(&config, explicit);
+    let diagnostics = mediad::diagnostics::Diagnostics::new(
+        args.camera_device.clone().into(),
+        params.audio.capture_device(),
+    );
     let (media, detect) = (params.media, params.detect);
     tracing::info!(
         camera = media.camera,
@@ -210,8 +214,9 @@ fn main() -> ExitCode {
         // neither. So this is logged at error and the daemon carries on.
         let page = mediad::web::page(args.port);
         let (web_host, web_port) = (args.host.clone(), args.web_port);
-        tokio::spawn(async move {
-            if let Err(e) = mediad::web::serve(&web_host, web_port, page).await {
+        let web_diagnostics = diagnostics.clone();
+        let web = tokio::spawn(async move {
+            if let Err(e) = mediad::web::serve(&web_host, web_port, page, web_diagnostics).await {
                 tracing::error!(
                     error = %format!("{e:#}"),
                     "the console is not being served; video and control are unaffected"
@@ -263,17 +268,26 @@ fn main() -> ExitCode {
         // `get_frame` surface in `architecture.md` §5.3 is what the rest of it is for. The branch
         // runs from the start rather than being added later, because a tee inserted into a live
         // pipeline is a different and much harder problem than a tee that was always there.
-        let (_pipeline, mut channels, frames) =
-            match mediad::pipeline::start(source.clone(), &producer, &settings) {
-                Ok(started) => started,
-                Err(e) => {
-                    // The message names which step failed and what usually causes it — a missing
-                    // plugin, a missing library, or a device node nobody can open. Those look
-                    // identical from a log line that only says "failed".
-                    tracing::error!(error = %format!("{e:#}"), "mediad cannot start");
-                    return ExitCode::FAILURE;
-                }
-            };
+        let (_pipeline, mut channels, frames) = match mediad::pipeline::start(
+            source.clone(),
+            &producer,
+            &settings,
+            &diagnostics,
+        ) {
+            Ok(started) => started,
+            Err(e) => {
+                // The message names which step failed and what usually causes it — a missing
+                // plugin, a missing library, or a device node nobody can open. Those look
+                // identical from a log line that only says "failed".
+                let error = format!("{e:#}");
+                tracing::error!(%error, "video unavailable; keeping HTTP diagnostics available");
+                diagnostics.pipeline_failed(error);
+                let _ = web.await;
+                return ExitCode::FAILURE;
+            }
+        };
+
+        diagnostics.pipeline_running();
 
         // After the pipeline, because it meters the pipeline's own frames — and only with a real
         // camera, since a test pattern has no sensor to write and the loop would spend the daemon's
@@ -409,7 +423,9 @@ fn main() -> ExitCode {
         }
 
         // The pipeline outlived its consumers, which means `webrtcsink` stopped producing them.
-        tracing::warn!("no longer accepting peers");
+        tracing::warn!("no longer accepting peers; keeping HTTP diagnostics available");
+        diagnostics.pipeline_failed("视频服务已停止接受连接".into());
+        let _ = web.await;
         ExitCode::FAILURE
     })
 }

@@ -64,6 +64,9 @@ pub enum IoError {
     },
     #[error("bus transaction failed: {0}")]
     Bus(String),
+    /// An existing single-device transaction identified the failing servo.
+    #[error("servo {id}: {detail}")]
+    Servo { id: u8, detail: String },
     /// A `sync_read` that returns the wrong number of blocks, or a block of the wrong
     /// length, means a device did not answer. Reported rather than papered over: a
     /// silently short read would leave stale values in half the joint array.
@@ -78,6 +81,13 @@ pub enum IoError {
 }
 
 pub type Result<T> = std::result::Result<T, IoError>;
+
+/// Evidence from an existing per-servo read; obtaining this never starts a bus transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServoReadFailure {
+    pub id: u8,
+    pub detail: String,
+}
 
 /// What the servos report about their own supply and case, rather than their motion.
 ///
@@ -118,6 +128,10 @@ pub struct ImuStale {
 }
 
 pub trait RobotIo {
+    fn servo_read_failures(&self) -> Vec<ServoReadFailure> {
+        Vec::new()
+    }
+
     /// One transaction: the servo half of a tick, and on original MicroDuck the IMU too.
     ///
     /// OpenMicroDuck (`FeetechIo`) leaves `imu` at [`ImuData::default`]; the caller fills
@@ -172,6 +186,12 @@ pub trait RobotIo {
 /// failing it. Original MicroDuck's [`crate::bus::DynamixelIo`] implements this by returning
 /// the ID-200 sample already fetched in the combined `sync_read`.
 pub trait ImuIo {
+    /// Identity of the last successfully consumed sample, not a hash of its values.
+    /// Backends without a hardware/reader sequence leave freshness unknown.
+    fn sample_sequence(&self) -> Option<u64> {
+        None
+    }
+
     /// Read one IMU sample (50 Hz, called on the same tick as the servo read).
     ///
     /// An error here must not fail the tick — the caller keeps its previous [`ImuData`].

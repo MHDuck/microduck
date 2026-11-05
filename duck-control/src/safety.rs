@@ -230,6 +230,10 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         self.imu.ready()
     }
 
+    pub fn servo_read_failures(&self) -> Vec<crate::io::ServoReadFailure> {
+        self.io.servo_read_failures()
+    }
+
     /// The IMU half of the composition point.
     ///
     /// `robotd` calls [`RobotIo::read`] for the servo half and then this, on the same tick,

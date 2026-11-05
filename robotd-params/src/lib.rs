@@ -534,6 +534,8 @@ pub struct PolicyParams {
     /// Scales raw policy output into a joint offset. Training uses 1.0 in both modes.
     pub action_scale: Option<f64>,
     pub standing_action_scale: f64,
+    /// Fixed extra radians in 14-action order; mouth excluded, independent of action scale.
+    pub joint_offset: [f64; 14],
     /// Standing runs softer, at this fraction of `gain`.
     pub standing_gain_ratio: f64,
     /// Position P gain while running. Unset resolves per [`Variant`]: 5 OpenMicroDuck
@@ -595,6 +597,7 @@ pub struct ResolvedPolicy {
     pub roulade: Option<PathBuf>,
     pub action_scale: f64,
     pub standing_action_scale: f64,
+    pub joint_offset: [f64; 14],
     pub standing_gain_ratio: f64,
     pub gain: u16,
     pub head_lowpass: Option<f64>,
@@ -670,6 +673,7 @@ impl PolicyParams {
             roulade: path(&self.roulade, Some("roulade.onnx")),
             action_scale: self.action_scale.unwrap_or(1.0),
             standing_action_scale: self.standing_action_scale,
+            joint_offset: self.joint_offset,
             standing_gain_ratio: self.standing_gain_ratio,
             gain: self.gain.unwrap_or(variant.running_gain()),
             head_lowpass: Some(self.head_lowpass.unwrap_or(1.0)).filter(|a| *a < 1.0),
@@ -772,6 +776,7 @@ impl Default for PolicyParams {
             roulade: None,
             action_scale: None,
             standing_action_scale: 1.0,
+            joint_offset: [0.0; 14],
             // The prototype's `--standing-kp-ratio`.
             standing_gain_ratio: 1.0,
             gain: None,
@@ -1061,6 +1066,8 @@ impl Default for UpdateGate {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParamsError {
+    #[error("{path}: policy.joint_offset must contain 14 finite radians, with no mouth slot")]
+    JointOffset { path: String },
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -1159,6 +1166,16 @@ impl Params {
     /// Reject values that would produce a loop that cannot work, at startup rather than as
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
+        if self
+            .policy
+            .joint_offset
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Err(ParamsError::JointOffset {
+                path: path.display().to_string(),
+            });
+        }
         if !self.policy.ground_pick_mouth_open_s.is_finite()
             || !self.policy.ground_pick_mouth_close_s.is_finite()
             || self.policy.ground_pick_mouth_open_s < 0.0
@@ -1336,6 +1353,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Params::load(&dir.path().join("absent.toml"), false).unwrap();
         assert_eq!(p.control.hz, 50);
+    }
+
+    #[test]
+    fn fixed_joint_offsets_require_fourteen_finite_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offset.toml");
+        let values = ["0.0"; 14].join(", ");
+        std::fs::write(&path, format!("[policy]\njoint_offset = [{values}]\n")).unwrap();
+        assert_eq!(
+            Params::load(&path, true)
+                .unwrap()
+                .resolved_policy()
+                .joint_offset,
+            [0.0; 14]
+        );
+        for invalid in [
+            values.replacen("0.0", "nan", 1),
+            values.replacen("0.0", "inf", 1),
+            "0.0, 0.0".into(),
+        ] {
+            std::fs::write(&path, format!("[policy]\njoint_offset = [{invalid}]\n")).unwrap();
+            assert!(Params::load(&path, true).is_err());
+        }
+        let configured: Params =
+            toml::from_str("[policy]\njoint_offset = [0,-0.1573,0,0,0,0.1,0.3,0,0,0,0.08,0,0,0]")
+                .unwrap();
+        assert_eq!(configured.resolved_policy().joint_offset[10], 0.08);
     }
 
     /// But a file named explicitly on the command line must exist — silently ignoring

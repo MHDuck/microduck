@@ -198,6 +198,8 @@ pub enum Net {
 /// robot simply does not have when `None`.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyPaths {
+    /// Fixed extra radians in policy order, applied to every loaded network.
+    pub joint_offset: [f64; ACTION_LEN],
     pub walk: PathBuf,
     pub stand: Option<PathBuf>,
     pub stand_calibration: Option<PathBuf>,
@@ -217,6 +219,18 @@ pub struct JointAlignment {
 }
 
 impl JointAlignment {
+    fn add_joint_offset(&mut self, values: &[f64; ACTION_LEN]) {
+        for ((_, offset), value) in self
+            .offset
+            .iter_mut()
+            .enumerate()
+            .filter(|(joint, _)| *joint != MOUTH_INDEX)
+            .zip(values)
+        {
+            *offset += value;
+        }
+    }
+
     fn add_calibration(&mut self, data: &str, model: &[u8]) -> Result<(), String> {
         use sha2::{Digest, Sha256};
         #[derive(serde::Deserialize)]
@@ -239,15 +253,7 @@ impl JointAlignment {
         {
             return Err("each correction must be finite and within 0.35 rad (20 degrees)".into());
         }
-        for ((_, offset), correction) in self
-            .offset
-            .iter_mut()
-            .enumerate()
-            .filter(|(joint, _)| *joint != MOUTH_INDEX)
-            .zip(calibration.offset_rad)
-        {
-            *offset += correction;
-        }
+        self.add_joint_offset(&calibration.offset_rad);
         Ok(())
     }
 
@@ -344,6 +350,12 @@ impl Policy {
     /// `stand` is optional: without it the walking policy runs at every velocity, which is
     /// what a single-policy bundle does.
     pub fn load(paths: &PolicyPaths, standing_threshold: f64) -> Result<Self, PolicyError> {
+        if paths.joint_offset.iter().any(|value| !value.is_finite()) {
+            return Err(PolicyError::Metadata {
+                path: paths.walk.clone(),
+                detail: "joint_offset must contain 14 finite radians".into(),
+            });
+        }
         ensure_runtime()?;
 
         // Everything below calls into `ort`, and `ort` panics on failures it considers
@@ -355,19 +367,29 @@ impl Policy {
             // It also proves ONNX Runtime is actually present and usable, which with
             // `load-dynamic` is not known until something is run.
             let zero = Observation::zeroed();
-            fn open_warm(path: &Path, zero: &Observation) -> Result<Network, PolicyError> {
+            fn open_warm(
+                path: &Path,
+                zero: &Observation,
+                joint_offset: &[f64; ACTION_LEN],
+            ) -> Result<Network, PolicyError> {
                 let mut network = open(path)?;
+                network.alignment.add_joint_offset(joint_offset);
+                tracing::warn!(path = %path.display(), joint_offset = ?joint_offset, total_offset = ?network.alignment.offset,
+                    "fixed policy joint offset applied (radians, mouth excluded)");
                 run(&mut network.session, path, zero)?;
                 Ok(network)
             }
             fn open_opt(
                 path: &Option<PathBuf>,
                 zero: &Observation,
+                joint_offset: &[f64; ACTION_LEN],
             ) -> Result<Option<Network>, PolicyError> {
-                path.as_deref().map(|p| open_warm(p, zero)).transpose()
+                path.as_deref()
+                    .map(|p| open_warm(p, zero, joint_offset))
+                    .transpose()
             }
 
-            let mut stand = open_opt(&paths.stand, &zero)?;
+            let mut stand = open_opt(&paths.stand, &zero, &paths.joint_offset)?;
             if let Some(path) = &paths.stand_calibration {
                 let result = (|| {
                     let network = stand.as_mut().ok_or("standing policy is not loaded")?;
@@ -384,13 +406,13 @@ impl Policy {
                 })?;
             }
             Ok(Self {
-                walk: open_warm(&paths.walk, &zero)?,
+                walk: open_warm(&paths.walk, &zero, &paths.joint_offset)?,
                 stand,
-                sitstand: open_opt(&paths.sitstand, &zero)?,
-                ground_pick: open_opt(&paths.ground_pick, &zero)?,
-                kick_left: open_opt(&paths.kick_left, &zero)?,
-                kick_right: open_opt(&paths.kick_right, &zero)?,
-                roulade: open_opt(&paths.roulade, &zero)?,
+                sitstand: open_opt(&paths.sitstand, &zero, &paths.joint_offset)?,
+                ground_pick: open_opt(&paths.ground_pick, &zero, &paths.joint_offset)?,
+                kick_left: open_opt(&paths.kick_left, &zero, &paths.joint_offset)?,
+                kick_right: open_opt(&paths.kick_right, &zero, &paths.joint_offset)?,
+                roulade: open_opt(&paths.roulade, &zero, &paths.joint_offset)?,
                 standing_threshold,
                 standing_disabled: false,
             })
@@ -589,6 +611,44 @@ mod tests {
             Some(POLICY_NAMES),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fixed_extra_offsets_change_targets_and_are_removed_from_feedback() {
+        let original = screenshot_alignment();
+        let mut shifted = original;
+        let values = [
+            0.0, -0.1573, 0.0, 0.0, 0.0, 0.1, 0.3, 0.0, 0.0, 0.0, 0.08, 0.0, 0.0, 0.0,
+        ];
+        shifted.add_joint_offset(&values);
+        let action = std::array::from_fn(|slot| (slot as f32 - 6.0) * 0.01);
+        for scale in [0.0, 0.4, 1.0] {
+            let before = original.servo_targets(&action, scale);
+            let after = shifted.servo_targets(&action, scale);
+            for (joint, offset) in [(1, -0.1573), (5, 0.1), (6, 0.3), (11, 0.08)] {
+                assert!((after[joint] - before[joint] - offset).abs() < 1e-12);
+            }
+            let before_feedback = original.policy_positions(&before);
+            let after_feedback = shifted.policy_positions(&after);
+            for joint in 0..NUM_JOINTS {
+                assert!((after_feedback[joint] - before_feedback[joint]).abs() < 1e-12);
+            }
+            assert_eq!(after[MOUTH_INDEX], before[MOUTH_INDEX]);
+        }
+        let mut measured = DEFAULT_POSITION;
+        measured[MOUTH_INDEX] = 0.42;
+        assert_eq!(shifted.policy_positions(&measured)[MOUTH_INDEX], 0.42);
+    }
+
+    #[test]
+    fn invalid_fixed_offset_fails_before_loading_the_runtime() {
+        let mut paths = PolicyPaths::default();
+        paths.joint_offset[1] = f64::NAN;
+        let error = Policy::load(&paths, DEFAULT_STANDING_THRESHOLD)
+            .err()
+            .unwrap();
+        assert!(matches!(error, PolicyError::Metadata { .. }));
+        assert!(error.to_string().contains("joint_offset"));
     }
 
     #[test]

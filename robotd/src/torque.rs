@@ -41,6 +41,10 @@ impl<T> ReportedIo<T> {
 }
 
 impl<T: RobotIo> RobotIo for ReportedIo<T> {
+    fn servo_read_failures(&self) -> Vec<duck_control::io::ServoReadFailure> {
+        self.io.servo_read_failures()
+    }
+
     fn read(&mut self) -> Result<Sensors> {
         let result = self.io.read();
         self.observe(result)

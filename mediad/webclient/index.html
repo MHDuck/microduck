@@ -60,6 +60,10 @@
 
   #banner { padding: .5rem .75rem; border-radius: 4px; border: 1px solid #d90;
             background: color-mix(in srgb, #d90 12%, transparent); }
+  #hardware-diagnostics h2 { opacity: 1; font-size: .9rem; }
+  #hardware-list { margin: .5rem 0; padding-left: 1.3rem; }
+  #hardware-list li { margin: .3rem 0; overflow-wrap: anywhere; }
+  #hardware-diagnostics.stale #hardware-list { opacity: .55; }
 
   main { display: grid; gap: 1rem; grid-template-columns: minmax(340px, 1.3fr) minmax(300px, 1fr); }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
@@ -132,6 +136,16 @@
 </header>
 
 <div id="banner" hidden></div>
+
+<section id="hardware-diagnostics" aria-labelledby="hardware-heading">
+  <h2 id="hardware-heading">硬件诊断</h2>
+  <div role="status" aria-live="polite">
+    <strong id="hardware-summary">正在读取设备状态…</strong>
+    <ul id="hardware-list"></ul>
+  </div>
+  <p id="hardware-devices" class="hint"></p>
+  <p id="hardware-updated" class="hint">诊断不依赖视频连接，不会启动电机、拍照或录音。</p>
+</section>
 
 <main>
   <section>
@@ -273,6 +287,75 @@
 
   <pre id="log"></pre>
 </details>
+
+<script id="hardware-diagnostics-script">
+(() => {
+  const el = id => document.getElementById(id);
+  let lastData = null, lastSuccess = 0, fingerprint = '', polling = false, lastRobotFindings = [];
+  function render(data) {
+    if (!data || !data.robot || !data.media || !Array.isArray(data.robot.diagnostics) || !Array.isArray(data.media.diagnostics))
+      throw new Error('诊断数据格式无效');
+    const items = [...data.robot.diagnostics, ...data.media.diagnostics];
+    if (items.some(item => !item || typeof item.message !== 'string' || !['error', 'warning', 'info'].includes(item.severity)))
+      throw new Error('诊断条目格式无效');
+    if (data.robot.available && data.robot.diagnostics_supported && !data.robot.diagnostics.some(item => item.code === 'hardware_stale')) {
+      lastRobotFindings = data.robot.diagnostics.filter(item => item.severity !== 'info');
+    } else {
+      items.push(...lastRobotFindings.map(item => ({...item, severity:'info', message:`上次异常（当前未能核实）：${item.message}`})));
+    }
+    if (!data.robot.available && !items.some(item => item.device === 'robotd'))
+      items.push({severity:'info', device:'robotd', message:'机器人控制服务未连接，IMU 和舵机状态未知'});
+    else if (data.robot.available && !data.robot.diagnostics_supported)
+      items.push({severity:'info', device:'robotd', message:'当前控制程序未提供硬件诊断，请更新板端程序'});
+    const errors = items.filter(item => item.severity === 'error').length;
+    const warnings = items.filter(item => item.severity === 'warning').length;
+    const unknown = [data.media.camera, data.media.microphone].some(device => !device || device.present == null);
+    const summary = errors || warnings ? `${errors} 项故障 · ${warnings} 项告警` :
+      items.length || unknown ? '部分设备状态待确认' : '当前未发现硬件异常';
+    el('hardware-summary').textContent = summary;
+    el('hardware-summary').className = errors ? 'bad' : items.length || unknown ? 'warn' : 'in';
+    const next = JSON.stringify(items);
+    if (next !== fingerprint) {
+      const nodes = items.map(item => {
+        const li = document.createElement('li');
+        li.className = item.severity === 'error' ? 'bad' : item.severity === 'warning' ? 'warn' : '';
+        li.textContent = `${item.severity === 'error' ? '故障' : item.severity === 'warning' ? '告警' : '提示'} · ${item.message}`;
+        return li;
+      });
+      el('hardware-list').replaceChildren(...nodes);
+      fingerprint = next;
+    }
+    const deviceText = (name, device) => `${name}：${device?.present === true ? '已识别设备' : device?.present === false ? '未识别到设备' : '状态未知'}`;
+    el('hardware-devices').textContent = `${deviceText('相机', data.media.camera)} · ${deviceText('MIC', data.media.microphone)}。识别到音频采集设备不代表已验证实际拾音。`;
+    el('hardware-diagnostics').classList.remove('stale');
+    lastData = data; lastSuccess = Date.now();
+    el('hardware-updated').textContent = '刚刚更新 · 自动刷新 · 只读检测';
+  }
+  function failed(message) {
+    el('hardware-diagnostics').classList.add('stale');
+    el('hardware-summary').textContent = lastData ? '诊断数据已过期，请勿据此判断当前设备状态' : '硬件状态未知';
+    el('hardware-summary').className = 'warn';
+    el('hardware-updated').textContent = message + (lastSuccess ? `；最后成功更新于 ${new Date(lastSuccess).toLocaleTimeString()}` : '');
+  }
+  async function refresh() {
+    if (polling) return;
+    polling = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch('/api/diagnostics', {cache:'no-store', signal:controller.signal});
+      if (!response.ok) throw new Error(response.status === 404 ? '当前网页服务尚不支持硬件诊断，请更新 mediad' : `诊断读取失败（HTTP ${response.status}）`);
+      render(await response.json());
+    } catch (error) {
+      failed(error.name === 'AbortError' ? '诊断读取超时' : error.message);
+    } finally {
+      clearTimeout(timeout); polling = false;
+      setTimeout(refresh, 2000);
+    }
+  }
+  refresh();
+})();
+</script>
 
 <script>
 "use strict";

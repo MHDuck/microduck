@@ -60,6 +60,7 @@
 #
 # Needs this complete checkout, internet access, and a reachable supported Radxa board.
 # Ubuntu host dependencies are automatic; other hosts need setup-build.sh's tools already.
+# pip/uv and APT use Chinese mirrors; uv's Python runtime uses the NJU mirror.
 # Run as your normal user. SSH and sudo passwords are prompted in this terminal as needed.
 #
 # ## When the board comes back at a different address
@@ -197,6 +198,7 @@ done
 [ -n "$HOST" ] || usage 2
 
 _root="$(cd "$(dirname "$0")/.." && pwd)"
+. "$_root/scripts/cn-mirrors.sh"
 if [ -f /etc/os-release ] && grep -Eq '^ID="?ubuntu"?$' /etc/os-release; then
     say "preparing Ubuntu host tools (first run needs internet and local sudo)"
     bash "$_root/setup-build.sh"
@@ -606,7 +608,7 @@ ${_probe}" ;;
 fi
 
 say "preparing speech dependencies and model locally (no microphone access)"
-PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}" sh "$_root/speech/setup.sh"
+sh "$_root/speech/setup.sh"
 say "preparing ARM64 vision dependencies on this computer"
 _vision_python="$(rsh "python3 -c 'import sys; print(str(sys.version_info[0]) + str(sys.version_info[1]))'")" \
     || die "could not read the board's Python version; re-run the same deployment command"
@@ -616,8 +618,6 @@ case "$_vision_python" in
 esac
 _vision_wheels="$_root/vision_follow/wheels/cp${_vision_python}-aarch64"
 mkdir -p "$_vision_wheels"
-export PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
-export PIP_TIMEOUT="${PIP_TIMEOUT:-90}" PIP_RETRIES="${PIP_RETRIES:-8}" PIP_RESUME_RETRIES="${PIP_RESUME_RETRIES:-8}"
 set -- --only-binary=:all: \
     --platform manylinux2014_aarch64 --platform manylinux_2_17_aarch64 --platform manylinux_2_28_aarch64 \
     --implementation cp --python-version "$_vision_python" --abi "cp$_vision_python" --abi abi3 --abi none \
@@ -748,6 +748,7 @@ fi
 
 # A reboot can disconnect SSH (255); other failures must stop provisioning here.
 _stage="sudo install -d -m 755 '${_remote_local}' && sudo tar -xzf /tmp/microduck-local.tar.gz -C '${_remote_local}' && "
+_stage="${_stage}sudo sh '${_remote_local}/scripts/cn-mirrors.sh' --apt && "
 # Install before the reboot; the UART overlay is not live yet and the debug service must stay off.
 _stage="${_stage}mkdir -p \"\$HOME/microduck/tools/servo-web\" && tar -xzf '${_remote_local}/tools/servo-web/dist/servo-web-board.tar.gz' -C \"\$HOME/microduck/tools/servo-web\" && bash \"\$HOME/microduck/tools/servo-web/deploy-board.sh\" /dev/ttyS4 --install-only && "
 _resuming_phase_two=""

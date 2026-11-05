@@ -8,6 +8,35 @@
   });
   const names = {live:'实时', starting:'初始化', stale:'数据停滞', error:'失败', ok:'完成', busy:'进行中', idle:'未测试'};
   let enabled = false, busy = false, sending = false;
+  let calibrationLoaded = false, calibrationSupported = false, calibrationLive = false, calibrationBusy = false;
+  const calibrationButton = el('imuRecordOffset');
+  function setCalibrationButton() {
+    calibrationButton.disabled = !enabled || !calibrationSupported || !calibrationLive || calibrationBusy;
+    calibrationButton.textContent = calibrationBusy ? '正在记录，请保持站稳…' : '记录偏移';
+  }
+  function showCalibration(data) {
+    calibrationSupported = data.supported === true;
+    el('imuCalibration').hidden = false;
+    const saved = data.calibration;
+    const angle = value => (value * 180 / Math.PI).toFixed(2);
+    el('imuCalibrationSaved').textContent = saved ?
+      `已记录：俯仰 ${angle(saved.pitch_rad)}° · 横滚 ${angle(saved.roll_rad)}°` : '尚未记录安装偏移';
+    if (data.error) el('imuCalibrationResult').textContent = data.error;
+    setCalibrationButton();
+  }
+  async function loadCalibration() {
+    calibrationLoaded = true;
+    try {
+      const response = await fetch('/api/imu/calibration', {cache:'no-store', signal:AbortSignal.timeout(4000)});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      showCalibration(data);
+    } catch (error) {
+      el('imuCalibration').hidden = false;
+      el('imuCalibrationSaved').textContent = '安装校准读取失败';
+      el('imuCalibrationResult').textContent = error.message;
+    }
+  }
   function badge(id, state) {
     el(id).textContent = names[state] || state || '等待';
     el(id).style.color = state === 'error' ? 'var(--bad)' : ['live','ok'].includes(state) ? 'var(--acc)' : 'var(--warn)';
@@ -19,10 +48,13 @@
   function render(data) {
     enabled = data.enabled === true;
     el('boardPanel').hidden = !enabled;
-    if (!enabled) return;
+    if (!enabled) { calibrationLive = false; setCalibrationButton(); return; }
     el('boardConnection').textContent = '已连接';
     el('boardConnection').style.color = 'var(--acc)';
     const {bno085:bno, lsm6dsv16x:lsm, vl53l5cx:tof} = data.sensors;
+    calibrationLive = bno.status === 'live' && Number.isFinite(bno.age_ms) && bno.age_ms <= 100;
+    if (!calibrationLoaded) loadCalibration();
+    setCalibrationButton();
     badge('bnoStatus', bno.status); el('bnoMessage').textContent = bno.message;
     badge('lsmStatus', lsm.status); el('lsmMessage').textContent = lsm.message;
     el('lsmGyro').textContent = '角速度 XYZ：' + (lsm.status === 'live' && lsm.gyro_dps ?
@@ -61,6 +93,7 @@
       render(await response.json());
     } catch (error) {
       enabled = false; setButtons();
+      calibrationLive = false; setCalibrationButton();
       el('boardConnection').textContent = '连接中断：' + error.message;
       el('boardConnection').style.color = 'var(--bad)';
       ['bnoStatus','lsmStatus','tofStatus'].forEach(id => badge(id, 'stale'));
@@ -88,5 +121,20 @@
       el(group + 'Message').textContent = error.message;
     } finally { sending = false; setButtons(); }
   }));
+  calibrationButton.addEventListener('click', async () => {
+    if (calibrationButton.disabled) return;
+    calibrationBusy = true; setCalibrationButton();
+    el('imuCalibrationResult').textContent = '正在检查连续的新鲜、静止 IMU 数据，请保持站稳。';
+    try {
+      const response = await fetch('/api/imu/calibration', {method:'POST', headers:{'Content-Type':'application/json'},
+        body:'{}', signal:AbortSignal.timeout(10000)});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      showCalibration(data);
+      el('imuCalibrationResult').textContent = '偏移已保存；下次启动机器人控制时自动生效。';
+    } catch (error) {
+      el('imuCalibrationResult').textContent = '记录失败：' + error.message;
+    } finally { calibrationBusy = false; setCalibrationButton(); }
+  });
   setButtons(); poll();
 })();

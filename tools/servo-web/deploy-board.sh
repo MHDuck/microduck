@@ -13,6 +13,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 board_user=$(id -un)
+board_group=$(id -gn)
 
 if [ "$(id -u)" -eq 0 ]; then
     echo '请用 radxa 普通用户执行 bash deploy-board.sh，脚本会在需要时调用 sudo。' >&2
@@ -23,11 +24,15 @@ if [[ ! "$port" =~ ^/dev/tty[A-Za-z0-9_-]+$ ]] || { [ "$install_only" -eq 0 ] &&
     exit 1
 fi
 
-sudo apt-get update
+mirror_script="$app_dir/cn-mirrors.sh"
+[ -f "$mirror_script" ] || mirror_script="$app_dir/../../scripts/cn-mirrors.sh"
+sudo sh "$mirror_script" --apt
+. "$mirror_script"
+sudo apt-get -o Acquire::Retries=3 update
 sudo apt-get install -y python3-venv avahi-daemon psmisc i2c-tools alsa-utils sox v4l-utils \
     gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 python3 -m venv .venv
-.venv/bin/python -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-board.txt
+.venv/bin/python -m pip install --index-url "$PIP_INDEX_URL" -r requirements-board.txt
 
 getent group i2c >/dev/null || sudo groupadd --system i2c
 sudo tee /etc/udev/rules.d/70-servo-web-i2c.rules >/dev/null <<'EOF'
@@ -36,6 +41,9 @@ EOF
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=i2c-dev
 sudo udevadm settle
+
+# 每台机器的 IMU 标定独立于发布目录；安装只准备权限，不创建或覆盖 offset.json。
+sudo install -d -o "$board_user" -g "$board_group" -m 0755 /var/lib/robot/imu-calibration
 
 # 拍照只需要临时停 / 启 mediad，网页进程仍以普通用户运行。
 sudoers_tmp=$(mktemp)

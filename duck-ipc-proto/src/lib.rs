@@ -2564,6 +2564,28 @@ pub struct HealthResult {
     /// Orientation source. Absent from an older `robotd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imu: Option<ImuHealth>,
+    /// Hardware findings only; never an input to the update health verdict.
+    /// Missing means an older daemon or unknown diagnostics, not a clean bill of health.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<HardwareDiagnostic>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareDiagnostic {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    pub device: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servo_id: Option<u8>,
 }
 
 /// The control loop's rate and timing.
@@ -2618,7 +2640,7 @@ pub struct BusHealth {
 /// is what makes this safe, and it is why the sibling sections carrying measurements —
 /// [`Battery`], [`MotorThermal`], [`LoopHealth`] — do **not** get the same treatment: a
 /// defaulted `percent: 0.0` would render as a flat pack on a robot with a full one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImuHealth {
     /// Has the orientation filter converged?
@@ -2637,6 +2659,15 @@ pub struct ImuHealth {
     /// `sync_read` — so the bus reports no error and `ready` stays true — and repeats itself on
     /// every tick, which makes the run climb without bound. See [`ImuHealth::frozen`].
     pub consecutive_stale_blocks: u64,
+    /// Distinct sample sequences consumed per second, over a completed 3-second window.
+    /// This is not the sensor's internal production rate. Unknown without sequence support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_hz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_hz: Option<f64>,
+    /// Time since this loop last consumed a new sample sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
 }
 
 impl ImuHealth {
@@ -4436,6 +4467,34 @@ mod tests {
         };
         let line = serde_json::to_string(&sick).unwrap();
         assert_eq!(serde_json::from_str::<HealthResult>(&line).unwrap(), sick);
+    }
+
+    #[test]
+    fn hardware_diagnostics_distinguish_older_unknown_from_checked_empty() {
+        let old: HealthResult =
+            serde_json::from_str(r#"{"healthy":true,"imu":{"ready":true}}"#).unwrap();
+        assert_eq!(old.diagnostics, None);
+        assert_eq!(old.imu.unwrap().consumed_hz, None);
+        let checked = HealthResult {
+            diagnostics: Some(Vec::new()),
+            ..old
+        };
+        let encoded = serde_json::to_value(&checked).unwrap();
+        assert_eq!(encoded["diagnostics"], serde_json::json!([]));
+        let detail = HardwareDiagnostic {
+            code: "servo_unavailable".into(),
+            severity: DiagnosticSeverity::Error,
+            device: "servo".into(),
+            message: "舵机 ID20 无有效回读".into(),
+            servo_id: Some(20),
+        };
+        let encoded = serde_json::to_value(&detail).unwrap();
+        assert_eq!(encoded["severity"], "error");
+        assert_eq!(encoded["servo_id"], 20);
+        assert_eq!(
+            serde_json::from_value::<HardwareDiagnostic>(encoded).unwrap(),
+            detail
+        );
     }
 
     /// The three shapes a pad subscriber has to tell apart travel under one tag, and a frame

@@ -3,6 +3,11 @@
 **当前板端版 v0.19.0：[部署命令与硬件配置](DEPLOY.md)。** 调试台默认端口为 8081；调试期间停止 `padd`、`mediad`、`robotd`、`tofd`，避免它们重新接管硬件。工程位于飞特 FORK 仓库的
 `tools/servo-web`，增加 BNO085 I²C 姿态与 3D 跟随、LSM6DSV16X 角速度、VL53L5CX
 8×8 测距、Hello 播放、5 秒录音和 IMX219 检查 / 拍照。保留 v0.16.0 单颗零点及 ID 对调。
+板端 IMU 面板支持“记录偏移”：先发送站姿、等待站稳，再记录约 2 秒新鲜静止数据，
+把当前姿态作为机身水平参考；`robotd` 下次启动统一校正姿态、重力和角速度。
+记录保存在 `/var/lib/robot/imu-calibration/offset.json`，升级保留，不随运行包分发；
+这与只影响网页显示的“归零”独立。详见 [IMU 俯仰/横滚标定](DEPLOY.md#imu-俯仰横滚标定)。
+
 以下为原调试台功能说明；板端安装以 `DEPLOY.md` 为准。
 `scripts/provision-board.sh` 已默认安装并注册本调试服务；初始化完成后用 `sudo systemctl restart servo-web` 开始调试。
 
@@ -234,6 +239,8 @@ Node.js 只用于前端数学测试，正常使用调试台不需要。固件主
 | `test_imu_swd.py` | `--imu-swd`（pyOCD）读取器测试：用假 pyocd 模块，不接探针 |
 | `imu_bus.py` / `test_imu_bus.py` | `--imu-bus`：从舵机总线解 ID 200 的块、出列/重试、假小板；测试走真 `feetech.py` + `sim_bus` + `imu200.SimImu200` |
 | `imu_attitude.js` / `test_imu_attitude.cjs` | IMU 四元数、安装方向与显示参考转换及回归测试 |
+| `imu_calibration.py` | 板端 IMU 俯仰/横滚采样和持久标定；与网页显示归零独立 |
+| `test_imu_calibration_deployment.py` | 安装权限、重复安装保留标定和运行包排除实机数据的无硬件测试 |
 | `imu-jlink.example.json` / `test_imu_server.py` | 个人配置模板 / 现有服务的 IMU 整合测试 |
 | `build_model.py` | MuJoCo XML + STL → `model/model.json` + `model/meshes.bin`（顶点 int16 量化，21 MB 变 2.9 MB） |
 | `model/` | 生成好的模型，14 个关节 |

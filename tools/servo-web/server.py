@@ -30,6 +30,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect
 
 import feetech
+import imu_calibration
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -431,6 +432,35 @@ async def board_action(request):
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
     return JSONResponse({"ok": True}, status_code=202)
+
+
+async def imu_calibration_api(request):
+    headers = {"Cache-Control": "no-store"}
+    if request.method == "GET":
+        return JSONResponse(imu_calibration.status(IMU_SERVICE), headers=headers)
+    if request.headers.get("content-type", "").split(";")[0] != "application/json":
+        return JSONResponse({"error": "需要 JSON 请求"}, status_code=415, headers=headers)
+    origin = request.headers.get("origin")
+    if origin and origin != str(request.base_url).rstrip("/"):
+        return JSONResponse({"error": "仅接受同源网页操作"}, status_code=403, headers=headers)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or body:
+            raise ValueError("请发送空 JSON 对象；标定角度只能来自实机采样")
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=headers)
+    try:
+        value = await asyncio.to_thread(imu_calibration.calibrate, IMU_SERVICE)
+    except imu_calibration.CalibrationError as exc:
+        result = imu_calibration.status(IMU_SERVICE)
+        result["error"] = str(exc)
+        return JSONResponse(result, status_code=exc.status, headers=headers)
+    except (OSError, ValueError) as exc:
+        result = imu_calibration.status(IMU_SERVICE)
+        result["error"] = f"IMU 标定未保存：{exc}"
+        return JSONResponse(result, status_code=500, headers=headers)
+    return JSONResponse({"supported": True, "calibration": value,
+                         "message": "IMU 标定已保存，robotd 下次启动时生效"}, headers=headers)
 
 
 async def board_media_file(request):
@@ -1771,6 +1801,7 @@ app = Starlette(routes=[
     Mount("/vendor", app=StaticFiles(directory=os.path.join(HERE, "vendor"))),
     Route("/api/board", board_status),
     Route("/api/board/action", board_action, methods=["POST"]),
+    Route("/api/imu/calibration", imu_calibration_api, methods=["GET", "POST"]),
     Route("/api/board/media/{name}", board_media_file),
     Route("/api/info", info),
     Route("/api/poses", poses),

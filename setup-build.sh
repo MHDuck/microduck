@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+. ./scripts/cn-mirrors.sh
 
 as_root() {
   if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
@@ -15,6 +16,7 @@ for package in "${packages[@]}"; do
   [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" = installed ] || missing+=("$package")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
+  as_root sh ./scripts/cn-mirrors.sh --apt
   as_root apt-get -o Acquire::Retries=3 update
   if grep -Eq '^ID="?ubuntu"?$' /etc/os-release; then
     as_root apt-get install -y --no-install-recommends software-properties-common
@@ -24,8 +26,6 @@ if [ "${#missing[@]}" -gt 0 ]; then
   as_root apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${missing[@]}"
 fi
 
-export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
-export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}"
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
   curl --proto '=https' --tlsv1.2 --retry 5 -fsSL https://rsproxy.cn/rustup-init.sh |
     sh -s -- -y --profile minimal --default-toolchain stable

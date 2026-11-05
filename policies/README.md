@@ -90,7 +90,7 @@ policy_position = measured_position - offset
 observation_joint_position = policy_position - onnx_home
 ```
 
-This makes zero action target the servo-web stand, and makes that stand read as zero
+With no extra correction, zero action targets the servo-web stand, which reads as zero
 joint displacement to the policy. It also keeps the same hardware HOME across network
 switches, init and stop ramps. The mouth (bus ID 34) gets no offset and stays outside the
 61D observation / 14D action contract. Each network's HOME and offset appear in the
@@ -109,7 +109,42 @@ That file is separate per-robot state; it is not the built-in stand and is not i
 by this alignment. Changing servo EEPROM zero calibration also requires rechecking
 the saved pose and hardware HOME.
 
-### Measured standing-pose calibration
+### Fixed extra joint offset (no capture required)
+
+`[policy].joint_offset` is a directly configured array of 14 radians. It is added to
+each loaded network's HOME alignment once, independently of action scaling. Targets
+add it; measured joint positions subtract it before observations are built. This
+retains ONNX control and does not derive a new correction from the configured offset.
+
+```text
+servo_target = original_policy_target + joint_offset
+policy_position = original_policy_position - joint_offset
+```
+
+The order is left hip yaw/roll/pitch, left knee/ankle, neck pitch, head pitch/yaw/roll,
+right hip yaw/roll/pitch, right knee/ankle. Mouth ID 34 has no slot and is never offset.
+Init/stop HOME ramps keep the existing servo-web reference; fixed extra offsets apply
+while ONNX drives, including StandUp, walking and skills. Velocities and raw previous
+actions are unchanged. No pose capture or calibration JSON is required; leave the
+optional `stand_calibration` unset when using this manual workflow.
+
+Edit `joint_offset` in the existing `[policy]` section of `deploy/robotd.toml`, then run
+`./xh_push.sh --build radxa@192.168.3.122` from the master checkout. Each network logs
+`fixed policy joint offset applied` with both the configured and total offsets.
+The checked-in array is zero until confirmed values are entered.
+
+For illustration only, the difference between the initially supplied screenshot HOME
+and servo-web's built-in reference is:
+
+```toml
+joint_offset = [0, -0.1573, 0, 0, 0, 0.1, 0.3, 0, 0, 0, 0.08, 0, 0, 0]
+```
+
+The current `standup_hd1910_v6.onnx` metadata differs from that screenshot. This example
+is not an automatic calibration for that model. Use confirmed values in the same joint
+coordinate convention; a zero array retains existing behavior.
+
+### Optional measured standing-pose calibration
 
 HOME alignment alone does not force a policy's stationary actions to zero. To shift
 the actual standing posture while retaining ONNX control, an optional

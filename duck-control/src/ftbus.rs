@@ -393,6 +393,19 @@ struct ReadDiagnostics {
 }
 
 impl ReadDiagnostics {
+    fn failures(&self) -> Vec<crate::io::ServoReadFailure> {
+        self.failures
+            .iter()
+            .enumerate()
+            .filter_map(|(joint, error)| {
+                error.as_ref().map(|detail| crate::io::ServoReadFailure {
+                    id: JOINT_IDS[joint],
+                    detail: detail.clone(),
+                })
+            })
+            .collect()
+    }
+
     fn recovered(&mut self) {
         // Clear old faults, but keep the cursor so intermittent errors probe every joint.
         self.failures.fill(None);
@@ -483,9 +496,15 @@ impl FeetechIo {
             let alive = self
                 .controller
                 .ping(id)
-                .map_err(|e| IoError::Bus(format!("ping {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("ping: {e}"),
+                })?;
             if !alive {
-                return Err(IoError::Bus(format!("servo {id} did not answer ping")));
+                return Err(IoError::Servo {
+                    id,
+                    detail: "did not answer ping".into(),
+                });
             }
         }
         Ok(())
@@ -609,17 +628,27 @@ impl FeetechIo {
     fn read_register(&mut self, id: u8, addr: u8, len: u8) -> Result<Vec<u8>> {
         self.controller
             .read_raw_data(id, addr, len)
-            .map_err(|e| IoError::Bus(format!("read reg {addr} on {id}: {e}")))
+            .map_err(|e| IoError::Servo {
+                id,
+                detail: format!("read reg {addr}: {e}"),
+            })
     }
 
     fn write_register(&mut self, id: u8, addr: u8, data: &[u8]) -> Result<()> {
         self.controller
             .write_raw_data(id, addr, data.to_vec())
-            .map_err(|e| IoError::Bus(format!("write reg {addr} on {id}: {e}")))
+            .map_err(|e| IoError::Servo {
+                id,
+                detail: format!("write reg {addr}: {e}"),
+            })
     }
 }
 
 impl RobotIo for FeetechIo {
+    fn servo_read_failures(&self) -> Vec<crate::io::ServoReadFailure> {
+        self.read_diagnostics.failures()
+    }
+
     fn read(&mut self) -> Result<Sensors> {
         let blocks =
             match self
@@ -818,6 +847,25 @@ mod tests {
             diagnostics.recovered();
         }
         assert_eq!(probed, JOINT_IDS.repeat(2));
+    }
+
+    #[test]
+    fn cached_servo_failure_evidence_names_the_id_and_clears_on_recovery() {
+        let mut diagnostics = ReadDiagnostics::default();
+        let mut probes = 0;
+        diagnostics.diagnose(|id| {
+            probes += 1;
+            assert_eq!(id, 20);
+            Err(IoError::Bus("timed out".into()))
+        });
+        let evidence = diagnostics.failures();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].id, 20);
+        assert!(evidence[0].detail.contains("timed out"));
+        assert_eq!(diagnostics.failures(), evidence);
+        assert_eq!(probes, 1, "reading diagnostics adds no bus probe");
+        diagnostics.recovered();
+        assert!(diagnostics.failures().is_empty());
     }
 
     #[test]

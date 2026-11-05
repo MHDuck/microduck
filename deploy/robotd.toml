@@ -127,6 +127,10 @@ hz = 50
 # max_consecutive_errors = 10
 
 [policy]
+# 固定额外 offset（rad）：在 ONNX 目标上直接加，在策略反馈中减；与 action_scale 无关。
+# 顺序：左髋 yaw/roll/pitch、左膝/踝、颈 pitch、头 pitch/yaw/roll、右髋 yaw/roll/pitch、右膝/踝。
+# 共 14 项，嘴 ID 34 不参与。不需要站姿采集。填写确认过的数值后才改变策略目标。
+joint_offset = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 # Whether to load a policy at all.
 #
 # `false` runs the loop and holds whatever pose the robot started in, and stays healthy
@@ -152,7 +156,7 @@ mode = "walk"
 walk = "/opt/robot/daemon/current/policies/walk_flat_back_v2.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_hd1910_v6.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v2.7.onnx"
-ground_pick = "/opt/robot/daemon/current/policies/ground_pick_hd1910_v2.onnx"
+ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.5.onnx"
 kick_left = "none"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
 roulade = "/opt/robot/daemon/current/policies/roulade_v2.1.onnx"
