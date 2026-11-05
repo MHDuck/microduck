@@ -33,10 +33,11 @@ import feetech
 import imu_calibration
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.abspath(os.environ.get("SERVO_WEB_DATA_DIR", HERE))
 
 # 调试台版本。改了前端或后端就加一：index.html 里的 PAGE_VERSION 要跟这里一样，
 # 页面连上后会比对，不一样就提示"页面是旧的，Ctrl+F5"。改动记在 README 的「版本」一节。
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 DEFAULT_IDS = "20-24,30-34,10-14"
 JOINT_NAMES = {
     20: "left_hip_yaw", 21: "left_hip_roll", 22: "left_hip_pitch", 23: "left_knee", 24: "left_ankle",
@@ -251,7 +252,7 @@ IMU_SERVICE = None  # 可选 IMU 读取器（J-Link DLL 或 pyOCD）；与舵机
 BOARD_MEDIA = None
 LOG = []           # [{"n": 序号, "t": "时:分:秒", "cat": 分类, "level": info/warn/error, "msg": 正文}]
 LOG_N = 0
-LOG_DIR = os.path.join(HERE, "logs")
+LOG_DIR = os.path.join(DATA, "logs")
 LOG_CATS = ["系统", "总线", "运动", "校准", "寄存器", "姿态", "方向", "IMU"]   # 页面自己还有一类「页面」
 LEVEL_TAG = {"info": "", "warn": "[警告]", "error": "[错误]", "debug": "[调试]"}
 _log_io = threading.Lock()
@@ -467,7 +468,7 @@ async def board_media_file(request):
     name = request.path_params["name"]
     if BOARD_MEDIA is None or name not in ("mic.wav", "mic_left_loud.wav", "camera.jpg"):
         return JSONResponse({"error": "not found"}, status_code=404)
-    path = Path(HERE) / "data" / name
+    path = Path(DATA) / "data" / name
     if not path.is_file():
         return JSONResponse({"error": "尚未生成文件"}, status_code=404)
     return FileResponse(path, headers={"Cache-Control": "no-store"})
@@ -483,8 +484,8 @@ async def model_file(request):
     return FileResponse(path)
 
 
-POSES_DIR = os.path.join(HERE, "poses")
-DIRS_FILE = os.path.join(HERE, "directions.json")
+POSES_DIR = os.path.join(DATA, "poses")
+DIRS_FILE = os.path.join(DATA, "directions.json")
 
 
 def load_dirs():
@@ -514,7 +515,7 @@ def save_dirs(dirs):
         json.dump(out, f, ensure_ascii=False, indent=1)
 
 
-CALIB_DIR = os.path.join(HERE, "calib")
+CALIB_DIR = os.path.join(DATA, "calib")
 SIM_CALIB_DIR = None   # 模拟模式的校准备份：放临时目录，服务一关就没了
 
 
@@ -1905,7 +1906,7 @@ def main(argv=None):
     BAUD = a.baud
     if a.board_hardware:
         from board_media import BoardMedia
-        BOARD_MEDIA = BoardMedia(HERE)
+        BOARD_MEDIA = BoardMedia(HERE, data_directory=DATA)
     if a.require_serial and (a.fake or not a.port):
         raise SystemExit("--require-serial 需要 --port，不能与 --fake 一起使用")
     log(f"舵机调试台 v{VERSION} 启动，日志写在 {log_path()}", "系统")

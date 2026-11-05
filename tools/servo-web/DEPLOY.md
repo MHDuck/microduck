@@ -1,4 +1,4 @@
-# Radxa 板端部署（v0.19.0）
+# Radxa 板端部署（v0.19.1）
 
 工程源代码在当前仓库 `tools/servo-web`；运行包由此目录的 `package.py` 生成。
 不再使用父目录中旧的 `tools/servo-web` 或原先根目录 `dist` 中的部署包。
@@ -38,6 +38,23 @@ bash scripts/web.sh --install radxa@192.168.3.122
 
 `--install` 使用国内 APT / pip 源重新运行安装流程，仍只恢复原本已运行的调试台。
 板端需要普通用户 SSH 登录和 sudo；首次启动调试台前仍需托稳机器人。
+
+## 随主板 OTA 更新
+
+后续重新制作的 daemon 包也包含调试台的代码、网页、模型和静态资源。
+已安装 `servo-web.service` 的板子复用原服务参数和 `.venv`；升级前检查依赖，缺少依赖时
+先运行上面的 `scripts/web.sh --install`。未安装调试台的板子仍需先完成独立安装。
+
+应用 OTA 前先停止调试台；正在运行时会拒绝升级。OTA 不启动或重启调试台，
+也不设置开机自启，原有服务互斥规则不变。下次手动启动时，从当前 daemon 发行版读取代码。
+回退时跟随所选版本；若旧发行版没有调试台，使用首次接入时备份的独立部署代码。
+
+原部署目录中的 `server.py` 成为 OTA 入口，原文件保存在 `.server-before-ota.py`，请保留此备份。
+`directions.json`、`poses/`、`calib/`、`logs/`、`data/` 仍写入原部署目录，不写入会被清理的发行版目录；
+持久 IMU 标定仍使用 `/var/lib/robot/imu-calibration/offset.json`。
+独立 `scripts/web.sh` 更新仍可使用；下一次主板 OTA 会重新接入所选发行版。
+
+## 下载源
 
 部署下载默认：pip / uv 软件包、Ubuntu / Debian / Armbian APT、交叉编译 Debian sysroot
 使用清华源，uv 的 Python 本体使用南京大学镜像，Rust 使用 rsproxy（Cargo 已在 `.cargo/config.toml` 配置）。

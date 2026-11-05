@@ -443,6 +443,13 @@ for policy in policies/*.onnx; do
     set -- "$@" --include "$policy=$policy"
 done
 
+# Share servo-web's runtime allowlist with its standalone package; never ship board data.
+mkdir -p target
+python3 tools/servo-web/package.py --ota-includes > target/servo-web-ota.includes
+while IFS= read -r include; do
+    set -- "$@" --include "$include"
+done < target/servo-web-ota.includes
+
 cargo run -p xtask -- package \
     --version "$VERSION" \
     --channel daemon \
@@ -452,6 +459,8 @@ cargo run -p xtask -- package \
     "$@" \
     --include "deploy/updater-source.toml=deploy/updater-source.toml" \
     --include "deploy/robotd.toml=deploy/robotd.toml" \
+    --include "scripts/setup-servo-web-ota.py=scripts/setup-servo-web-ota.py" \
+    --include "scripts/servo-web-launcher.py=scripts/servo-web-launcher.py" \
     --include "scripts/robot-sync-config=scripts/robot-sync-config" \
     --include "scripts/capture-stand-calibration.py=scripts/capture-stand-calibration.py" \
     --include "pet-detect/models/pet_detect.onnx=models/pet_detect.onnx" \

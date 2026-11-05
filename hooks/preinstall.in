@@ -222,6 +222,10 @@ if [ -f scripts/check-feature-runtime.sh ]; then
     sh scripts/check-feature-runtime.sh
 fi
 
+if [ -f scripts/setup-servo-web-ota.py ]; then
+    python3 scripts/setup-servo-web-ota.py --check
+fi
+
 have="$(installed_onnx)"
 
 if at_least "$have" "$ONNX_FLOOR"; then

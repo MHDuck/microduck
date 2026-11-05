@@ -52,11 +52,21 @@ Gitee 后端通过发行版标签 API 和 `attach_files` API 查找附件，不�
 
 ## 更新范围与依赖
 
-daemon 包包含打包列表中的守护程序、编译进程序的网页、服务文件、安装钩子和已有策略文件。语音识别代码、关键词模型和 `vision_follow` 视觉模块也随 daemon 目录切换；回退恢复上一版代码。8081 扩展服务、用户数据和 Android APK 不会因此被整体替换。
+daemon 包包含打包列表中的守护程序、编译进程序的网页、服务文件、安装钩子和已有策略文件。语音识别代码、关键词模型、`vision_follow` 视觉模块和 servo-web 调试台也随 daemon 目录切换；回退恢复上一版代码。用户数据和 Android APK 不会因此被整体替换。
 
 本版本面向已部署语音和视觉环境的 radxa 主板：复用 `/home/radxa/microduck-speech/current/.venv` 与 `/home/radxa/microduck-vision/.venv` 的 Python 库，安装前加载新包语音模型并检查 OpenCV ArUco，失败则保留当前版本。安装钩子不会自动联网安装 Python 库；全新主板须先按语音和视觉部署文档准备运行环境。视觉服务通过固定启动脚本选择当前发行版；回退到尚未包含视觉模块的旧发行版时，恢复使用原来的独立部署目录。
 
 系统库仍由已有安装钩子处理。第三方 ONNX Runtime / GStreamer 的安装脚本及其上游地址不属于 daemon 更新源，本次没有改写；已有本地依赖缓存可继续使用，缺失依赖仍可能需要外网或系统软件源。`apt` 等系统级变更不会随 daemon 目录回退而完全撤销。发布前应在相同板卡上验证依赖升级与回退，并检查发行包大小符合仓库的附件限制。
+
+### servo-web 调试台
+
+新包携带 servo-web 后端、网页、3D 模型、本地前端库和默认资源，与独立部署共用打包清单。已有 `servo-web.service` 时，保留服务用户、串口、端口及原虚拟环境，安装前用该环境检查新代码的依赖；缺少依赖会拒绝升级，先用 `scripts/web.sh --install` 修复环境。尚未安装调试台的主板跳过接入，首次安装仍使用该命令。
+
+应用主板升级前须停止 servo-web；它与 robotd 等服务互斥，正在运行时安装检查会拒绝升级。OTA 不启动、不重启、不设置调试台开机自启。升级后按原方式手动启动 `servo-web.service`，便会加载当前发行版的代码；网页显示调试台版本，必要时刷新浏览器。
+
+原部署目录（通常 `~/microduck/tools/servo-web`）继续存放 `directions.json`、`poses/`、`calib/`、`logs/`、照片和录音 `data/`；这些文件及 `/var/lib/robot/imu-calibration/offset.json` 都不会装入升级包或被覆盖。原 `server.py` 备份为 `.server-before-ota.py`，入口改为跟随 `/opt/robot/daemon/current`；回退到尚未携带调试台的旧包时，自动使用原独立部署代码。其它新版之间回退则使用所选版本的调试台代码。
+
+源码修改不会改变已发布附件；servo-web OTA 需重新制作并发布新版本后生效。
 
 ## 本地验证
 

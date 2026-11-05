@@ -70,6 +70,26 @@ fn includes(workflow: &str) -> Vec<(String, String)> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(src, dest)| (src.to_owned(), dest.to_owned()))
         .collect();
+    assert!(workflow.contains("python3 tools/servo-web/package.py --ota-includes"));
+    let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .current_dir(root())
+        .args(["tools/servo-web/package.py", "--ota-includes"])
+        .output()
+        .expect("servo-web packaging file list");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    files.extend(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (src, dest) = line.split_once('=').unwrap();
+                (src.to_owned(), dest.to_owned())
+            }),
+    );
     assert!(
         workflow.contains("for policy in policies/*.onnx;"),
         "release recipe must include policies"
@@ -232,6 +252,16 @@ fn the_artifact_carries_what_install_sh_reads() {
             "the signed release must carry its online source"
         );
         for path in [
+            "tools/servo-web/server.py",
+            "tools/servo-web/index.html",
+            "tools/servo-web/board_media.py",
+            "tools/servo-web/imu_calibration.py",
+            "tools/servo-web/model/model.json",
+            "tools/servo-web/model/meshes.bin",
+            "tools/servo-web/vendor/three.module.js",
+            "tools/servo-web/assets/hello_loud.wav",
+            "scripts/setup-servo-web-ota.py",
+            "scripts/servo-web-launcher.py",
             "deploy/robotd.toml",
             "scripts/robot-sync-config",
             "speech/recognize.py",
@@ -262,6 +292,22 @@ fn the_artifact_carries_what_install_sh_reads() {
             assert!(entries.contains_key(&format!("speech/models/{model}/{file}")));
         }
         assert!(!entries.keys().any(|path| path.contains("/.venv/")));
+        assert!(
+            !entries.contains_key("systemd/servo-web.service"),
+            "OTA must not auto-start servo-web"
+        );
+        for path in entries
+            .keys()
+            .filter(|path| path.starts_with("tools/servo-web/"))
+        {
+            let relative = path.trim_start_matches("tools/servo-web/");
+            assert!(relative != "directions.json" && !relative.ends_with("offset.json"));
+            assert!(
+                !["poses/", "calib/", "data/", "logs/"]
+                    .iter()
+                    .any(|p| relative.starts_with(p))
+            );
+        }
         // install.sh dies outright without these two: "a robot without it has nothing to run".
         for unit in ["systemd/updaterd.service", "systemd/robotd.service"] {
             assert!(

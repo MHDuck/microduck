@@ -31,7 +31,8 @@ class PackageTests(unittest.TestCase):
             for name in files:
                 (root / name).write_text("fixture", encoding="utf-8")
             for name in ("offset.json", "calib/offset.json", "imu-calibration/offset.json",
-                         "var/lib/robot/imu-calibration/offset.json", "defaults/imu-calibration/offset.json"):
+                         "var/lib/robot/imu-calibration/offset.json", "defaults/imu-calibration/offset.json",
+                         "directions.json", "poses/local.json", "data/mic.wav", "logs/old.log", ".venv/local"):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('{"pitch_deg": -4.32}', encoding="utf-8")
@@ -45,6 +46,13 @@ class PackageTests(unittest.TestCase):
             self.assertIn("imu_calibration.py", names)
             self.assertIn("cn-mirrors.sh", names)
             self.assertFalse(any(Path(name).name == "offset.json" for name in names))
+            result = subprocess.run([sys.executable, str(root / "package.py"), "--ota-includes"],
+                                    capture_output=True, text=True, timeout=20, check=True)
+            ota_names = {line.split('=')[1].removeprefix('tools/servo-web/')
+                         for line in result.stdout.splitlines()}
+            self.assertEqual(ota_names, set(names))
+            self.assertFalse(ota_names & {"directions.json", "poses/local.json", "data/mic.wav",
+                                         "logs/old.log", ".venv/local"})
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             self.assertEqual((archive.parent / (archive.name + ".sha256")).read_text(),
                              f"{digest}  {archive.name}\n")

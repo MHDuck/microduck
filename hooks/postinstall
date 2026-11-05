@@ -37,6 +37,10 @@ SBIN_DIR=/usr/local/sbin
 
 # Hooks run with the release directory as their working directory.
 
+if [ -f scripts/setup-servo-web-ota.py ]; then
+    python3 scripts/setup-servo-web-ota.py
+fi
+
 if [ -f deploy/robotd.toml ] && [ -f scripts/robot-sync-config ]; then
     mkdir -p "$SBIN_DIR"
     install -m 755 scripts/robot-sync-config "$SBIN_DIR/.robot-sync-config.new"

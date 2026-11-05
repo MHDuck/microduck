@@ -8,9 +8,9 @@ class BoardMedia:
     ACTIONS = {"audio_info", "play_hello", "record", "play_recording", "camera_info", "camera_capture"}
     DEVICE = "hw:CARD=microducki2s3,DEV=0"
 
-    def __init__(self, directory):
+    def __init__(self, directory, data_directory=None):
         self.directory = Path(directory)
-        self.data = self.directory / "data"
+        self.data = Path(data_directory or directory) / "data"
         self.lock = threading.Lock()
         self.worker = None
         self.busy = None
