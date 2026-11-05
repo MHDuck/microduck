@@ -38,6 +38,10 @@ camera_conf=/etc/systemd/system/mediad.service.d/20-camera-orientation.conf
 if [ ! -f "$camera_conf" ]; then
     install -D -m 644 "$camera_source" "$camera_conf"
 fi
+if [ -n "${DUCK_NO_START:-}" ]; then
+    printf 'Vision dependencies ready; services will start after daemon installation.\n'
+    exit 0
+fi
 cat > /etc/systemd/system/vision-follow.service <<EOF
 [Unit]
 Description=Microduck vision gaze and follow

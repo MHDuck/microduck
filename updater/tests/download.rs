@@ -308,7 +308,7 @@ async fn get_bytes_reads_small_resources() {
 }
 
 #[tokio::test]
-async fn get_bytes_maps_403_to_a_public_repository_hint() {
+async fn get_bytes_keeps_an_access_hint_for_other_403_responses() {
     let (addr, _counters) = serve().await;
     let err = http::get_bytes(
         &http::client().unwrap(),
@@ -319,7 +319,7 @@ async fn get_bytes_maps_403_to_a_public_repository_hint() {
     .unwrap_err();
 
     assert!(
-        err.to_string().contains("repository must be public"),
+        err.to_string().contains("check public repository access"),
         "{err}"
     );
 }

@@ -15,8 +15,8 @@
 # by an unknown interval and a guess about when to log back in. This waits for the board to
 # come back, streams the log the unattended half writes, and ends on `robotctl health` — so
 # provisioning is one command with continuous output instead of three with a gap.
-# Also updates robotd, mediad, padd, policies, configuration and control scripts from this checkout,
-# including on an already provisioned board (backed up first). Restarts robotd.
+# Installs this checkout's complete signed release, including updaterd, btd and configuration.
+# Existing boards are backed up first, then updated through the normal OTA health gate.
 # Installs and checks the independent speech environment; recognition stays off.
 # Also installs servo-web from this checkout into ~/microduck/tools/servo-web, without starting it.
 # After provisioning: sudo systemctl restart servo-web (web port 8081; stops the control daemons).
@@ -696,7 +696,7 @@ mkdir -p "$HOME/microduck-deploy-backups"
 backup=$(mktemp -d "$HOME/microduck-deploy-backups/before-provision.XXXXXX")
 tar -czf "$backup/runtime.tar.gz" -C /opt/robot/daemon/current bin policies scripts -C /etc/robot robotd.toml
 printf "Backup: %s/runtime.tar.gz\n" "$backup"'
-    say "refreshing board environment; current checkout and speech will be installed after reboot"
+    say "refreshing board environment; the complete signed release will be installed after reboot"
 fi
 
 if [ -n "$DEV_KEY" ] && [ -z "$SETUP_ONLY" ]; then
@@ -723,6 +723,11 @@ fi
 scp -q "$_archive" "$(scp_target /tmp/microduck-local.tar.gz)" || die "could not copy local payload"
 rm -f "$_archive"
 
+# The release preinstall hook checks speech and vision before accepting the package.
+ssh -t -o StrictHostKeyChecking=accept-new "$HOST" \
+    "sudo install -d -m 755 '${_remote_local}' && sudo tar -xzf /tmp/microduck-local.tar.gz -C '${_remote_local}' && sudo sh '${_remote_local}/scripts/cn-mirrors.sh' --apt"
+say "installing speech dependencies and verifying the model on the board"
+sh "$_root/speech/sync.sh" --install "$HOST"
 
 # ── phase 1, which ends in a reboot that takes the connection with it ────────
 
@@ -747,10 +752,8 @@ if [ -n "$ROBOT_NAME" ]; then
 fi
 
 # A reboot can disconnect SSH (255); other failures must stop provisioning here.
-_stage="sudo install -d -m 755 '${_remote_local}' && sudo tar -xzf /tmp/microduck-local.tar.gz -C '${_remote_local}' && "
-_stage="${_stage}sudo sh '${_remote_local}/scripts/cn-mirrors.sh' --apt && "
 # Install before the reboot; the UART overlay is not live yet and the debug service must stay off.
-_stage="${_stage}mkdir -p \"\$HOME/microduck/tools/servo-web\" && tar -xzf '${_remote_local}/tools/servo-web/dist/servo-web-board.tar.gz' -C \"\$HOME/microduck/tools/servo-web\" && bash \"\$HOME/microduck/tools/servo-web/deploy-board.sh\" /dev/ttyS4 --install-only && "
+_stage="mkdir -p \"\$HOME/microduck/tools/servo-web\" && tar -xzf '${_remote_local}/tools/servo-web/dist/servo-web-board.tar.gz' -C \"\$HOME/microduck/tools/servo-web\" && bash \"\$HOME/microduck/tools/servo-web/deploy-board.sh\" /dev/ttyS4 --install-only && "
 _resuming_phase_two=""
 if rsh "test -f ${STATE}"; then
     _resuming_phase_two=1
@@ -947,10 +950,13 @@ rsh "systemctl cat servo-web.service >/dev/null" \
 say "restricting robot-wifi to 2.4 GHz for the Radxa Zero 3W antenna"
 ssh -t -o StrictHostKeyChecking=accept-new "$HOST" \
     "sudo nmcli connection modify robot-wifi 802-11-wireless.band bg"
-say "installing this checkout's robotd, mediad, padd, configuration, models and control scripts"
-XH_BIN_DIR="$_root/staged" sh "$_root/xh_push.sh" "$HOST"
-say "installing speech dependencies and verifying the model on the board"
-sh "$_root/speech/sync.sh" --install "$HOST"
+if [ -n "$SETUP_ONLY" ]; then
+    say "updating the complete signed release, including updaterd, btd, servo-web and robotd.toml"
+    sh "$_root/scripts/dev-push.sh" "$HOST"
+fi
+rsh "robotctl version"
+rsh "robotctl update check daemon" \
+    || die "release installed, but update discovery failed; check: sudo journalctl -u updaterd -b"
 rsh "systemctl is-active --quiet vision-follow.service && curl -fsS http://127.0.0.1:8091/config.json >/dev/null" \
     || die "vision-follow is not ready; check: sudo journalctl -u vision-follow -b"
 say "provisioning finished; speech and vision are installed, keyboard default remains --speech off"

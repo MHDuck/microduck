@@ -50,6 +50,8 @@ sh scripts/dev-push.sh --package-only
 
 Gitee 后端通过发行版标签 API 和 `attach_files` API 查找附件，不把 Gitee 的 `assets` 当作 GitHub 结构；manifest 中的发行版路径用于定位附件名称，实际下载地址由 Gitee 返回。公开读取不需要在 APK 或主板中放仓库令牌。扫描最多覆盖最近 500 个发行版，超出时需清理历史开发发行版或调整分页上限。
 
+如果 Gitee 返回 `403 Forbidden (Rate Limit Exceeded)`，表示接口限流，不能据此判断仓库私有或更新器安装失败。暂停反复点击检查，稍后再试；没有 `Retry-After` 时无法确定恢复时间。更新器会识别这一响应，并在一次检查或升级中复用同一发行版的附件列表，减少重复请求；签名、哈希校验仍照常执行。
+
 ## 更新范围与依赖
 
 daemon 包包含打包列表中的守护程序、编译进程序的网页、服务文件、安装钩子和已有策略文件。语音识别代码、关键词模型、`vision_follow` 视觉模块和 servo-web 调试台也随 daemon 目录切换；回退恢复上一版代码。用户数据和 Android APK 不会因此被整体替换。

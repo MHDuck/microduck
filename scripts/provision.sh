@@ -550,6 +550,9 @@ phase_two() {
         return 0
     fi
 
+    # Prepare dependencies before the release hook checks them; postinstall starts vision.
+    DUCK_NO_START=1 sh "$DUCK_LOCAL_DIR/scripts/setup-vision.sh" "$OPERATOR"
+
     tmp=/tmp/install.sh
     fetch install.sh "$tmp"
 
@@ -560,8 +563,6 @@ phase_two() {
         export DUCK_DEV_KEY
     fi
     sh "$tmp"
-
-    sh "$DUCK_LOCAL_DIR/scripts/setup-vision.sh" "$OPERATOR"
 
     name_the_robot
 
@@ -600,7 +601,7 @@ finish() {
         say "removed ${STATE}"
     else
         say "provisioning complete; removed ${STATE}"
-        say "updates use the local release directory"
+        say "check published releases with: robotctl update check daemon"
     fi
 
     if [ "$RESUMED" = 1 ]; then

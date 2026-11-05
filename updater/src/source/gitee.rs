@@ -1,5 +1,5 @@
 //! Gitee release attachments. The signed manifest remains the trust boundary.
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 
@@ -19,6 +19,8 @@ pub struct GiteeReleases {
     staging_tag_prefix: String,
     client: reqwest::Client,
     api: String,
+    // A source is created per check/apply; share attachment pages within that operation.
+    attachments: tokio::sync::Mutex<BTreeMap<u64, Vec<Attachment>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +65,7 @@ impl GiteeReleases {
             staging_tag_prefix,
             client: http::client().expect("HTTP client"),
             api: "https://gitee.com/api/v5".into(),
+            attachments: Default::default(),
         }
     }
 
@@ -120,6 +123,11 @@ impl GiteeReleases {
     }
 
     async fn attachment_url(&self, release: &Release, name: &str) -> Result<String, Error> {
+        let mut cached = self.attachments.lock().await;
+        if let Some(files) = cached.get(&release.id) {
+            return self.find_attachment(release, files, name);
+        }
+        let mut all_files = Vec::new();
         for page in 1..=MAX_PAGES {
             // Gitee's release.assets is NOT GitHub's asset array. Use its attachment API.
             let url = self.api_url(&format!(
@@ -135,13 +143,26 @@ impl GiteeReleases {
                     tag: release.tag_name.clone(),
                 });
             }
-            if let Some(file) = files.iter().find(|file| file.name == name) {
-                validate_download_url(&file.browser_download_url)?;
-                return Ok(file.browser_download_url.clone());
-            }
-            if files.len() < PER_PAGE {
+            let count = files.len();
+            all_files.extend(files);
+            if count < PER_PAGE {
                 break;
             }
+        }
+        let result = self.find_attachment(release, &all_files, name);
+        cached.insert(release.id, all_files);
+        result
+    }
+
+    fn find_attachment(
+        &self,
+        release: &Release,
+        files: &[Attachment],
+        name: &str,
+    ) -> Result<String, Error> {
+        if let Some(file) = files.iter().find(|file| file.name == name) {
+            validate_download_url(&file.browser_download_url)?;
+            return Ok(file.browser_download_url.clone());
         }
         Err(Error::Network(format!(
             "Gitee release {} is incomplete: missing attachment {name}",
@@ -298,7 +319,11 @@ impl Source for GiteeReleases {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, routing::get};
+    use axum::{Json, Router, extract::State, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     #[test]
     fn rejects_foreign_hosts_and_paths() {
@@ -334,6 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn uses_gitee_attachment_api_and_semver_selection() {
+        let requests = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/repos/o/r/releases", get(|| async { Json(serde_json::json!([
                 {"id":1,"tag_name":"daemon-v1.9.0"},
@@ -343,10 +369,14 @@ mod tests {
                 {"id":5,"tag_name":"android-v8.0.0"}
             ])) }))
             .route("/repos/o/r/releases/tags/daemon-v1.10.0", get(|| async { Json(serde_json::json!({"id":2,"tag_name":"daemon-v1.10.0","assets":["not-github-assets"]})) }))
-            .route("/repos/o/r/releases/2/attach_files", get(|| async { Json(serde_json::json!([
+            .route("/repos/o/r/releases/2/attach_files", get(|State(requests): State<Arc<AtomicUsize>>| async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!([
                 {"name":"manifest.json","browser_download_url":"https://gitee.com/attachments/download/123"},
-                {"name":"manifest.json.minisig","browser_download_url":"https://gitee.com/attachments/download/124"}
-            ])) }));
+                {"name":"manifest.json.minisig","browser_download_url":"https://gitee.com/attachments/download/124"},
+                {"name":"unsafe","browser_download_url":"https://evil.test/payload"}
+            ])) }))
+            .with_state(Arc::clone(&requests));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -374,7 +404,23 @@ mod tests {
                 .unwrap(),
             "https://gitee.com/attachments/download/123"
         );
+        assert_eq!(
+            source
+                .attachment_url(&release, "manifest.json.minisig")
+                .await
+                .unwrap(),
+            "https://gitee.com/attachments/download/124"
+        );
         assert!(source.attachment_url(&release, "missing").await.is_err());
+        assert!(matches!(
+            source.attachment_url(&release, "unsafe").await,
+            Err(Error::Verification(_))
+        ));
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "reuse the attachment list for the signature and subsequent lookups"
+        );
         task.abort();
     }
 }

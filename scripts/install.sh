@@ -154,7 +154,7 @@ install_config() {
 
 configure_local_hardware() {
     python3 - "$CONFIG_DIR" "$DUCK_LOCAL_DIR" <<'PY'
-import json, pathlib, re, sys, tomllib
+import pathlib, re, sys, tomllib
 config, local = map(pathlib.Path, sys.argv[1:])
 path = config / 'robotd.toml'
 text = path.read_text()
@@ -176,18 +176,6 @@ if text != path.read_text():
     if not backup.exists():
         backup.write_bytes(path.read_bytes())
     path.write_text(text)
-path = config / 'updater.toml'
-text = path.read_text()
-backup = path.with_suffix('.toml.before-local')
-if not backup.exists():
-    backup.write_text(text)
-text = re.sub(r'(?m)^auto_apply\s*=.*$', 'auto_apply = "off"', text)
-source = '[component.daemon.source]\ntype = "local_dir"\npath = ' + json.dumps(str(local / 'dist')) + '\n\n'
-text, count = re.subn(r'(?ms)^\[component\.daemon\.source\][^\n]*\n.*?(?=^\[|\Z)', lambda _: source, text)
-if count != 1:
-    raise SystemExit('expected one component.daemon.source section')
-tomllib.loads(text)
-path.write_text(text)
 PY
 }
 

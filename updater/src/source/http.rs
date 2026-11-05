@@ -104,7 +104,7 @@ pub async fn get_bytes(
 
     let status = response.status();
     if !status.is_success() {
-        return Err(Error::Network(describe_failure(url, status)));
+        return Err(response_failure(url, response).await);
     }
 
     if let Some(len) = response.content_length()
@@ -214,7 +214,7 @@ async fn attempt_download(
     let status = response.status();
     if !status.is_success() {
         return Err(AttemptError {
-            error: Error::Network(describe_failure(url, status)),
+            error: response_failure(url, response).await,
             retry: classify(status),
         });
     }
@@ -331,10 +331,38 @@ async fn attempt_download(
     Ok(written)
 }
 
+async fn response_failure(url: &str, mut response: reqwest::Response) -> Error {
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        // Gitee reports rate limits as 403 in a small text body, without Retry-After.
+        let read_hint = async {
+            let mut body = Vec::new();
+            while body.len() < 4096 {
+                let Some(chunk) = response.chunk().await.ok().flatten() else {
+                    break;
+                };
+                body.extend_from_slice(&chunk[..chunk.len().min(4096 - body.len())]);
+            }
+            String::from_utf8_lossy(&body)
+                .to_ascii_lowercase()
+                .contains("rate limit exceeded")
+        };
+        if tokio::time::timeout(METADATA_TIMEOUT, read_hint)
+            .await
+            .unwrap_or(false)
+        {
+            return Error::Network(format!(
+                "GET {url}: HTTP {status} (rate limit exceeded; wait before checking again; repository visibility is not determined by this response)"
+            ));
+        }
+    }
+    Error::Network(describe_failure(url, status))
+}
+
 /// Turn a status code into something diagnosable from a support ticket.
 fn describe_failure(url: &str, status: reqwest::StatusCode) -> String {
     let hint = match status.as_u16() {
-        401 | 403 => " (repository must be public; access denied or rate-limited)",
+        401 | 403 => " (access denied; check public repository access and API rate limits)",
         404 => " (wrong repo, tag, or asset name? repository must be public)",
         429 => " (rate-limited; retry later)",
         500..=599 => " (server-side; retry later)",
@@ -368,5 +396,62 @@ mod tests {
         );
         let msg = describe_failure("https://gitee.com/x/y", reqwest::StatusCode::FORBIDDEN);
         assert!(msg.contains("public"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn identifies_gitee_rate_limits_without_retrying_or_exposing_response_body() {
+        use axum::{Router, extract::State, http::StatusCode, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/limited",
+                get(|State(requests): State<Arc<AtomicUsize>>| async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::FORBIDDEN,
+                        "403 Forbidden (Rate Limit Exceeded)\nprivate server detail",
+                    )
+                }),
+            )
+            .route(
+                "/denied",
+                get(|| async { (StatusCode::FORBIDDEN, "permission denied") }),
+            )
+            .with_state(Arc::clone(&requests));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = client().unwrap();
+        let url = format!("http://{address}/limited");
+        let metadata = get_bytes(&client, &url, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("artifact");
+        let (progress, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let artifact = download_to(&client, &url, &dest, None, &progress)
+            .await
+            .unwrap_err()
+            .to_string();
+        for message in [metadata, artifact] {
+            assert!(message.contains("rate limit exceeded"), "{message}");
+            assert!(message.contains("wait before checking again"), "{message}");
+            assert!(!message.contains("private server detail"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(!dest.exists());
+        let denied = get_bytes(&client, &format!("http://{address}/denied"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(denied.contains("access denied"), "{denied}");
+        assert!(!denied.contains("rate limit exceeded"), "{denied}");
+        task.abort();
     }
 }

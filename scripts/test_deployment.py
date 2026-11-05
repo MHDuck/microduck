@@ -412,10 +412,15 @@ path.write_text(json.dumps(states))
         self.write(self.home / ".cargo/env", ":\n")
         self.write(self.home / ".local/share/duck-build/bin/activate", 'VIRTUAL_ENV="$HOME/.local/share/duck-build"\n')
         self.write(self.home / ".duck-keys/local.dev.pub", "fixture")
-        for path, step in (("speech/setup.sh", "prepare"), ("scripts/dev-push.sh", "build"),
-                           ("xh_push.sh", "runtime"), ("speech/sync.sh", "speech")):
+        for path, step in (("speech/setup.sh", "prepare"), ("speech/sync.sh", "speech")):
             self.write(self.root / path, f'#!/bin/sh\necho "{step} $* ${{XH_BIN_DIR:-}}" >> "$CALLS.steps"\n'
                        f'[ "${{FAIL_STEP:-}}" != {step} ]\n')
+        self.write(self.root / "scripts/dev-push.sh", '''#!/bin/sh
+step=ota
+[ "$1" != --package-only ] || step=build
+echo "$step $*" >> "$CALLS.steps"
+[ "${FAIL_STEP:-}" != "$step" ]
+''')
         for path in ("scripts/provision.sh", "deploy/fixture", "dist/fixture", "staged/updaterd",
                      "vision_follow/serve.py", "mediad/systemd/20-camera-upside-down.conf.example"):
             self.write(self.root / path, "fixture")
@@ -432,7 +437,9 @@ if not (home / 'key-installed').exists():
 if cmd == 'test -L /opt/robot/daemon/current': sys.exit(int(os.environ.get('NEW_BOARD', '0')))
 if cmd.startswith("python3 -c "): print('313')
 if 'sudo env ' in cmd:
+    with open(os.environ['CALLS'] + '.steps', 'a') as f: f.write('phase1\\n')
     (home / 'rebooting').touch(); sys.exit(255)
+if cmd == 'robotctl update check daemon': sys.exit(int(os.environ.get('CHECK_EXIT', '0')))
 if cmd == 'true' and (home / 'rebooting').exists():
     (home / 'rebooting').unlink(); sys.exit(255)
 if cmd == 'test -f /var/lib/robot/provision.env': sys.exit(1)
@@ -444,24 +451,111 @@ if 'wc -c' in cmd: print('0')
         script = self.provision_fixture()
         self.run_script(script, "--no-ble", "--pause-btd-on-pair", "--name", "Ducky", "radxa@board")
         steps = Path(str(self.log) + ".steps").read_text().splitlines()
-        self.assertEqual([line.split()[0] for line in steps][-4:], ["prepare", "build", "runtime", "speech"])
-        self.assertIn(f"runtime radxa@board {self.root}/staged", steps)
+        self.assertEqual([line.split()[0] for line in steps][-5:], ["prepare", "build", "speech", "phase1", "ota"])
+        self.assertIn("ota radxa@board", steps)
         self.assertIn("speech --install radxa@board ", steps)
         self.assertTrue(any("before-provision." in call[-1] for call in self.calls() if call[0] == "ssh"))
         self.assertTrue((self.home / ".ssh/id_ed25519.pub").is_file())
-        stage = next(call[-1] for call in self.calls() if call[0] == "ssh" and "sudo env " in call[-1])
-        self.assertLess(stage.index("cn-mirrors.sh' --apt"), stage.index("deploy-board.sh"))
+        commands = [call[-1] for call in self.calls() if call[0] == "ssh"]
+        mirrors = next(i for i, cmd in enumerate(commands) if "cn-mirrors.sh' --apt" in cmd)
+        stage = next(i for i, cmd in enumerate(commands) if "sudo env " in cmd)
+        self.assertLess(mirrors, stage)
+        self.assertIn("DUCK_SETUP_ONLY=1", commands[stage])
+        self.assertIn("robotctl version", commands)
+        self.assertIn("robotctl update check daemon", commands)
+        self.assertFalse(any(call[0] == "scp" and call[-1].endswith("/tmp/team.dev.pub") for call in self.calls()))
 
-    def test_provision_new_board_and_failure_stop(self):
+    def test_provision_new_board_prepares_speech_before_bootstrap(self):
         script = self.provision_fixture()
         self.env["NEW_BOARD"] = "1"
-        self.env["FAIL_STEP"] = "runtime"
-        result = self.run_script(script, "--no-ble", "radxa@board", success=False)
-        self.assertNotIn("provisioning finished", result.stdout)
-        steps = Path(str(self.log) + ".steps").read_text()
-        self.assertNotIn("speech --install", steps)
+        self.run_script(script, "--no-ble", "radxa@board")
+        steps = Path(str(self.log) + ".steps").read_text().splitlines()
+        self.assertEqual([line.split()[0] for line in steps][-4:], ["prepare", "build", "speech", "phase1"])
         self.assertFalse(any("before-provision." in call[-1] for call in self.calls() if call[0] == "ssh"))
         self.assertTrue(any(call[0] == "scp" and call[-1].endswith("/tmp/team.dev.pub") for call in self.calls()))
+        stage = next(call[-1] for call in self.calls() if call[0] == "ssh" and "sudo env " in call[-1])
+        self.assertNotIn("DUCK_SETUP_ONLY", stage)
+
+    def test_provision_failure_does_not_report_success(self):
+        script = self.provision_fixture()
+        for step in ("speech", "ota", "discovery"):
+            with self.subTest(step=step):
+                self.log.unlink(missing_ok=True)
+                self.env["FAIL_STEP"] = step
+                self.env["CHECK_EXIT"] = "1" if step == "discovery" else "0"
+                result = self.run_script(script, "--no-ble", "radxa@board", success=False)
+                self.assertNotIn("provisioning finished", result.stdout)
+                if step == "speech":
+                    self.assertFalse(any("sudo env " in call[-1] for call in self.calls() if call[0] == "ssh"))
+                if step == "ota":
+                    self.assertNotIn(["robotctl", "version"], [call[-1].split() for call in self.calls() if call[0] == "ssh"])
+
+    def test_local_hardware_setup_preserves_published_source_and_operator_settings(self):
+        source = (ROOT / "scripts/install.sh").read_text().rsplit('\nmain "$@"', 1)[0]
+        source = source.replace("CONFIG_DIR=/etc/robot", 'CONFIG_DIR="$DUCK_LOCAL_DIR/config"')
+        script = self.write(self.root / "scripts/install.sh", source + '\nconfigure_local_hardware\n')
+        defaults = (ROOT / "deploy/robotd.toml").read_text()
+        self.write(self.root / "deploy/robotd.toml", defaults)
+        self.write(self.root / "config/robotd.toml", defaults)
+        self.env["DUCK_LOCAL_DIR"] = str(self.root)
+        published = (ROOT / "deploy/updater.toml").read_text()
+        for config in (published, published.replace('auto_apply = "off"', 'auto_apply = "all"')):
+            with self.subTest(auto_apply=config != published):
+                updater = self.write(self.root / "config/updater.toml", config)
+                self.run_script(script)
+                self.assertEqual(updater.read_text(), config)
+                self.assertFalse(updater.with_suffix('.toml.before-local').exists())
+
+    def test_new_board_prepares_vision_before_install_and_stops_on_failure(self):
+        source = (ROOT / "scripts/provision.sh").read_text().rsplit('\nmain "$@"', 1)[0]
+        source = source.replace('tmp=/tmp/', 'tmp="$DUCK_LOCAL_DIR"/')
+        script = self.write(self.root / "provision.sh", source + '''
+fetch() { cp "$DUCK_LOCAL_DIR/scripts/$1" "$2"; }
+nm_owns_wifi() { return 0; }
+name_the_robot() { :; }
+finish() { echo finish >> "$CALLS.steps"; }
+SETUP_ONLY=0
+GSTREAMER=0
+RKAIQ=0
+phase_two
+''')
+        for name in ("setup-board.sh", "migrate-network.sh", "install.sh"):
+            self.write(self.root / "scripts" / name, f'echo {name} >> "$CALLS.steps"\n')
+        self.write(self.root / "scripts/setup-vision.sh", '''echo "vision ${DUCK_NO_START:-}" >> "$CALLS.steps"
+exit "${VISION_EXIT:-0}"
+''')
+        self.env["DUCK_LOCAL_DIR"] = str(self.root)
+        steps = Path(str(self.log) + ".steps")
+        self.run_script(script)
+        self.assertEqual(steps.read_text().splitlines(), ["setup-board.sh", "migrate-network.sh", "vision 1", "install.sh", "finish"])
+        steps.unlink()
+        self.env["VISION_EXIT"] = "7"
+        self.run_script(script, success=False)
+        self.assertNotIn("install.sh", steps.read_text())
+
+    def test_vision_preparation_checks_dependencies_without_starting_services(self):
+        source = (ROOT / "scripts/setup-vision.sh").read_text().replace('/etc/systemd', '"$DUCK_LOCAL_DIR/systemd"')
+        script = self.write(self.root / "scripts/setup-vision.sh", source)
+        for path in (ROOT / "vision_follow").iterdir():
+            if path.is_file():
+                self.write(self.root / "vision_follow" / path.name, path.read_text())
+        self.write(self.root / "mediad/systemd/20-camera-upside-down.conf.example", "[Service]\n")
+        tag = f"{sys.version_info.major}{sys.version_info.minor}"
+        (self.root / f"vision_follow/wheels/cp{tag}-aarch64").mkdir(parents=True)
+        self.fake("id", f"print('0' if '-u' in sys.argv else {str(os.getgid())!r})\n")
+        self.fake("getent", "print('fixture:x:1000:1000::' + os.environ['HOME'] + ':/bin/sh')\n")
+        self.fake("apt-get", "pass\n")
+        self.fake("runuser", "sys.exit(int(os.environ.get('RUNTIME_EXIT', '0')))\n")
+        self.fake("systemctl", "sys.exit(3 if 'is-active' in sys.argv else 0)\n")
+        self.env.update(DUCK_LOCAL_DIR=str(self.root), DUCK_NO_START="1")
+        self.run_script(script, str(os.getuid()))
+        calls = self.calls()
+        self.assertTrue(any('check' in call and 'pip' in call for call in calls))
+        self.assertTrue(any('ArucoDetector' in call[-1] for call in calls))
+        self.assertEqual([call for call in calls if call[0] == 'systemctl'], [["systemctl", "is-active", "--quiet", "vision-follow.service"]])
+        self.assertFalse((self.root / 'systemd/system/vision-follow.service').exists())
+        self.env["RUNTIME_EXIT"] = "1"
+        self.run_script(script, str(os.getuid()), success=False)
 
     def test_apt_mirrors_preserve_suites_keys_vendors_and_original_backup(self):
         script = self.write(self.root / "scripts/cn-mirrors.sh", (ROOT / "scripts/cn-mirrors.sh").read_text()
