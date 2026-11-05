@@ -212,7 +212,7 @@ class RobotdDiagnostics:
         if socket_path == "/run/robotd.sock":
             try:
                 self._process = subprocess.Popen(
-                    ["journalctl", "--unit=robotd", "--follow", "--lines=20", "--output=json", "--no-pager"],
+                    ["journalctl", "--unit=robotd", "--follow", "--lines=0", "--output=json", "--no-pager"],
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                 )
                 self._thread = threading.Thread(target=self._follow, name="robotd-errors", daemon=True)

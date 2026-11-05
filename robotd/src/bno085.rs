@@ -12,6 +12,11 @@ use duck_control::imu::ImuData;
 use duck_control::io::{ImuIo, ImuStale, IoError};
 
 const MAX_AGE: Duration = Duration::from_millis(100);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+// Oversample the asynchronous 50 Hz consumer, keeping the nominal 0.5 s warmup.
+const REPORT_INTERVAL_US: u32 = 10_000;
+const WARMUP_SAMPLES: u64 = 50;
+const RATE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 type Sample = Option<(Instant, ImuData, u64)>;
 
 pub struct Bno085 {
@@ -20,6 +25,7 @@ pub struct Bno085 {
     latest: Arc<Mutex<Sample>>,
     last_sequence: u64,
     stale: ImuStale,
+    started: Instant,
 }
 
 impl Bno085 {
@@ -32,7 +38,10 @@ impl Bno085 {
         )?;
         let mount = [w, -x, -y, -z];
         if !matches!(cfg.address, 0x4a | 0x4b) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "BNO085 address must be 0x4A or 0x4B"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BNO085 address must be 0x4A or 0x4B",
+            ));
         }
         let file = OpenOptions::new().read(true).write(true).open(&cfg.bus)?;
         // I2C_SLAVE: leave a device already owned by a kernel driver alone.
@@ -43,15 +52,27 @@ impl Bno085 {
         let latest = Arc::new(Mutex::new(None));
         let stopped = Arc::clone(&stop);
         let shared = Arc::clone(&latest);
-        let worker = thread::Builder::new().name("bno085".into()).spawn(move || {
-            let mut sensor = Sensor { file, sequence: [0; 6] };
-            if let Err(error) = sensor.run(mount, &stopped, &shared) {
-                tracing::error!(%error, "BNO085 reader stopped");
-            }
-            *shared.lock().unwrap() = None;
-        })?;
+        let worker = thread::Builder::new()
+            .name("bno085".into())
+            .spawn(move || {
+                let mut sensor = Sensor {
+                    file,
+                    sequence: [0; 6],
+                };
+                if let Err(error) = sensor.run(mount, &stopped, &shared) {
+                    tracing::error!(%error, "BNO085 reader stopped");
+                }
+                *shared.lock().unwrap() = None;
+            })?;
         tracing::info!(bus = %cfg.bus.display(), address = cfg.address, "BNO085 reader started");
-        Ok(Self { stop, worker: Some(worker), latest, last_sequence: 0, stale: ImuStale::default() })
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+            latest,
+            last_sequence: 0,
+            stale: ImuStale::default(),
+            started: Instant::now(),
+        })
     }
 }
 
@@ -76,16 +97,34 @@ impl ImuIo for Bno085 {
         }
         self.stale.total += 1;
         self.stale.run += 1;
-        Err(IoError::Bus("BNO085 has no fresh quaternion and gyro sample".into()))
+        if sample.is_none()
+            && self.last_sequence == 0
+            && self.started.elapsed() < STARTUP_TIMEOUT
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        {
+            return Err(IoError::ImuInitializing(
+                "BNO085 reset/configuration; waiting for quaternion and gyro",
+            ));
+        }
+        Err(IoError::Bus(
+            "BNO085 has no fresh quaternion and gyro sample".into(),
+        ))
     }
 
     fn ready(&self) -> bool {
-        self.latest.lock().unwrap().as_ref().is_some_and(|(when, _, count)| {
-            *count >= 25 && when.elapsed() < MAX_AGE
-        })
+        self.latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(when, _, count)| *count >= WARMUP_SAMPLES && when.elapsed() < MAX_AGE)
     }
 
-    fn stale(&self) -> ImuStale { self.stale }
+    fn stale(&self) -> ImuStale {
+        self.stale
+    }
 }
 
 impl Drop for Bno085 {
@@ -134,7 +173,12 @@ impl Sensor {
         Ok(Some((header[2], length - 4)))
     }
 
-    fn run(&mut self, mount: [f64; 4], stop: &AtomicBool, latest: &Mutex<Sample>) -> io::Result<()> {
+    fn run(
+        &mut self,
+        mount: [f64; 4],
+        stop: &AtomicBool,
+        latest: &Mutex<Sample>,
+    ) -> io::Result<()> {
         self.send(1, &[1])?;
         thread::sleep(Duration::from_millis(800));
         let mut buffer = [0_u8; 8192];
@@ -144,11 +188,7 @@ impl Sensor {
             thread::sleep(Duration::from_millis(1));
         }
         for report in [0x08, 0x02] {
-            let mut feature = [0_u8; 17];
-            feature[0] = 0xfd;
-            feature[1] = report;
-            feature[5..9].copy_from_slice(&20000_u32.to_le_bytes());
-            self.send(2, &feature)?;
+            self.send(2, &feature_request(report))?;
         }
         let mut quat = None;
         let mut gyro = None;
@@ -158,8 +198,20 @@ impl Sensor {
         let mut sent_quat = None;
         let mut sent_gyro = None;
         let mut last_error = Instant::now();
+        let mut rate_start = Instant::now();
+        let mut report_counts = [0_u64; 4];
         while !stop.load(Ordering::Relaxed) {
             match self.packet(&mut buffer) {
+                Ok(Some((2, length))) => {
+                    if let Some((report, interval_us)) = feature_response(&buffer[..length]) {
+                        tracing::info!(
+                            report,
+                            requested_interval_us = REPORT_INTERVAL_US,
+                            interval_us,
+                            "BNO085 report configured"
+                        );
+                    }
+                }
                 Ok(Some((3 | 4, length))) => {
                     let now = Instant::now();
                     let mut offset = 0;
@@ -182,26 +234,45 @@ impl Sensor {
                             offset += 1;
                             continue;
                         }
-                        let word = |i: usize| f64::from(i16::from_le_bytes([buffer[offset + i], buffer[offset + i + 1]]));
+                        let word = |i: usize| {
+                            f64::from(i16::from_le_bytes([
+                                buffer[offset + i],
+                                buffer[offset + i + 1],
+                            ]))
+                        };
                         match id {
                             0x08 | 0x05 if quat_sequence != Some(buffer[offset + 1]) => {
-                                if let Some(q) = normalize([word(10) / 16384.0, word(4) / 16384.0, word(6) / 16384.0, word(8) / 16384.0]) {
+                                if let Some(q) = normalize([
+                                    word(10) / 16384.0,
+                                    word(4) / 16384.0,
+                                    word(6) / 16384.0,
+                                    word(8) / 16384.0,
+                                ]) {
                                     quat = Some((now, q));
                                     quat_sequence = Some(buffer[offset + 1]);
+                                    report_counts[0] += 1;
                                 }
                             }
                             0x02 if gyro_sequence != Some(buffer[offset + 1]) => {
-                                gyro = Some((now, [word(4) / 512.0, word(6) / 512.0, word(8) / 512.0]));
+                                gyro = Some((
+                                    now,
+                                    [word(4) / 512.0, word(6) / 512.0, word(8) / 512.0],
+                                ));
                                 gyro_sequence = Some(buffer[offset + 1]);
+                                report_counts[1] += 1;
                             }
                             _ => {}
                         }
                         offset += size;
                     }
                     if let (Some((qt, q)), Some((gt, g))) = (quat, gyro) {
-                        if now.duration_since(qt.min(gt)) < MAX_AGE && sent_quat != Some(qt) && sent_gyro != Some(gt) {
+                        if now.duration_since(qt.min(gt)) < MAX_AGE
+                            && sent_quat != Some(qt)
+                            && sent_gyro != Some(gt)
+                        {
                             let data = body_sample(q, g, mount);
                             sequence += 1;
+                            report_counts[2] += 1;
                             *latest.lock().unwrap() = Some((qt.min(gt), data, sequence));
                             sent_quat = Some(qt);
                             sent_gyro = Some(gt);
@@ -209,6 +280,7 @@ impl Sensor {
                     }
                 }
                 Err(error) => {
+                    report_counts[3] += 1;
                     if last_error.elapsed() >= Duration::from_secs(1) {
                         tracing::warn!(%error, "BNO085 I2C read failed");
                         last_error = Instant::now();
@@ -217,10 +289,41 @@ impl Sensor {
                 }
                 _ => {}
             }
+            let elapsed = rate_start.elapsed();
+            if elapsed >= RATE_LOG_INTERVAL {
+                let seconds = elapsed.as_secs_f64();
+                tracing::info!(
+                    quat_hz = report_counts[0] as f64 / seconds,
+                    gyro_hz = report_counts[1] as f64 / seconds,
+                    paired_hz = report_counts[2] as f64 / seconds,
+                    i2c_errors = report_counts[3],
+                    "BNO085 report rates"
+                );
+                report_counts = [0; 4];
+                rate_start = Instant::now();
+            }
             thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     }
+}
+
+fn feature_request(report: u8) -> [u8; 17] {
+    let mut feature = [0_u8; 17];
+    feature[0] = 0xfd;
+    feature[1] = report;
+    feature[5..9].copy_from_slice(&REPORT_INTERVAL_US.to_le_bytes());
+    feature
+}
+
+fn feature_response(payload: &[u8]) -> Option<(u8, u32)> {
+    if payload.len() != 17 || payload[0] != 0xfc {
+        return None;
+    }
+    Some((
+        payload[1],
+        u32::from_le_bytes(payload[5..9].try_into().unwrap()),
+    ))
 }
 
 fn body_sample(q: [f64; 4], gyro: [f64; 3], body_to_sensor: [f64; 4]) -> ImuData {
@@ -238,11 +341,19 @@ fn normalize(q: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 fn multiply([w, x, y, z]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
-    [w*a-x*b-y*c-z*d, w*b+x*a+y*d-z*c, w*c-x*d+y*a+z*b, w*d+x*c-y*b+z*a]
+    [
+        w * a - x * b - y * c - z * d,
+        w * b + x * a + y * d - z * c,
+        w * c - x * d + y * a + z * b,
+        w * d + x * c - y * b + z * a,
+    ]
 }
 
 fn inverse_rotate([w, x, y, z]: [f64; 4], v: [f64; 3]) -> [f64; 3] {
-    let q = multiply(multiply([w, -x, -y, -z], [0.0, v[0], v[1], v[2]]), [w, x, y, z]);
+    let q = multiply(
+        multiply([w, -x, -y, -z], [0.0, v[0], v[1], v[2]]),
+        [w, x, y, z],
+    );
     [q[1], q[2], q[3]]
 }
 
@@ -250,6 +361,77 @@ fn inverse_rotate([w, x, y, z]: [f64; 4], v: [f64; 3]) -> [f64; 3] {
 mod tests {
     use super::*;
     use robotd_params::{ImuDriver, ImuMounting};
+
+    fn reader(sample: Sample) -> Bno085 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Bno085 {
+            stop,
+            worker: Some(worker),
+            latest: Arc::new(Mutex::new(sample)),
+            last_sequence: 0,
+            stale: ImuStale::default(),
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn startup_is_distinct_from_timeout_and_worker_failure() {
+        let mut imu = reader(None);
+        assert!(matches!(imu.read(), Err(IoError::ImuInitializing(_))));
+        assert!(!imu.ready());
+        assert_eq!(imu.stale().total, 1);
+        imu.started -= STARTUP_TIMEOUT;
+        assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+        imu.started = Instant::now();
+        imu.stop.store(true, Ordering::Relaxed);
+        imu.worker.take().unwrap().join().unwrap();
+        assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+    }
+
+    #[test]
+    fn lost_stream_is_not_initialization_and_repeats_stay_stale() {
+        let mut imu = reader(Some((Instant::now(), ImuData::default(), WARMUP_SAMPLES)));
+        assert!(imu.ready());
+        assert!(imu.read().is_ok());
+        assert_eq!(imu.sample_sequence(), Some(WARMUP_SAMPLES));
+        assert!(imu.read().is_ok());
+        assert_eq!(imu.stale().run, 1);
+        *imu.latest.lock().unwrap() = Some((
+            Instant::now() - MAX_AGE,
+            ImuData::default(),
+            WARMUP_SAMPLES + 1,
+        ));
+        assert!(!imu.ready());
+        assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+        *imu.latest.lock().unwrap() = None;
+        assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+    }
+
+    #[test]
+    fn report_configuration_uses_microseconds_and_reads_actual_interval() {
+        for report in [0x08, 0x02] {
+            let request = feature_request(report);
+            assert_eq!(request[0..2], [0xfd, report]);
+            assert_eq!(
+                u32::from_le_bytes(request[5..9].try_into().unwrap()),
+                10_000
+            );
+            assert_eq!(&request[9..13], &[0; 4]); // No batching.
+            assert!(feature_response(&request).is_none());
+            let mut response = request;
+            response[0] = 0xfc;
+            response[5..9].copy_from_slice(&12_500_u32.to_le_bytes());
+            assert_eq!(feature_response(&response), Some((report, 12_500)));
+            assert!(feature_response(&response[..16]).is_none());
+        }
+        assert!(feature_response(&[]).is_none());
+    }
 
     #[test]
     fn tilt_reference_removes_roll_pitch_preserves_yaw_and_rotates_gyro() {

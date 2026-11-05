@@ -64,6 +64,8 @@ pub enum IoError {
     },
     #[error("bus transaction failed: {0}")]
     Bus(String),
+    #[error("IMU initializing: {0}")]
+    ImuInitializing(&'static str),
     /// An existing single-device transaction identified the failing servo.
     #[error("servo {id}: {detail}")]
     Servo { id: u8, detail: String },

@@ -1827,7 +1827,11 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     imu_read = Some(false);
                     sensors.imu = last_imu;
                     imu_read_errors += 1;
-                    if imu_read_errors == 1 || imu_read_errors.is_multiple_of(10) {
+                    if matches!(e, duck_control::io::IoError::ImuInitializing(_)) {
+                        if imu_read_errors == 1 {
+                            tracing::info!(error = %e, "waiting for IMU initialization");
+                        }
+                    } else if imu_read_errors == 1 || imu_read_errors.is_multiple_of(10) {
                         tracing::warn!(
                             error = %e,
                             consecutive = imu_read_errors,
