@@ -153,10 +153,10 @@ enabled = true
 
 gain = 5
 mode = "walk"
-walk = "/opt/robot/daemon/current/policies/walk_flat_back_v2.onnx"
+walk = "/opt/robot/daemon/current/policies/walk_v2.6.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_hd1910_v6.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v2.7.onnx"
-ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.5.onnx"
+ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.10.onnx"
 kick_left = "none"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
 roulade = "/opt/robot/daemon/current/policies/roulade_v2.1.onnx"
@@ -220,7 +220,7 @@ ground_pick_mouth_close_s = 1.5
 # Holding X chains rolls of this length; the roll in flight always completes. The scale
 # and gain multiplier apply while a roll runs — 1.0 means full walking values, which is
 # what the roll is trained against.
-# roulade_duration = 1.0
+roulade_duration = 3.0
 # roulade_action_scale = 1.0
 # roulade_gain_ratio = 1.0
 

@@ -47,6 +47,15 @@ const RISE_SECS: f64 = 3.0;
 
 const STAND_DELAY_SECS: f64 = 3.0;
 
+fn advance_stand_delay(net: Net, idle: bool, remaining: f64, dt: f64) -> f64 {
+    match net {
+        Net::Walk if idle => (remaining - dt).max(0.0),
+        // After a ground pick, walk through the same idle delay before standing.
+        Net::Walk | Net::GroundPick => STAND_DELAY_SECS,
+        _ => 0.0,
+    }
+}
+
 /// How recently a roulade request must have arrived, at the end of a roll, for another to
 /// chain. The prototype chains on "X still held at the window boundary"; here the client
 /// holds the button by re-sending the request every tick, so "held" is "a request landed
@@ -258,6 +267,7 @@ impl Controller {
             return Err("ground pick already running");
         }
         self.ground_pick = Some(0.0);
+        self.force_stand = false;
         Ok(())
     }
 
@@ -497,15 +507,12 @@ impl Controller {
 
         // Advance the windows, after the tick that used them — the prototype advances its
         // phase after the motor write.
-        self.stand_delay_remaining = if matches!(net, Net::Walk) {
-            if self.policy.will_stand(effective.twist_magnitude()) {
-                (self.stand_delay_remaining - dt).max(0.0)
-            } else {
-                STAND_DELAY_SECS
-            }
-        } else {
-            0.0
-        };
+        self.stand_delay_remaining = advance_stand_delay(
+            net,
+            self.policy.will_stand(effective.twist_magnitude()),
+            self.stand_delay_remaining,
+            dt,
+        );
         if let Some(phase) = self.ground_pick.as_mut() {
             *phase += dt / self.skills.ground_pick_period;
             if *phase >= GROUND_PICK_END_PHASE {
@@ -535,6 +542,43 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_pick_waits_for_three_idle_seconds_before_standing() {
+        let dt = 0.04;
+        let mut remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
+        assert_eq!(remaining, STAND_DELAY_SECS);
+
+        for _ in 0..74 {
+            remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
+            assert!(
+                remaining > 0.0,
+                "must keep walking until three seconds pass"
+            );
+        }
+        remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
+        assert_eq!(
+            remaining, 0.0,
+            "standing is allowed after 75 idle 40 ms ticks"
+        );
+    }
+
+    #[test]
+    fn walking_restarts_the_delay_and_other_skills_keep_their_handoff() {
+        let dt = 0.04;
+        let remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
+        let remaining = advance_stand_delay(Net::Walk, true, remaining, 2.0);
+        assert_eq!(advance_stand_delay(Net::Walk, false, remaining, dt), 3.0);
+        for net in [
+            Net::SitStand,
+            Net::Stand,
+            Net::KickLeft,
+            Net::KickRight,
+            Net::Roulade,
+        ] {
+            assert_eq!(advance_stand_delay(net, true, remaining, dt), 0.0);
+        }
+    }
 
     /// The prototype's **current alpha configuration** — its built-in defaults, which the
     /// installer deliberately passes no flags to override. The filters are ON at the values
