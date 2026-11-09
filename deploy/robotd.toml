@@ -153,13 +153,13 @@ enabled = true
 
 gain = 5
 mode = "walk"
-walk = "/opt/robot/daemon/current/policies/walk_v2.7.onnx"
-stand = "/opt/robot/daemon/current/policies/standup_v2.2.onnx"
-sitstand = "/opt/robot/daemon/current/policies/sitstand_v2.9.onnx"
-ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.3.onnx"
+walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
+stand = "/opt/robot/daemon/current/policies/standup_v2.4.onnx"
+sitstand = "/opt/robot/daemon/current/policies/sitstand_v2.11.onnx"
+ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.13.onnx"
 kick_left = "none"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
-roulade = "/opt/robot/daemon/current/policies/roulade_v2.2.onnx"
+roulade = "/opt/robot/daemon/current/policies/roulade_v2.4.onnx"
 # Policy files. Unset means the mode's default inside the release directory, so an ordinary
 # update carries the policies alongside the binaries that were trained against them. Point
 # one at your own .onnx to try a build without cutting a release — the loop anyone
@@ -211,7 +211,7 @@ roulade = "/opt/robot/daemon/current/policies/roulade_v2.2.onnx"
 # G 拾取动作自动嘴部；两个时间均从动作开始计算，单位秒。修改后重启 robotd。
 ground_pick_auto_mouth = true
 ground_pick_mouth_open_s = 0.5
-ground_pick_mouth_close_s = 1.5
+ground_pick_mouth_close_s = 2.0
 
 # How long a kick window stays on the kick network, seconds.
 # kick_duration = 0.5
