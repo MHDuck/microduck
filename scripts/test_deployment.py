@@ -440,6 +440,7 @@ if 'sudo env ' in cmd:
     with open(os.environ['CALLS'] + '.steps', 'a') as f: f.write('phase1\\n')
     (home / 'rebooting').touch(); sys.exit(255)
 if cmd == 'robotctl update check daemon': sys.exit(int(os.environ.get('CHECK_EXIT', '0')))
+if cmd == 'nmcli -t -f NAME connection show': print(os.environ.get('NM_PROFILES', 'robot-wifi'))
 if cmd == 'true' and (home / 'rebooting').exists():
     (home / 'rebooting').unlink(); sys.exit(255)
 if cmd == 'test -f /var/lib/robot/provision.env': sys.exit(1)
@@ -461,9 +462,22 @@ if 'wc -c' in cmd: print('0')
         stage = next(i for i, cmd in enumerate(commands) if "sudo env " in cmd)
         self.assertLess(mirrors, stage)
         self.assertIn("DUCK_SETUP_ONLY=1", commands[stage])
+        self.assertIn("DUCK_PAUSE_BTD=1", commands[stage])
+        self.assertTrue(commands[stage].endswith("sh /tmp/provision.sh --name 'Ducky'"))
+        self.assertIn("sudo nmcli connection modify robot-wifi 802-11-wireless.band bg", commands)
         self.assertIn("robotctl version", commands)
         self.assertIn("robotctl update check daemon", commands)
         self.assertFalse(any(call[0] == "scp" and call[-1].endswith("/tmp/team.dev.pub") for call in self.calls()))
+
+    def test_provision_without_robot_wifi_still_runs_ota_and_health(self):
+        script = self.provision_fixture()
+        self.env["NM_PROFILES"] = "netplan-wlan0"
+        result = self.run_script(script, "--no-ble", "radxa@board")
+        self.assertIn("skipping the 2.4 GHz setting", result.stderr)
+        commands = [call[-1] for call in self.calls() if call[0] == "ssh"]
+        self.assertFalse(any("nmcli connection modify" in cmd for cmd in commands))
+        self.assertIn("ota radxa@board", Path(str(self.log) + ".steps").read_text().splitlines())
+        self.assertIn("robotctl health", commands)
 
     def test_provision_new_board_prepares_speech_before_bootstrap(self):
         script = self.provision_fixture()

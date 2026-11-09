@@ -947,9 +947,15 @@ rsh "command -v robotctl >/dev/null 2>&1" \
     || die "robotctl is not installed or the board is unreachable; provisioning completion could not be verified"
 rsh "systemctl cat servo-web.service >/dev/null" \
     || die "servo-web.service is missing; check the installation output before the reboot"
-say "restricting robot-wifi to 2.4 GHz for the Radxa Zero 3W antenna"
-ssh -t -o StrictHostKeyChecking=accept-new "$HOST" \
-    "sudo nmcli connection modify robot-wifi 802-11-wireless.band bg"
+_wifi_profiles="$(rsh "nmcli -t -f NAME connection show")" \
+    || die "could not list NetworkManager profiles on ${HOST}"
+if printf '%s\n' "$_wifi_profiles" | grep -qx 'robot-wifi'; then
+    say "restricting robot-wifi to 2.4 GHz for the Radxa Zero 3W antenna"
+    ssh -t -o StrictHostKeyChecking=accept-new "$HOST" \
+        "sudo nmcli connection modify robot-wifi 802-11-wireless.band bg"
+else
+    warn "no robot-wifi profile on ${HOST}; skipping the 2.4 GHz setting"
+fi
 if [ -n "$SETUP_ONLY" ]; then
     say "updating the complete signed release, including updaterd, btd, servo-web and robotd.toml"
     sh "$_root/scripts/dev-push.sh" "$HOST"

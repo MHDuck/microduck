@@ -43,9 +43,9 @@ const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 const GROUND_PICK_END_PHASE: f64 = 0.7;
 
 /// How long the sitstand network rises (posture flag 0) before the main policy takes over.
-const RISE_SECS: f64 = 3.0;
+const RISE_SECS: f64 = 1.5;
 
-const STAND_DELAY_SECS: f64 = 3.0;
+const STAND_DELAY_SECS: f64 = 1.5;
 
 fn advance_stand_delay(net: Net, idle: bool, remaining: f64, dt: f64) -> f64 {
     match net {
@@ -544,31 +544,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ground_pick_waits_for_three_idle_seconds_before_standing() {
-        let dt = 0.04;
+    fn ground_pick_waits_for_one_and_a_half_idle_seconds_before_standing() {
+        let dt = 0.02;
         let mut remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
         assert_eq!(remaining, STAND_DELAY_SECS);
 
         for _ in 0..74 {
             remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
-            assert!(
-                remaining > 0.0,
-                "must keep walking until three seconds pass"
-            );
+            assert!(remaining > 0.0, "must keep walking until 1.5 seconds pass");
         }
         remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
-        assert_eq!(
-            remaining, 0.0,
-            "standing is allowed after 75 idle 40 ms ticks"
-        );
+        assert_eq!(remaining, 0.0, "standing is allowed after 1.5 idle seconds");
     }
 
     #[test]
     fn walking_restarts_the_delay_and_other_skills_keep_their_handoff() {
         let dt = 0.04;
         let remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
-        let remaining = advance_stand_delay(Net::Walk, true, remaining, 2.0);
-        assert_eq!(advance_stand_delay(Net::Walk, false, remaining, dt), 3.0);
+        let remaining = advance_stand_delay(Net::Walk, true, remaining, 1.0);
+        assert_eq!(advance_stand_delay(Net::Walk, false, remaining, dt), 1.5);
         for net in [
             Net::SitStand,
             Net::Stand,
@@ -621,6 +615,10 @@ mod tests {
     #[test]
     fn the_ground_pick_cutoff_is_the_prototypes() {
         assert_eq!(GROUND_PICK_END_PHASE, 0.7);
-        assert_eq!(RISE_SECS, 3.0);
+    }
+
+    #[test]
+    fn sitstand_rises_for_one_and_a_half_seconds() {
+        assert_eq!(RISE_SECS, 1.5);
     }
 }
