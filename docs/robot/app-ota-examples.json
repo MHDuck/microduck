@@ -1,0 +1,352 @@
+{
+  "description": "独立协议样例，不是可执行请求序列。单条 message 序列化为紧凑 UTF-8 JSON 后追加 LF；wire_utf8 已含 LF。重复 id 用于展示不同结果，不代表并发请求。不要发送外层 examples 容器。",
+  "api_version": 21,
+  "source_revision": "46929d71da31adbda3c2a6f4c8a2cdfd33117d18",
+  "service_uuid": "6f5d2a10-3b47-4c8e-9a1f-2d7e8c4b6019",
+  "rpc_uuid": "6f5d2a11-3b47-4c8e-9a1f-2d7e8c4b6019",
+  "examples": [
+    {
+      "section": "3.1 hello",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "hello-1",
+        "method": "hello",
+        "params": {
+          "api_version": 21
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"hello-1\",\"method\":\"hello\",\"params\":{\"api_version\":21}}\n"
+    },
+    {
+      "section": "3.1 hello",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "hello-1",
+        "result": {
+          "api_version": 21,
+          "daemon_version": "0.10.2",
+          "revision": null
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"hello-1\",\"result\":{\"api_version\":21,\"daemon_version\":\"0.10.2\",\"revision\":null}}\n"
+    },
+    {
+      "section": "3.2 system.authenticate",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "auth-1",
+        "method": "system.authenticate",
+        "params": {
+          "pin": "000000"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"auth-1\",\"method\":\"system.authenticate\",\"params\":{\"pin\":\"000000\"}}\n"
+    },
+    {
+      "section": "3.2 system.authenticate",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "auth-1",
+        "result": {
+          "authenticated": true,
+          "attempts_remaining": 3
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"auth-1\",\"result\":{\"authenticated\":true,\"attempts_remaining\":3}}\n"
+    },
+    {
+      "section": "3.2 system.authenticate",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "auth-1",
+        "result": {
+          "authenticated": false,
+          "attempts_remaining": 2
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"auth-1\",\"result\":{\"authenticated\":false,\"attempts_remaining\":2}}\n"
+    },
+    {
+      "section": "3.3 身份和网络",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "info-1",
+        "method": "system.info",
+        "params": {}
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"info-1\",\"method\":\"system.info\",\"params\":{}}\n"
+    },
+    {
+      "section": "3.3 身份和网络",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "info-1",
+        "result": {
+          "name": "duck-demo",
+          "serial": "demo-serial-001",
+          "uptime_seconds": 1200
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"info-1\",\"result\":{\"name\":\"duck-demo\",\"serial\":\"demo-serial-001\",\"uptime_seconds\":1200}}\n"
+    },
+    {
+      "section": "3.3 身份和网络",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "net-1",
+        "method": "net.status",
+        "params": {}
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"net-1\",\"method\":\"net.status\",\"params\":{}}\n"
+    },
+    {
+      "section": "5.1 update.status",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "status-1",
+        "method": "update.status",
+        "params": {}
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"status-1\",\"method\":\"update.status\",\"params\":{}}\n"
+    },
+    {
+      "section": "5.1 update.status",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "status-1",
+        "result": [
+          {
+            "component": "daemon",
+            "installed": "0.10.0",
+            "phase": "idle",
+            "healthy": true,
+            "pinned": null,
+            "last_attempt": null
+          }
+        ]
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"status-1\",\"result\":[{\"component\":\"daemon\",\"installed\":\"0.10.0\",\"phase\":\"idle\",\"healthy\":true,\"pinned\":null,\"last_attempt\":null}]}\n"
+    },
+    {
+      "section": "5.2 update.check",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "check-1",
+        "method": "update.check",
+        "params": {
+          "component": "daemon"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"check-1\",\"method\":\"update.check\",\"params\":{\"component\":\"daemon\"}}\n"
+    },
+    {
+      "section": "5.2 update.check",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "check-1",
+        "result": {
+          "state": "available",
+          "installed": "0.10.0",
+          "candidate": "0.10.2",
+          "mandatory": false,
+          "changelog": "新增 servo-web 随 OTA 更新\n同步 robotd.toml 并支持配置回退"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"check-1\",\"result\":{\"state\":\"available\",\"installed\":\"0.10.0\",\"candidate\":\"0.10.2\",\"mandatory\":false,\"changelog\":\"新增 servo-web 随 OTA 更新\\n同步 robotd.toml 并支持配置回退\"}}\n"
+    },
+    {
+      "section": "5.2 update.check",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "check-1",
+        "result": {
+          "state": "up_to_date",
+          "installed": "0.10.2"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"check-1\",\"result\":{\"state\":\"up_to_date\",\"installed\":\"0.10.2\"}}\n"
+    },
+    {
+      "section": "5.2 update.check",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "check-1",
+        "result": {
+          "state": "incompatible",
+          "candidate": "0.10.2",
+          "reason": "component is pinned to 0.10.0"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"check-1\",\"result\":{\"state\":\"incompatible\",\"candidate\":\"0.10.2\",\"reason\":\"component is pinned to 0.10.0\"}}\n"
+    },
+    {
+      "section": "5.3 update.apply",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "apply-1",
+        "method": "update.apply",
+        "params": {
+          "component": "daemon",
+          "target": {
+            "exact": "0.10.2"
+          },
+          "options": {}
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"apply-1\",\"method\":\"update.apply\",\"params\":{\"component\":\"daemon\",\"target\":{\"exact\":\"0.10.2\"},\"options\":{}}}\n"
+    },
+    {
+      "section": "5.3 update.apply",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "apply-1",
+        "result": {
+          "outcome": "applied",
+          "from": "0.10.0",
+          "to": "0.10.2"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"apply-1\",\"result\":{\"outcome\":\"applied\",\"from\":\"0.10.0\",\"to\":\"0.10.2\"}}\n"
+    },
+    {
+      "section": "5.3 update.apply",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "apply-1",
+        "result": {
+          "outcome": "already_current",
+          "version": "0.10.2"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"apply-1\",\"result\":{\"outcome\":\"already_current\",\"version\":\"0.10.2\"}}\n"
+    },
+    {
+      "section": "5.3 update.apply",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "apply-1",
+        "result": {
+          "outcome": "rolled_back",
+          "attempted": "0.10.2",
+          "reverted_to": "0.10.0",
+          "reason": "health gate failed"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"apply-1\",\"result\":{\"outcome\":\"rolled_back\",\"attempted\":\"0.10.2\",\"reverted_to\":\"0.10.0\",\"reason\":\"health gate failed\"}}\n"
+    },
+    {
+      "section": "5.3 update.apply",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "apply-1",
+        "result": {
+          "outcome": "stuck",
+          "version": "0.10.2",
+          "reason": "no usable previous release"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"apply-1\",\"result\":{\"outcome\":\"stuck\",\"version\":\"0.10.2\",\"reason\":\"no usable previous release\"}}\n"
+    },
+    {
+      "section": "6 进度与状态展示",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "update.progress",
+        "params": {
+          "component": "daemon",
+          "phase": "downloading",
+          "percent": 42,
+          "detail": null
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"method\":\"update.progress\",\"params\":{\"component\":\"daemon\",\"phase\":\"downloading\",\"percent\":42,\"detail\":null}}\n"
+    },
+    {
+      "section": "6 进度与状态展示",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "update.progress",
+        "params": {
+          "component": "daemon",
+          "phase": "health_gate",
+          "percent": null,
+          "detail": "checking robot health"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"method\":\"update.progress\",\"params\":{\"component\":\"daemon\",\"phase\":\"health_gate\",\"percent\":null,\"detail\":\"checking robot health\"}}\n"
+    },
+    {
+      "section": "6 进度与状态展示",
+      "direction": "client_to_board",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "watch-1",
+        "method": "update.subscribe",
+        "params": {}
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"watch-1\",\"method\":\"update.subscribe\",\"params\":{}}\n"
+    },
+    {
+      "section": "7 断线恢复与结果判定",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "status-2",
+        "result": [
+          {
+            "component": "daemon",
+            "installed": "0.10.2",
+            "phase": "idle",
+            "healthy": true,
+            "pinned": null,
+            "last_attempt": {
+              "at": 1793850247,
+              "component": "daemon",
+              "from": "0.10.0",
+              "to": "0.10.2",
+              "outcome": {
+                "kind": "success"
+              },
+              "run": 12
+            }
+          }
+        ]
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"status-2\",\"result\":[{\"component\":\"daemon\",\"installed\":\"0.10.2\",\"phase\":\"idle\",\"healthy\":true,\"pinned\":null,\"last_attempt\":{\"at\":1793850247,\"component\":\"daemon\",\"from\":\"0.10.0\",\"to\":\"0.10.2\",\"outcome\":{\"kind\":\"success\"},\"run\":12}}]}\n"
+    },
+    {
+      "section": "8 错误码与恢复动作",
+      "direction": "board_to_client",
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "check-1",
+        "error": {
+          "code": 5,
+          "message": "Gitee request failed: HTTP 403 Forbidden (rate limit exceeded; wait before checking again)"
+        }
+      },
+      "wire_utf8": "{\"jsonrpc\":\"2.0\",\"id\":\"check-1\",\"error\":{\"code\":5,\"message\":\"Gitee request failed: HTTP 403 Forbidden (rate limit exceeded; wait before checking again)\"}}\n"
+    }
+  ]
+}

@@ -74,9 +74,50 @@ class KeyboardControlTests(unittest.TestCase):
         for error in errors:
             self.assertEqual(output.getvalue().count(error), 1)
         self.assertIn("/opt/robot/policies/missing.onnx", diagnostics.brief_error(errors[0]))
-        self.assertEqual(diagnostics.brief_error(errors[2]), "舵机 ID 22, 32 通信异常")
-        self.assertEqual(diagnostics.brief_error(errors[3]), "舵机 ID 14 通信异常")
-        self.assertEqual(diagnostics.brief_error("hls servo sync_read: timeout"), "电机通信异常")
+        self.assertEqual(diagnostics.brief_error(errors[2]), "舵机 ID 22（左髋俯仰）, 32（头部偏航） 通信异常")
+        self.assertEqual(diagnostics.brief_error(errors[3]), "舵机 ID 14（右踝） 通信异常")
+        self.assertEqual(diagnostics.brief_error("hls servo sync_read: timeout"), keyboard_control.BUS_ERROR_UNIDENTIFIED)
+
+    def test_real_checksum_frame_names_left_knee_without_verbose_and_survives_generic_warning(self):
+        frame = "read crc: 128, computed crc: 61 data: [255, 255, 23, 17, 0, 0, 238, 7, 0, 0, 94, 4, 79, 35, 0, 0, 0, 49, 8, 152, 128]"
+        warning = "WARN robotd: bus read failed error=bus transaction failed: hls servo sync_read: Checksum error; individual diagnostics in progress; no failed servo identified yet consecutive=1"
+        for message in (frame, list(frame.encode())):
+            with self.subTest(message_type=type(message)), patch.object(threading.Thread, "start"):
+                diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock")
+            diagnostics._process = Mock(stdout=[json.dumps({"MESSAGE": m}) for m in (message, warning)])
+            diagnostics._follow()
+            summary = "舵机 ID 23（左膝） 回包校验失败"
+            self.assertEqual(diagnostics.last_error, summary)
+            self.assertEqual(diagnostics.brief_status(False), summary)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                diagnostics.display()
+            self.assertIn("[robotd 故障] " + summary, output.getvalue())
+            self.assertIn(frame, output.getvalue())
+
+    def test_checksum_parser_validates_frame_before_naming_a_servo(self):
+        def line(frame):
+            return f"read crc: {frame[-1]}, computed crc: {~sum(frame[2:-1]) & 0xff} data: {frame}"
+
+        self.assertEqual(set(keyboard_control.JOINT_IDS), set(keyboard_control.SERVO_NAMES))
+        for ident in keyboard_control.JOINT_IDS:
+            with self.subTest(ident=ident):
+                message = line([255, 255, ident, 2, 0, 0])
+                self.assertEqual(keyboard_control.checksum_servo_id(message), ident)
+                self.assertIn(keyboard_control.servo_label(ident), keyboard_control.RobotdDiagnostics.brief_error(message))
+        for message in (
+            "read crc: 0, computed crc: 1 data: [255, 255, 23]",
+            "read crc: 0, computed crc: 1 data: [255,,255]",
+            line([255, 255, 23, 17, 0, 0]),  # truncated payload
+            line([0, 255, 23, 2, 0, 0]),  # invalid header
+            line([255, 255, 15, 2, 0, 0]),  # not a configured servo
+            line([255, 255, 23, 2, 256, 0]),
+            line([255, 255, 23, 2, 0, 230]),  # checksum actually matches
+            "read crc: 0, computed crc: 1 data: [255, 255, 23, 2, 0, 0]",
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(keyboard_control.checksum_servo_id(message))
+                self.assertEqual(keyboard_control.RobotdDiagnostics.brief_error(message), keyboard_control.CHECKSUM_ERROR_UNIDENTIFIED)
 
 
 @unittest.skipUnless(sys.platform == "linux", "PTY keyboard integration requires Linux")

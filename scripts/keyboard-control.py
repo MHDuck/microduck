@@ -32,12 +32,42 @@ except ImportError:  # Unit-testable on Windows; the interactive program remains
 
 # Same order as duck_control::model::JOINT_IDS.
 JOINT_IDS = (20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14)
+SERVO_NAMES = {
+    20: "左髋偏航", 21: "左髋侧倾", 22: "左髋俯仰", 23: "左膝", 24: "左踝",
+    30: "颈部俯仰", 31: "头部俯仰", 32: "头部偏航", 33: "头部侧倾", 34: "嘴部",
+    10: "右髋偏航", 11: "右髋侧倾", 12: "右髋俯仰", 13: "右膝", 14: "右踝",
+}
+BUS_ERROR_UNIDENTIFIED = "电机通信异常（尚未定位电机 ID）"
+CHECKSUM_ERROR_UNIDENTIFIED = "电机回包校验失败（回包 ID 无法确认）"
 
 DEFAULT_WALK_EMOTIONS = "laughing"
 DEFAULT_VOICE_GAP_S = 0.0
 AUTO_STANDUP_TIMEOUT_S = 5.0
 STANDUP_FAILED = "起身失败，摆好姿势后按 Enter 重试"
 
+
+def servo_label(ident):
+    name = SERVO_NAMES.get(int(ident))
+    return f"{ident}（{name}）" if name else str(ident)
+
+
+def checksum_servo_id(message):
+    # rustypot prints the rejected frame before returning an error without its ID.
+    match = re.fullmatch(r"read crc: (\d+), computed crc: (\d+) data: (\[[\d, ]*\])", message)
+    if not match:
+        return None
+    try:
+        frame = json.loads(match[3])
+    except ValueError:
+        return None
+    if (len(frame) < 6 or any(type(byte) is not int or not 0 <= byte <= 255 for byte in frame)
+            or frame[:2] != [255, 255] or frame[3] != len(frame) - 4
+            or frame[2] not in SERVO_NAMES):
+        return None
+    received, computed = int(match[1]), int(match[2])
+    if received != frame[-1] or computed != (~sum(frame[2:-1]) & 0xff) or received == computed:
+        return None
+    return frame[2]
 
 class VoiceInterrupted(RuntimeError):
     """The robot stopped walking while a mouth animation was in progress."""
@@ -370,6 +400,10 @@ class RobotdDiagnostics:
     @staticmethod
     def brief_error(message):
         lower = message.lower()
+        if lower.startswith("read crc:"):
+            ident = checksum_servo_id(message)
+            return (f"舵机 ID {servo_label(ident)} 回包校验失败" if ident is not None
+                    else CHECKSUM_ERROR_UNIDENTIFIED)
         if ("standup" in lower or "stand-up" in lower or "起身失败" in message) and any(
             word in lower for word in ("未完成", "未收到", "timeout", "timed out", "already attempted", "起身失败")
         ):
@@ -381,7 +415,7 @@ class RobotdDiagnostics:
         motors = re.findall(r"\b(?:servo|motor|ping)\s+(?:id[=: ]*)?(\d+)\b|\b(?:read|write) reg \d+ on (\d+)\b", lower)
         if motors:
             ids = dict.fromkeys(next(group for group in match if group) for match in motors)
-            return f"舵机 ID {', '.join(ids)} 通信异常"
+            return f"舵机 ID {', '.join(servo_label(ident) for ident in ids)} 通信异常"
         if "bno085" in lower:
             if "address must" in lower:
                 return "BNO085 地址配置错误"
@@ -396,7 +430,7 @@ class RobotdDiagnostics:
         if any(word in lower for word in ("toml", "config", "配置")):
             return "配置文件错误"
         if "motor bus" in lower or "bus read fail" in lower or "servo sync_read" in lower:
-            return "电机通信异常"
+            return BUS_ERROR_UNIDENTIFIED
         if "control loop has not completed" in lower:
             return "robotd 正在启动"
         if "control loop" in lower:
@@ -480,7 +514,7 @@ class RobotdDiagnostics:
                 fault = False
             elif brief == "robotd 未连接，按 ENTER，启动 DUCK" and self.last_error:
                 pass
-            elif brief == "电机通信异常" and self.last_error.startswith("舵机 ID "):
+            elif brief in (BUS_ERROR_UNIDENTIFIED, CHECKSUM_ERROR_UNIDENTIFIED) and self.last_error.startswith("舵机 ID "):
                 pass
             elif brief or not self.last_error:
                 self.last_error = brief or "robotd 出错，按 C 查看详情"
@@ -505,6 +539,11 @@ class RobotdDiagnostics:
                     pass
             message = str(message)
             plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
+            if plain.startswith("read crc:"):
+                context_left = 0
+                summary = self.brief_error(plain)
+                self.report(f"{summary}；{plain}", summary=summary)
+                continue
             fall_event = next((label for marker, label in (
                 ("fall protection settings", "当前生效的倾倒保护配置"),
                 ("fall pending", "倾角超限，正在累计倾倒时间"),
