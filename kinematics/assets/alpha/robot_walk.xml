@@ -45,12 +45,12 @@
       
       <body name="neck" pos="0.026 0.0145011 0.0324424" quat="0 -0 -0.707107 0.707107">
         
-        <joint axis="0 0 1" name="neck_pitch" type="hinge" range="-1.5707963267948966 1.0471975511965976" />
+        <joint axis="0 0 1" name="neck_pitch" type="hinge" range="-2.0943951023931953 1.0471975511965976" />
         <inertial pos="0 -0.025 0.0141665" mass="0.0368414" fullinertia="1.72925e-05 3.12694e-06 1.63707e-05 0 0 0" />
         
         <body name="neck_pitch" pos="0 -0.05 0" quat="0 1 0 0">
           
-          <joint axis="0 0 1" name="head_pitch" type="hinge" range="-1.5707963267948966 1.5707963267948966" />
+          <joint axis="0 0 1" name="head_pitch" type="hinge" range="-2.0943951023931953 1.5707963267948966" />
           <inertial pos="-6.533e-09 0.0116641 -0.0145" mass="0.00572" fullinertia="1.09186e-06 9.66855e-07 5.12111e-07 0 0 0" />
           
           <body name="yaw_roll_motion" pos="-0 0.0186931 -0.0145" quat="0 -0 -0.707107 -0.707107">
