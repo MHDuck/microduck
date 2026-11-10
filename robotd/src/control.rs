@@ -40,12 +40,12 @@ use duck_control::policy::{Net, Policy, PolicyError};
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 
 /// The ground pick hands back at this fraction of its cycle — the prototype's cutoff.
-const GROUND_PICK_END_PHASE: f64 = 0.7;
+const GROUND_PICK_END_PHASE: f64 = 1.0;
 
 /// How long the sitstand network rises (posture flag 0) before the main policy takes over.
-const RISE_SECS: f64 = 1.5;
+const RISE_SECS: f64 = 0.5;
 
-const STAND_DELAY_SECS: f64 = 1.5;
+const STAND_DELAY_SECS: f64 = 0.5;
 
 fn advance_stand_delay(net: Net, idle: bool, remaining: f64, dt: f64) -> f64 {
     match net {
