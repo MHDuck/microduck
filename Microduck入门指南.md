@@ -520,7 +520,7 @@ robotd 未连接，按 Enter 重启并起身。
 
 | 用途 | 文件名 | 百度网盘下载 | 提取码 |
 | --- | --- | --- | --- |
-| 出厂镜像 | `rk3566-py-26-11-2.7z` | [下载出厂镜像](https://pan.baidu.com/s/1lKZy4DQ3j9wvS5NuMRApOg) | `duck` |
+| 出厂镜像 | `rk3566-py-26-11-2.7z` | [下载出厂镜像](https://pan.baidu.com/s/1XeRptf7z9id8WrB4pTQfGw) | `duck` |
 | 写卡软件 | `win32diskimager-1.0.0-install.exe` | [下载 Win32 Disk Imager](https://pan.baidu.com/s/1yf2bEb2iZqBY1geGiJmjCg) | `duck` |
 
 下载后，先解压 `rk3566-py-26-11-2.7z`，得到 `.img` 镜像文件；写卡时选择解压后的 `.img`，不能直接选择 `.7z` 压缩包。然后运行 `win32diskimager-1.0.0-install.exe`，安装写卡软件。

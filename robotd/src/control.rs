@@ -45,7 +45,7 @@ const GROUND_PICK_END_PHASE: f64 = 0.9;
 /// How long the sitstand network rises (posture flag 0) before the main policy takes over.
 const RISE_SECS: f64 = 0.5;
 
-const STAND_DELAY_SECS: f64 = 0.5;
+const STAND_DELAY_SECS: f64 = 1.0;
 
 fn advance_stand_delay(net: Net, idle: bool, remaining: f64, dt: f64) -> f64 {
     match net {
