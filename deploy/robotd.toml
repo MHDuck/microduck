@@ -204,14 +204,14 @@ roulade = "/opt/robot/daemon/current/policies/roulade_v2.4.onnx"
 # The ground pick: one cycle length in seconds (the move hands back at 70% of the cycle,
 # as the prototype does), its action scale, and a gain multiplier while it runs. Unset
 # period/scale resolve per mode: 4.0 / 1.0 walking, 3.0 / 1.0 for the roller crouch.
-# ground_pick_period = 4.0
+ground_pick_period = 5.0
 # ground_pick_action_scale = 1.0
 # ground_pick_gain_ratio = 1.0
 
 # G 拾取动作自动嘴部；两个时间均从动作开始计算，单位秒。修改后重启 robotd。
 ground_pick_auto_mouth = true
-ground_pick_mouth_open_s = 0.5
-ground_pick_mouth_close_s = 2.0
+ground_pick_mouth_open_s = 1.5
+ground_pick_mouth_close_s = 2.5
 
 # How long a kick window stays on the kick network, seconds.
 # kick_duration = 0.5
