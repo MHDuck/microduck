@@ -56,6 +56,38 @@ class DeploymentTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
+    def test_unsigned_package_needs_no_key_and_cannot_deploy(self):
+        script = self.write(self.root / "scripts/dev-push.sh", (ROOT / "scripts/dev-push.sh").read_text())
+        result = self.run_script(script, "--unsigned", "radxa@board", success=False)
+        self.assertIn("only allowed with --package-only", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+        self.write(self.root / "scripts/fetch-board-deps.sh", "exit 0\n")
+        self.write(self.root / "scripts/cross-sysroot.sh", "echo 'export DUCK_TEST_SYSROOT=1'\n")
+        self.write(self.root / "tools/servo-web/package.py", "")
+        self.fake("cargo-zigbuild", "pass\n")
+        self.fake("git", "print('https://gitee.com/offerexe/microduck_rust' if 'remote' in sys.argv else 'abcdef0')\n")
+        self.fake("cargo", """
+if sys.argv[1] == 'metadata':
+    print(json.dumps({'packages': [{'name': 'updater', 'version': '0.10.6'}]}))
+elif sys.argv[1] == 'board':
+    target = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-unknown-linux-gnu/release'
+    target.mkdir(parents=True)
+    for name in ('updaterd', 'robotctl', 'robotd', 'configd', 'btd', 'padd', 'mediad',
+                 'sounds', 'pet-detect', 'pet-features', 'tofd'):
+        (target / name).write_bytes(b'stub binary')
+elif 'package' not in sys.argv:
+    sys.exit('unsigned package must not generate keys or sign')
+""")
+        self.env.update(DUCK_RELEASE_VERSION="0.10.6", DUCK_CHANGELOG_FILE="notes.txt",
+                        CARGO_TARGET_DIR=str(self.root / "build"))
+        self.run_script(script, "--unsigned", "--package-only")
+        self.assertTrue(any(call[0] == "cargo" and "package" in call for call in self.calls()))
+        self.assertFalse(any(call[0] in ("ssh", "scp") for call in self.calls()))
+        self.assertFalse((self.home / ".duck-keys").exists())
+        result = self.run_script(script, "--package-only", success=False)
+        self.assertIn("set DUCK_DEV_SECRET_KEY", result.stderr)
+
     def speech_fixture(self):
         speech = self.root / "speech"
         speech.mkdir()

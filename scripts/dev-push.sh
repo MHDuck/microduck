@@ -55,6 +55,7 @@ REMOTE_DIR="${DUCK_SIDELOAD_DIR:-}"
 # from `DUCK_DEV_KEY`, which the provisioning scripts use for the *public* half.
 KEY="${DUCK_DEV_SECRET_KEY:-$HOME/.duck-keys/local.dev.key}"
 PACKAGE_ONLY=no
+UNSIGNED=no
 
 BOOTSTRAP=no
 DRY_RUN=no
@@ -66,6 +67,7 @@ ROBOT=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --package-only) PACKAGE_ONLY=yes ;;
+        --unsigned) UNSIGNED=yes ;;
         --bootstrap) BOOTSTRAP=yes ;;
         --dry-run) DRY_RUN=yes ;;
         --docker) DOCKER=yes ;;
@@ -83,6 +85,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$UNSIGNED" = yes ] && [ "$PACKAGE_ONLY" != yes ]; then
+    echo '--unsigned is only allowed with --package-only (factory bundle).' >&2
+    exit 2
+fi
 
 if [ "$PACKAGE_ONLY" = yes ]; then
     BOARD=local
@@ -294,21 +301,23 @@ elif ! docker version >/dev/null 2>&1; then
     exit 1
 fi
 
-if [ -n "${DUCK_RELEASE_VERSION:-}" ] && [ -z "${DUCK_DEV_SECRET_KEY:-}" ]; then
-    echo "For a release, set DUCK_DEV_SECRET_KEY to the private key trusted by the target boards." >&2
-    exit 1
-fi
-
-if [ ! -f "$KEY" ]; then
-    if [ -z "${DUCK_DEV_SECRET_KEY:-}" ] && [ ! -f "$HOME/.duck-keys/local.dev.pub" ]; then
-        cargo run --locked -p xtask -- keygen --kind dev --name local --out "$HOME/.duck-keys"
+if [ "$UNSIGNED" = no ]; then
+    if [ -n "${DUCK_RELEASE_VERSION:-}" ] && [ -z "${DUCK_DEV_SECRET_KEY:-}" ]; then
+        echo "For a release, set DUCK_DEV_SECRET_KEY to the private key trusted by the target boards." >&2
+        exit 1
     fi
-fi
-if [ ! -f "$KEY" ]; then
-    echo "no dev signing key at $KEY" >&2
-    echo "The board verifies this artifact like any release, so it has to be signed." >&2
-    echo "Get team.dev.key from a team member, or set DUCK_DEV_SECRET_KEY." >&2
-    exit 1
+
+    if [ ! -f "$KEY" ]; then
+        if [ -z "${DUCK_DEV_SECRET_KEY:-}" ] && [ ! -f "$HOME/.duck-keys/local.dev.pub" ]; then
+            cargo run --locked -p xtask -- keygen --kind dev --name local --out "$HOME/.duck-keys"
+        fi
+    fi
+    if [ ! -f "$KEY" ]; then
+        echo "no dev signing key at $KEY" >&2
+        echo "The board verifies this artifact like any release, so it has to be signed." >&2
+        echo "Get team.dev.key from a team member, or set DUCK_DEV_SECRET_KEY." >&2
+        exit 1
+    fi
 fi
 
 # ── the C dependencies, and where the target's copies come from ────────────────────────
@@ -530,11 +539,13 @@ cargo run -p xtask -- package \
     --include "deploy/README.md=docs/deploy.md" 
 
 
-echo "==> signing with $KEY"
-cargo run -p xtask -- sign --dir dist --key "$KEY"
+if [ "$UNSIGNED" = no ]; then
+    echo "==> signing with $KEY"
+    cargo run -p xtask -- sign --dir dist --key "$KEY"
+fi
 
 if [ "$PACKAGE_ONLY" = yes ]; then
-    echo "==> signed local release: $PWD/dist"
+    echo "==> local release: $PWD/dist (unsigned=$UNSIGNED)"
     exit 0
 fi
 
