@@ -1,0 +1,118 @@
+#Requires -Version 5.1
+param([Parameter(Mandatory=$true)][string]$PackageRoot)
+$ErrorActionPreference = 'Stop'
+$PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
+$launcher = Join-Path $PSScriptRoot 'Update-MicroDuck.ps1'
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('microduck-launcher-test-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($scratch)
+try {
+    # This executable receives the real helper's arguments and stdin; it has no network code.
+    $code = @'
+using System;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+public static class FakeSsh {
+    static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
+    public static int Main(string[] args) {
+        try {
+            Check(Environment.CommandLine.Length < 30000, "SSH command line approaches the Windows limit");
+            var encoded = Regex.Match(String.Join(" ", args), @"echo ([A-Za-z0-9+/=]+) \| base64 -d");
+            Check(encoded.Success, "Missing helper command encoding");
+            var command = Encoding.UTF8.GetString(Convert.FromBase64String(encoded.Groups[1].Value));
+            Check(command.Contains("python3 -I \"$upload_dir/Install-Board.py\""), "Installer must be transferred as a file");
+            Check(!command.Contains("__INSTALLER__") && !command.Contains("-I -c"), "Inline installer remains");
+            var receives = Regex.Matches(command, @"(?m)^receive ([A-Za-z0-9+/=]+) ([0-9]+)\r?$");
+            Check(receives.Count > 1, "Missing payload receive commands");
+            var root = Path.GetFullPath(Environment.GetEnvironmentVariable("XH_TEST_FIXTURE"));
+            using (var input = Console.OpenStandardInput()) {
+                Check(input.ReadByte() == 10, "Missing framing newline");
+                int passwordLength = 0, value;
+                while ((value = input.ReadByte()) != 10 && value != -1) ++passwordLength;
+                Check(value == 10 && passwordLength > 0, "Missing password framing");
+                var actual = new byte[65536];
+                var expected = new byte[65536];
+                for (int i = 0; i < receives.Count; ++i) {
+                    var entry = receives[i];
+                    var name = Encoding.UTF8.GetString(Convert.FromBase64String(entry.Groups[1].Value));
+                    if (i == 0) Check(name == "Install-Board.py", "Installer must be the first payload file");
+                    var source = Path.GetFullPath(Path.Combine(root, name.Replace('/', Path.DirectorySeparatorChar)));
+                    Check(source.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "Unexpected payload path");
+                    long remaining = Int64.Parse(entry.Groups[2].Value);
+                    using (var file = File.OpenRead(source)) {
+                        Check(file.Length == remaining, "Incorrect payload length: " + name);
+                        while (remaining > 0) {
+                            int count = (int)Math.Min(remaining, actual.Length), read = 0;
+                            while (read < count) { int n = input.Read(actual, read, count - read); Check(n > 0, "Truncated payload: " + name); read += n; }
+                            Check(file.Read(expected, 0, count) == count, "Fixture changed: " + name);
+                            for (int j = 0; j < count; ++j) if (actual[j] != expected[j]) throw new Exception("Payload mismatch: " + name);
+                            remaining -= count;
+                        }
+                    }
+                }
+                Check(input.ReadByte() == -1, "Unexpected trailing payload bytes");
+            }
+            Console.WriteLine("FAKE_SSH_PASS: {0} payload files, command line {1} characters", receives.Count, Environment.CommandLine.Length);
+            return 0;
+        } catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+    }
+}
+'@
+    Add-Type -TypeDefinition $code -OutputAssembly (Join-Path $scratch 'ssh.exe') -OutputType ConsoleApplication
+    # The former inline installer crossed CreateProcess's 32K command-line limit.
+    $helperPath = Join-Path $PackageRoot 'MicroDuck.SshSession.exe'
+    [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($helperPath))
+    $dummy = ConvertTo-SecureString 'factory-test-only' -AsPlainText -Force
+    $limitReproduced = $false
+    try {
+        [void][MicroDuck.SshSession]::Run((Join-Path $scratch 'ssh.exe'), $helperPath,
+            'test@invalid.example', ('x' * 25000), [string[]]@(), $dummy)
+    } catch {
+        $errorDetail = $_.Exception
+        while ($errorDetail) {
+            if ($errorDetail -is [ComponentModel.Win32Exception] -and $errorDetail.NativeErrorCode -eq 206) {
+                $limitReproduced = $true
+            }
+            $errorDetail = $errorDetail.InnerException
+        }
+        if (-not $limitReproduced) { throw }
+    } finally { $dummy.Dispose() }
+    if (-not $limitReproduced) { throw 'Expected Windows to reject the oversized inline command' }
+    Write-Output 'WINDOWS_LIMIT_REPRODUCED: oversized inline command rejected with error 206'
+    $runner = @'
+$ErrorActionPreference = 'Stop'
+function Read-Host {
+    param([string]$Prompt, [switch]$AsSecureString)
+    if (-not $AsSecureString) { throw 'Unexpected interactive input' }
+    ConvertTo-SecureString 'factory-test-only' -AsPlainText -Force
+}
+$source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
+& ([scriptblock]::Create($source.Replace('$PSScriptRoot', '$env:XH_TEST_FIXTURE'))) -Board 'test@invalid.example'
+'@
+    $runnerPath = Join-Path $scratch 'run.ps1'
+    [IO.File]::WriteAllText($runnerPath, $runner, (New-Object Text.UTF8Encoding($true)))
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $runnerPath + '"'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.EnvironmentVariables['PATH'] = $scratch + ';' + $env:PATH
+    $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $PackageRoot
+    $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = $launcher
+    $process = [Diagnostics.Process]::Start($start)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(60000)) { $process.Kill(); throw 'Launcher regression test timed out' }
+    $output = $stdout.Result + $stderr.Result
+    if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS:') { throw $output }
+    Write-Output ($output -split "`r?`n" | Where-Object { $_ -match 'FAKE_SSH_PASS:' })
+} finally {
+    # Only delete the explicitly created temporary test directory, never the supplied package.
+    $resolved = [IO.Path]::GetFullPath($scratch)
+    $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    if (-not $resolved.StartsWith($temporaryRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($resolved) -notlike 'microduck-launcher-test-*') { throw 'Unexpected test cleanup path' }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}

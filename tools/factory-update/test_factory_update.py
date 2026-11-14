@@ -1,7 +1,10 @@
 import importlib.util
+import base64
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -114,6 +117,35 @@ class FactoryTests(unittest.TestCase):
 
 
 class PackageTests(unittest.TestCase):
+    def test_remote_receiver_uploads_and_runs_installer_as_a_file(self):
+        launcher = (ROOT / 'Update-MicroDuck.ps1').read_text(encoding='utf-8-sig')
+        remote = re.search(r"\$remote = @'\n(.*?)\n'@", launcher, re.S).group(1)
+        files = {
+            'Install-Board.py': (
+                "from pathlib import Path\nimport sys\n"
+                "root = Path(sys.argv[1])\n"
+                "assert Path(__file__) == root / 'Install-Board.py'\n"
+                "assert (root / 'bin/robotd').read_bytes() == b'\\x00\\xfffixture\\n'\n"
+                "assert (root / 'deploy/robotd.toml').read_text() == 'value = 42\\n'\n"
+                "print('fixture installer completed')\n"
+            ).encode(),
+            'bin/robotd': b'\x00\xfffixture\n',
+            'deploy/robotd.toml': b'value = 42\n',
+        }
+        receive = '\n'.join(f'receive {base64.b64encode(name.encode()).decode()} {len(data)}'
+                            for name, data in files.items())
+        remote = remote.replace('__RECEIVE__', receive)
+        # Exercise the real receiver with a harmless installer, without privilege elevation.
+        remote = remote.replace("sudo -S -p '' /usr/bin/python3", '/usr/bin/python3')
+        self.assertNotIn('sudo ', remote)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(['sh', '-c', remote],
+                                    input=b'\nfixture-password\n' + b''.join(files.values()),
+                                    env=dict(os.environ, HOME=directory), capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertIn(b'fixture installer completed', result.stdout)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
     def test_tar_traversal_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

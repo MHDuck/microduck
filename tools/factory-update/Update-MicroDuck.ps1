@@ -10,6 +10,7 @@ try {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少 $file。请解压整个 ZIP。" }
     }
     $files = @(
+        Get-Item -LiteralPath $installer
         foreach ($name in @('bin/robotd', 'deploy/robotd.toml', 'tools/servo-web/server.py')) {
             $path = Join-Path $PSScriptRoot $name
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 $name。" }
@@ -40,7 +41,7 @@ IFS= read -r framing
 IFS= read -r update_password
 receive() {
     name=$(printf '%s' "$1" | base64 -d)
-    mkdir -p "$upload_dir/${name%/*}"
+    mkdir -p "$(dirname "$upload_dir/$name")"
     head -c "$2" > "$upload_dir/$name"
     if [ "$(wc -c < "$upload_dir/$name")" -ne "$2" ]; then
         echo "Incomplete upload: $name" >&2
@@ -52,13 +53,11 @@ if [ "$(head -c 1 | wc -c)" -ne 0 ]; then
     echo 'Upload changed while it was being sent.' >&2
     exit 1
 fi
-installer=$(printf '%s' '__INSTALLER__' | base64 -d)
-printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I -c "$installer" "$upload_dir"
+printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I "$upload_dir/Install-Board.py" "$upload_dir"
 unset update_password
 rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_dir" >&2
 '@
-    $installerBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($installer))
-    $command = $remote.Replace("`r", '').Replace('__RECEIVE__', ($receive -join "`n")).Replace('__INSTALLER__', $installerBase64)
+    $command = $remote.Replace("`r", '').Replace('__RECEIVE__', ($receive -join "`n"))
     [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($helper))
     Write-Host "目标 $Board。请输入 SSH 和 sudo 共用的主板密码。"
     $password = Read-Host '主板密码' -AsSecureString
