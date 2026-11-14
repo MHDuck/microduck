@@ -153,8 +153,9 @@ def main():
             continue
         print(f"Uploading {path.name} ({path.stat().st_size} bytes)", flush=True)
         with path.open("rb") as stream:
+            # urllib3 also uses the connect timeout while sending the large request body.
             checked(api.post(release_url + "/attach_files", data={"access_token": secret},
-                             files={"file": (path.name, stream, "application/octet-stream")}, timeout=(30, 300)), secret)
+                             files={"file": (path.name, stream, "application/octet-stream")}, timeout=(600, 600)), secret)
     # Use the same anonymous endpoints as customer boards before making the release visible to OTA.
     attachments = checked(requests.get(release_url + "/attach_files", params={"per_page": 100}, timeout=30))
     verify_downloads(attachments, files)
