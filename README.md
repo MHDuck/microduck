@@ -148,6 +148,10 @@ sh xh_push.sh radxa@192.168.2.90
 
 上传前先托住机器人并退出旧 keycontrol；上传后重新运行键盘脚本。重启 robotd 不会让已经运行的 Python 进程加载新版界面。
 
+兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的三个程序、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。
+
+上传时也会安装 `mediad` 的 `60-duck-audio.conf` 并执行 `systemctl daemon-reload`。服务启动后由 systemd 创建并授权 `/var/lib/duck-audio`，使开启 `ProtectSystem=strict` 的媒体服务可以保存手机上传的音频。已有音频文件会保留；原本停止的 mediad 仍保持停止，下次启动时配置生效。
+
 ### 4.5 保护 TF 卡上的引导配置
 
 本工程使用 TF 卡时曾遇到断电后 `/boot/armbianEnv.txt` 损坏、系统无法启动的情况。**部署完系统服务并确认主板正常启动后**，在板端执行：

@@ -12,6 +12,8 @@ pub struct Status {
     pub available: bool,
     pub mouth_audio: bool,
     pub stop_supported: bool,
+    pub file_audio: bool,
+    pub builtin_overrides: bool,
     pub playing: Option<String>,
     pub mouth: bool,
     pub state: &'static str,
@@ -26,6 +28,8 @@ impl Default for Status {
             available: false,
             mouth_audio: true,
             stop_supported: true,
+            file_audio: true,
+            builtin_overrides: true,
             playing: None,
             mouth: false,
             state: "idle",
@@ -34,12 +38,21 @@ impl Default for Status {
     }
 }
 
+/// Opened and measured on the IPC thread; playback never reopens a replaceable path.
+#[derive(Debug)]
+pub struct Prepared {
+    pub file: std::fs::File,
+    pub envelope: Envelope,
+}
+
 #[derive(Default)]
 struct State {
-    pending: Option<(AudioParams, u64, Instant)>,
-    queue_error: Option<&'static str>,
+    pending: Option<(AudioParams, u64, Instant, Option<Prepared>)>,
+    queue_error: Option<String>,
     status: Status,
     cancelled: bool,
+    request_generation: u64,
+    preparing: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +61,7 @@ pub struct Audio {
 }
 
 impl Audio {
+    #[cfg(test)]
     pub fn request<'a>(
         &self,
         p: &AudioParams,
@@ -55,13 +69,28 @@ impl Audio {
         refusal: impl FnOnce() -> Option<&'a str>,
         mouth_generation: u64,
     ) -> Status {
+        self.request_prepared(p, available, refusal, mouth_generation, || Ok(None))
+    }
+
+    pub fn request_prepared<'a>(
+        &self,
+        p: &AudioParams,
+        available: bool,
+        refusal: impl FnOnce() -> Option<&'a str>,
+        mouth_generation: u64,
+        prepare: impl FnOnce() -> Result<Option<Prepared>, String>,
+    ) -> Status {
         let mut s = self.inner.lock().unwrap();
         let error = match p.op {
-            AudioOp::Status | AudioOp::Stop if p.tag.is_some() || p.mouth => {
-                Some("status/stop 不接受 tag 或嘴部联动参数")
+            AudioOp::Status | AudioOp::Stop
+                if p.tag.is_some() || p.file_id.is_some() || p.mouth =>
+            {
+                Some("status/stop 不接受声音或嘴部联动参数")
             }
-            AudioOp::Play if p.tag.is_none() => Some("play 必须指定内置声音 tag"),
-            AudioOp::Play if !available => Some("声音库不可用，请先生成板端声音库"),
+            AudioOp::Play if p.tag.is_some() == p.file_id.is_some() => {
+                Some("play 必须且只能指定 tag 或 file_id 其中一个")
+            }
+            AudioOp::Play if !available => Some("板端音频未启用，无法播放声音"),
             AudioOp::Play => refusal(),
             _ => None,
         };
@@ -74,14 +103,58 @@ impl Audio {
             };
         }
         if p.op != AudioOp::Status {
-            s.pending = Some((*p, mouth_generation, Instant::now()));
+            s.request_generation = s.request_generation.wrapping_add(1);
+            let generation = s.request_generation;
+            s.pending = None;
+            s.preparing = p.op == AudioOp::Play;
+            s.status.state = "queued";
             s.queue_error = None;
+            let requested = Instant::now();
+            drop(s);
+            // A slow WAV read must not hold the IO tick or resurrect a cancelled play.
+            let prepared = if p.op == AudioOp::Play {
+                prepare()
+            } else {
+                Ok(None)
+            };
+            s = self.inner.lock().unwrap();
+            if generation != s.request_generation {
+                return Status {
+                    accepted: false,
+                    available,
+                    reason: Some("音频请求已被停止或更新的请求取消".into()),
+                    ..s.status.clone()
+                };
+            }
+            s.preparing = false;
+            let prepared = if p.op == AudioOp::Play && requested.elapsed() >= Duration::from_secs(2)
+            {
+                Err("音频准备超过2秒，已取消，请重新播放".into())
+            } else {
+                prepared
+            };
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    s.queue_error = Some(reason.clone());
+                    s.status.state = "error";
+                    s.status.reason = Some(reason);
+                    return Status {
+                        accepted: false,
+                        available,
+                        ..s.status.clone()
+                    };
+                }
+            };
+            s.pending = Some((p.clone(), mouth_generation, requested, prepared));
             s.status = Status {
                 available,
                 state: "queued",
                 // A stop has not completed yet: preserve the active owner until the IO tick.
                 playing: if p.op == AudioOp::Play {
-                    p.tag.map(|t| t.as_str().into())
+                    p.tag
+                        .map(|t| t.as_str().into())
+                        .or_else(|| p.file_id.clone())
                 } else {
                     s.status.playing.clone()
                 },
@@ -99,34 +172,34 @@ impl Audio {
         }
     }
 
-    pub fn take(&self) -> Option<(AudioParams, u64)> {
+    pub fn take(&self) -> Option<(AudioParams, u64, Option<Prepared>)> {
         self.take_at(Instant::now())
     }
 
-    fn take_at(&self, now: Instant) -> Option<(AudioParams, u64)> {
+    fn take_at(&self, now: Instant) -> Option<(AudioParams, u64, Option<Prepared>)> {
         let mut s = self.inner.lock().unwrap();
-        let (params, generation, queued) = s.pending.take()?;
+        let (params, generation, queued, prepared) = s.pending.take()?;
         if params.op == AudioOp::Play
             && now.saturating_duration_since(queued) >= Duration::from_secs(2)
         {
             let reason = "音频播放请求排队超过2秒，已取消，请重新播放";
-            s.queue_error = Some(reason);
+            s.queue_error = Some(reason.into());
             s.status.state = "error";
             // The IO owner may still have an older clip playing; wait for its publication
             // before allowing speech to start listening again.
             s.status.reason = Some(reason.into());
             return None;
         }
-        Some((params, generation))
+        Some((params, generation, prepared))
     }
 
     pub fn publish(&self, mut status: Status) {
         let mut s = self.inner.lock().unwrap();
         // An IPC request can arrive while the IO tick is finishing the preceding sound.
-        if s.pending.is_none() && !s.cancelled {
-            if let Some(reason) = s.queue_error {
+        if s.pending.is_none() && !s.cancelled && !s.preparing {
+            if let Some(reason) = &s.queue_error {
                 status.state = "error";
-                status.reason = Some(reason.into());
+                status.reason = Some(reason.clone());
             }
             s.status = status;
         }
@@ -144,6 +217,8 @@ impl Audio {
     pub fn cancel(&self) {
         let mut s = self.inner.lock().unwrap();
         s.cancelled = true;
+        s.request_generation = s.request_generation.wrapping_add(1);
+        s.preparing = false;
         s.pending = None;
         s.queue_error = None;
         s.status.state = "queued";
@@ -244,6 +319,7 @@ mod tests {
         let play = AudioParams {
             op: AudioOp::Play,
             tag: Some(SoundTag::Greet),
+            file_id: None,
             mouth: true,
         };
         assert!(
@@ -257,7 +333,7 @@ mod tests {
         assert!(queued.mouth && audio.busy());
         audio.publish(Status::default());
         assert!(audio.busy(), "late publication must not erase queued play");
-        assert_eq!(audio.take(), Some((play, 5)));
+        assert_eq!(audio.take().map(|(p, g, _)| (p, g)), Some((play, 5)));
         audio.publish(Status::default());
         assert!(!audio.busy());
     }
@@ -277,6 +353,17 @@ mod tests {
             AudioParams {
                 op: AudioOp::Stop,
                 tag: Some(SoundTag::Chirp),
+                file_id: None,
+                mouth: false,
+            },
+            AudioParams {
+                file_id: Some("custom-id".into()),
+                ..AudioParams::default()
+            },
+            AudioParams {
+                op: AudioOp::Play,
+                tag: Some(SoundTag::Greet),
+                file_id: Some("custom-id".into()),
                 mouth: false,
             },
         ] {
@@ -299,6 +386,7 @@ mod tests {
         let play = AudioParams {
             op: AudioOp::Play,
             tag: Some(SoundTag::Greet),
+            file_id: None,
             mouth: true,
         };
         audio.request(&play, true, || None, 5);
@@ -315,10 +403,11 @@ mod tests {
         let play = AudioParams {
             op: AudioOp::Play,
             tag: Some(SoundTag::Greet),
+            file_id: None,
             mouth: true,
         };
         audio.request(&play, true, || None, 3);
-        let queued = audio.inner.lock().unwrap().pending.unwrap().2;
+        let queued = audio.inner.lock().unwrap().pending.as_ref().unwrap().2;
         assert!(audio.take_at(queued + Duration::from_secs(2)).is_none());
         assert!(
             audio.busy(),
@@ -335,9 +424,11 @@ mod tests {
             ..AudioParams::default()
         };
         audio.request(&stop, true, || None, 3);
-        let queued = audio.inner.lock().unwrap().pending.unwrap().2;
+        let queued = audio.inner.lock().unwrap().pending.as_ref().unwrap().2;
         assert_eq!(
-            audio.take_at(queued + Duration::from_secs(10)),
+            audio
+                .take_at(queued + Duration::from_secs(10))
+                .map(|(p, g, _)| (p, g)),
             Some((stop, 3))
         );
         audio.publish(Status::default());
@@ -347,5 +438,82 @@ mod tests {
                 .state,
             "idle"
         );
+    }
+
+    #[test]
+    fn stop_during_file_preparation_never_resurrects_playback() {
+        let audio = Audio::default();
+        let play = AudioParams {
+            op: AudioOp::Play,
+            file_id: Some("custom-id".into()),
+            ..AudioParams::default()
+        };
+        let stop = AudioParams {
+            op: AudioOp::Stop,
+            ..AudioParams::default()
+        };
+        let result = audio.request_prepared(
+            &play,
+            true,
+            || None,
+            0,
+            || {
+                audio.publish(Status::default());
+                assert!(audio.busy(), "loading still reserves the playback channel");
+                assert!(audio.request(&stop, true, || None, 0).accepted);
+                Ok(None)
+            },
+        );
+        assert!(!result.accepted);
+        assert_eq!(audio.take().map(|(p, _, _)| p), Some(stop));
+    }
+
+    #[test]
+    fn failed_or_cancelled_preparation_cannot_queue_a_file() {
+        let audio = Audio::default();
+        let play = AudioParams {
+            op: AudioOp::Play,
+            file_id: Some("missing-id".into()),
+            ..AudioParams::default()
+        };
+        let failed = audio.request_prepared(&play, true, || None, 0, || Err("file missing".into()));
+        assert!(!failed.accepted);
+        assert_eq!(failed.reason.as_deref(), Some("file missing"));
+        assert!(audio.take().is_none());
+        let cancelled = audio.request_prepared(
+            &play,
+            true,
+            || None,
+            0,
+            || {
+                audio.cancel();
+                Ok(None)
+            },
+        );
+        assert!(!cancelled.accepted);
+        assert!(audio.take().is_none());
+    }
+
+    #[test]
+    fn preparation_time_is_included_in_the_play_request_deadline() {
+        let audio = Audio::default();
+        let play = AudioParams {
+            op: AudioOp::Play,
+            file_id: Some("custom-id".into()),
+            ..AudioParams::default()
+        };
+        let result = audio.request_prepared(
+            &play,
+            true,
+            || None,
+            0,
+            || {
+                std::thread::sleep(Duration::from_millis(2010));
+                Ok(None)
+            },
+        );
+        assert!(!result.accepted);
+        assert!(result.reason.unwrap().contains("2秒"));
+        assert!(audio.take().is_none());
     }
 }

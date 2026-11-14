@@ -425,6 +425,8 @@ struct RobotState {
     /// accepting it into silence. Read once at startup, like the policies: the postinstall
     /// renders the bank and restarts robotd, so a bank cannot appear under a running one.
     has_voice: bool,
+    audio_enabled: bool,
+    audio_library: sounds::audio_library::Library,
     audio: audio::Audio,
     speech: speech::Speech,
     joints: joints::Joints,
@@ -491,6 +493,8 @@ impl RobotState {
             bus_error: ArcSwapOption::empty(),
             policies: ArcSwap::from_pointee(PolicyNames::of(&params.resolved_policy())),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
+            audio_enabled: params.audio.enabled,
+            audio_library: sounds::audio_library::Library::default(),
             audio: audio::Audio::default(),
             speech: speech::Speech::new(speech::installed_directory()),
             joints: joints::Joints::default(),
@@ -1739,14 +1743,25 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         None
     };
 
-    // The theremin. Its depth reader starts now and parks on `tofd`'s socket whether or not
-    // anyone ever asks for an instrument: one blocked read costs nothing, and connecting
-    // lazily would make the first arming window wait for a connection as well as for
-    // frames — a second of silence that reads as a broken feature. Off entirely when the
-    // params say so, or when audio is off, since a theremin with no voice is a mouth
-    // opening for no reason.
-    let mut theremin = (params.theremin.enabled && params.audio.enabled)
-        .then(|| theremin::Theremin::spawn(params.theremin.socket.clone(), params.theremin.hand()));
+    let theremin_enabled = params.theremin.enabled && params.audio.enabled;
+    let stop_on_obstacle = params.tof.stop_on_obstacle;
+    let obstacle = stop_on_obstacle.then_some(theremin::ObstacleConfig {
+        range_mm: params.tof.obstacle_min_mm..=params.tof.obstacle_max_mm,
+        min_zones: params.tof.obstacle_min_zones,
+        confirm_time: Duration::from_millis(params.tof.obstacle_confirm_ms),
+    });
+    let obstacle_hold = Duration::from_millis(params.tof.obstacle_hold_ms);
+    // Walking and the theremin share one depth reader, even when audio is disabled.
+    let mut depth = (stop_on_obstacle || theremin_enabled).then(|| {
+        theremin::Theremin::spawn(
+            params.theremin.socket.clone(),
+            params.theremin.hand(),
+            obstacle,
+        )
+    });
+    let mut obstacle_stop = ObstacleStop::default();
+    let mut was_blocked_forward = false;
+    let mut alarm_mouth_until = None;
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -1870,7 +1885,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && let Some(voice) = voice.as_mut()
         {
             voice.cancel_app();
-            state.audio.publish(voice.status(state.has_voice));
+            state
+                .audio
+                .publish(voice.status(state.has_voice || state.audio_enabled));
         }
 
         // This branch owns the bus until its selected joints are confirmed off. No normal
@@ -1914,7 +1931,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 hold: Some(false),
             });
             last_mouth_generation = intents.snapshot().mouth_generation;
-            if let Some(instrument) = theremin.as_mut() {
+            if let Some(instrument) = &mut depth {
                 instrument.set_active(false);
             }
             if let Some(ensemble) = chorale.as_mut() {
@@ -1925,7 +1942,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 voice.theremin_stop();
                 voice.sing_stop();
                 voice.cancel_app();
-                state.audio.publish(voice.status(state.has_voice));
+                state
+                    .audio
+                    .publish(voice.status(state.has_voice || state.audio_enabled));
             }
             chorale_mouth = 0.0;
             chorale_head = [0.0; 4];
@@ -2409,7 +2428,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 voice.play(tag.as_str(), false);
             }
 
-            if let Some((request, mouth_generation)) = state.audio.take() {
+            if let Some((request, mouth_generation, prepared)) = state.audio.take() {
                 match request.op {
                     proto::AudioOp::Stop => {
                         voice.stop();
@@ -2426,6 +2445,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                             || state.speech.enabled()
                         {
                             voice.refuse_app("状态已变化，已取消排队的音频播放");
+                        } else if let Some(prepared) = prepared {
+                            let label = request
+                                .tag
+                                .map(|t| t.as_str())
+                                .or(request.file_id.as_deref())
+                                .unwrap_or("audio");
+                            voice.play_prepared(label, prepared, request.mouth, mouth_generation);
                         } else if let Some(tag) = request.tag {
                             voice.play_app(tag.as_str(), request.mouth, mouth_generation);
                         }
@@ -2437,7 +2463,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 voice.cancel_app();
             }
             voice.poll();
-            state.audio.publish(voice.status(state.has_voice));
+            state
+                .audio
+                .publish(voice.status(state.has_voice || state.audio_enabled));
 
             // Petting: coo, exactly when the prototype coos — not fallen, no scripted move
             // in flight. The verdict is used bare here (not the armed fall gate): this is a
@@ -2698,7 +2726,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         } else {
             body_ema = [0.0; 3];
         }
-        let command = PolicyCommand {
+        let mut command = PolicyCommand {
             twist: twist_ema,
             // The chorale's sway rides on top of whatever the head was asked to do, computed
             // last tick (20 ms stale, invisible at sway speed) and slewed to zero when the
@@ -2871,7 +2899,18 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             1.0
         };
 
-        let ground_pick_elapsed = controller.as_ref().and_then(Controller::ground_pick_elapsed);
+        let obstacle = depth.as_ref().and_then(|d| d.front_obstacle(tick_start));
+        let obstacle_blocks_forward = obstacle_stop.update(obstacle, tick_start, obstacle_hold);
+        let forward_limited = stop_forward_at_obstacle(
+            policy_cfg.mode == Mode::Walk && obstacle_blocks_forward && !snapshot.pose.active,
+            twist_target[0],
+            &mut twist_ema[0],
+        );
+        command.twist[0] = twist_ema[0];
+
+        let ground_pick_elapsed = controller
+            .as_ref()
+            .and_then(Controller::ground_pick_elapsed);
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             _ if protection.is_some() => (hold, policy_cfg.gain, false, "protection"),
             // The limp-fall sequence, before anything else — `driving` is false throughout,
@@ -2953,11 +2992,26 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         }
         state.moving.store(moving, Ordering::Relaxed);
 
+        let can_warn = policy_cfg.mode == Mode::Walk
+            && matches!(policy_label, "walk" | "stand")
+            && !snapshot.pose.active
+            && !safety.fallen();
+        let blocked_forward = can_warn && forward_limited;
+        if blocked_forward && !was_blocked_forward {
+            alarm_mouth_until = Some(tick_start + Duration::from_millis(350));
+            if let Some(voice) = voice.as_mut() {
+                voice.play_obstacle_alarm();
+            }
+        } else if !can_warn {
+            alarm_mouth_until = None;
+        }
+        was_blocked_forward = blocked_forward;
+
         // The theremin: a hand's distance in front of the beak, turned into a note and a
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
         let mut theremin_state = None;
-        if let Some(instrument) = theremin.as_mut() {
+        if let Some(instrument) = depth.as_mut().filter(|_| theremin_enabled) {
             // Whether an instrument could be picked up right now, for the IPC side to
             // refuse on. Republished every tick because the sensor can go away under a
             // running daemon.
@@ -3133,7 +3187,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && let Some(voice) = voice.as_mut()
         {
             voice.cancel_app();
-            state.audio.publish(voice.status(state.has_voice));
+            state
+                .audio
+                .publish(voice.status(state.has_voice || state.audio_enabled));
         }
         if theremin_state.is_none() && chorale_state.is_none() {
             let mouth_snapshot = intents.snapshot();
@@ -3167,7 +3223,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                             if let Some(voice) = voice.as_mut() {
                                 voice.refuse_app("嘴部写入失败，已停止联动");
                                 voice.clear_mouth();
-                                state.audio.publish(voice.status(state.has_voice));
+                                state
+                                    .audio
+                                    .publish(voice.status(state.has_voice || state.audio_enabled));
                             }
                             last_mouth_written = tick_start - MOUTH_ONLY_RELEASE;
                             if safety
@@ -3204,6 +3262,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 duck_control::model::mouth_target(if open { 1.0 } else { 0.0 });
         }
 
+        if alarm_mouth_until.is_some_and(|until| tick_start < until) {
+            targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(1.0);
+        }
+
         // HD1910 WritePosEx arms the servo (goal torque 980). A limp robot — `--no-policy`,
         // or anything that has not been `init`/enabled — must not get a position write
         // every tick or every joint locks. XL330 hid this: a goal-position poke does not
@@ -3226,7 +3288,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 movement: proto::MoveState {
                     requested: snapshot.command.twist,
                     applied: command.twist,
-                    limited_by: limits.iter().map(|l| limit_name(*l).to_owned()).collect(),
+                    limited_by: limits
+                        .iter()
+                        .map(|l| limit_name(*l))
+                        .chain(forward_limited.then_some("tof_obstacle"))
+                        .map(str::to_owned)
+                        .collect(),
                 },
                 head: command.head,
                 policy: policy_label.to_owned(),
@@ -3382,6 +3449,37 @@ impl Coast {
     /// holds. `fallback` covers the ticks before the first successful read.
     fn known_positions(&self, fallback: [f64; NUM_JOINTS]) -> [f64; NUM_JOINTS] {
         self.last.map_or(fallback, |sensors| sensors.positions)
+    }
+}
+
+#[derive(Default)]
+struct ObstacleStop {
+    present: bool,
+    triggered_at: Option<Instant>,
+}
+
+impl ObstacleStop {
+    fn update(&mut self, obstacle: Option<bool>, now: Instant, hold: Duration) -> bool {
+        if let Some(present) = obstacle {
+            if present && !self.present {
+                self.triggered_at = Some(now);
+            }
+            self.present = present;
+        }
+        self.present
+            || self
+                .triggered_at
+                .is_some_and(|at| now.saturating_duration_since(at) < hold)
+    }
+}
+
+fn stop_forward_at_obstacle(blocked: bool, requested_vx: f64, smoothed_vx: &mut f64) -> bool {
+    // A positive EMA can remain after the stick is released or pushed into reverse.
+    if blocked && (requested_vx > 0.0 || *smoothed_vx > 0.0) {
+        *smoothed_vx = 0.0;
+        true
+    } else {
+        false
     }
 }
 
@@ -3776,9 +3874,9 @@ fn dispatch(
     if let proto::Call::RobotAudio(params) = call {
         return proto::Response::ok(
             Some(id),
-            &state.audio.request(
+            &state.audio.request_prepared(
                 params,
-                state.has_voice,
+                state.has_voice || state.audio_enabled,
                 || {
                     if state.joints.active() {
                         Some("请先结束舵机调试会话")
@@ -3791,6 +3889,24 @@ fn dispatch(
                     }
                 },
                 intents.snapshot().mouth_generation,
+                || {
+                    let file = if let Some(id) = &params.file_id {
+                        Some(
+                            state
+                                .audio_library
+                                .open_file(id)
+                                .map_err(|e| e.to_string())?,
+                        )
+                    } else if let Some(tag) = params.tag {
+                        state
+                            .audio_library
+                            .open_override(tag.as_str())
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        None
+                    };
+                    file.map(sound::prepare_file).transpose()
+                },
             ),
         );
     }
@@ -3937,6 +4053,48 @@ fn dispatch(
         // duck you are talking to, and an accepted-then-silent quack inverts the answer —
         // you hear nothing, conclude you are on the wrong duck, and go looking.
         proto::Call::RobotSound(p) => {
+            if p.hold.is_none() && (state.has_voice || state.audio_enabled) {
+                match state.audio_library.open_override(p.tag.as_str()) {
+                    Ok(Some(file)) => {
+                        let status = state.audio.request_prepared(
+                            &proto::AudioParams {
+                                op: proto::AudioOp::Play,
+                                tag: Some(p.tag),
+                                ..proto::AudioParams::default()
+                            },
+                            true,
+                            || {
+                                if state.speech.enabled() {
+                                    Some("请先关闭板载语音控制，再播放声音")
+                                } else if state.protection_latched.load(Ordering::Relaxed) {
+                                    Some("保护状态下禁止音频播放")
+                                } else {
+                                    None
+                                }
+                            },
+                            intents.snapshot().mouth_generation,
+                            || sound::prepare_file(file).map(Some),
+                        );
+                        let result = if status.accepted {
+                            proto::IntentResult::accepted()
+                        } else {
+                            proto::IntentResult::refused(
+                                status.reason.as_deref().unwrap_or("音频播放未接受"),
+                            )
+                        };
+                        return proto::Response::ok(Some(id), &result);
+                    }
+                    Err(error) => {
+                        return proto::Response::ok(
+                            Some(id),
+                            &proto::IntentResult::refused(&format!(
+                                "无法读取声音替换设置：{error}"
+                            )),
+                        );
+                    }
+                    Ok(None) => {}
+                }
+            }
             let result = if state.has_voice {
                 intents.request_sound(*p);
                 proto::IntentResult::accepted()
@@ -4217,6 +4375,51 @@ async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tof_obstacle_holds_forward_until_the_delay_has_elapsed_and_the_obstacle_clears() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let hold = ms(3000);
+        let mut stop = ObstacleStop::default();
+        assert!(!stop.update(None, start, hold));
+        assert!(stop.update(Some(true), start, hold));
+        assert!(stop.update(Some(false), start + ms(100), hold));
+        assert!(stop.update(None, start + ms(2999), hold));
+        assert!(!stop.update(None, start + hold, hold));
+
+        let start = start + ms(4000);
+        assert!(stop.update(Some(true), start, hold));
+        assert!(stop.update(None, start + hold, hold));
+        assert!(stop.update(Some(true), start + ms(3100), hold));
+        assert!(!stop.update(Some(false), start + ms(3200), hold));
+
+        // A fresh detection starts a new hold. A zero hold releases on the clear frame.
+        assert!(stop.update(Some(true), start + ms(4000), hold));
+        assert!(stop.update(Some(false), start + ms(4050), hold));
+        assert!(!stop.update(None, start + ms(7000), hold));
+        assert!(stop.update(Some(true), start + ms(8000), Duration::ZERO));
+        assert!(!stop.update(Some(false), start + ms(8100), Duration::ZERO));
+    }
+
+    #[test]
+    fn tof_obstacle_clamps_forward_request_and_residual_velocity() {
+        for (blocked, requested, smoothed, limited, expected_vx) in [
+            (true, 0.5, 0.2, true, 0.0),
+            (true, 0.5, -0.1, true, 0.0),
+            (true, 0.0, 0.2, true, 0.0),
+            (true, -0.5, 0.2, true, 0.0),
+            (true, -0.5, -0.2, false, -0.2),
+            (false, 0.5, 0.2, false, 0.2),
+        ] {
+            let mut twist = [smoothed, 0.3, -0.4];
+            assert_eq!(
+                stop_forward_at_obstacle(blocked, requested, &mut twist[0]),
+                limited
+            );
+            assert_eq!(twist, [expected_vx, 0.3, -0.4]);
+        }
+    }
 
     /// The limp-fall pose ramp: starts where the robot landed, ends at the standing pose,
     /// and reports itself finished rather than pinning at the end — the state machine reads
@@ -6397,6 +6600,7 @@ mod tests {
                 &proto::Call::RobotAudio(proto::AudioParams {
                     op: proto::AudioOp::Play,
                     tag: Some(proto::SoundTag::Greet),
+                    file_id: None,
                     mouth: true,
                 }),
             );
@@ -6451,6 +6655,111 @@ mod tests {
         assert!(!s.audio.busy());
         assert!(s.audio.take().is_none());
         assert!(io.last_joint_written.is_none());
+    }
+
+    #[test]
+    fn custom_audio_and_fixed_override_queue_prepared_files_without_mouth_commands() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.wav");
+        sounds::to_wav(&[0.2; 480], &source).unwrap();
+        let mut original = std::fs::read(&source).unwrap();
+        original[24..28].copy_from_slice(&24000u32.to_le_bytes());
+        original[28..32].copy_from_slice(&48000u32.to_le_bytes());
+        let mut s = state();
+        s.audio_enabled = true;
+        s.audio_library = sounds::audio_library::Library::new(dir.path().join("library"));
+        let item = s
+            .audio_library
+            .upload("custom.wav", &original, None, None)
+            .unwrap();
+        s.audio_library
+            .upload("greeting.wav", &original, None, Some("greet"))
+            .unwrap();
+        let intents = Intents::new();
+        for call in [
+            proto::Call::RobotAudio(proto::AudioParams {
+                op: proto::AudioOp::Play,
+                file_id: Some(item.id.clone()),
+                ..proto::AudioParams::default()
+            }),
+            proto::Call::RobotSound(proto::SoundParams {
+                tag: proto::SoundTag::Greet,
+                hold: None,
+            }),
+            proto::Call::RobotAudio(proto::AudioParams {
+                op: proto::AudioOp::Play,
+                tag: Some(proto::SoundTag::Greet),
+                mouth: true,
+                ..proto::AudioParams::default()
+            }),
+        ] {
+            let response = dispatch(&s, &intents, proto::Id::Number(1), &call);
+            assert_eq!(response.result.unwrap()["accepted"], true);
+            let (params, _, prepared) = s.audio.take().expect("accepted play must be queued");
+            let mut prepared = prepared.expect("replacement is prepared outside the IO tick");
+            let mut bytes = Vec::new();
+            prepared.file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, original);
+            assert_eq!(
+                intents.snapshot().mouth_generation,
+                0,
+                "sound RPC never writes robot.mouth"
+            );
+            assert_eq!(
+                params.mouth,
+                matches!(
+                    call,
+                    proto::Call::RobotAudio(proto::AudioParams { mouth: true, .. })
+                )
+            );
+            s.audio.publish(audio::Status::default());
+        }
+        let bad = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(2),
+            &proto::Call::RobotAudio(proto::AudioParams {
+                op: proto::AudioOp::Play,
+                file_id: Some("../../outside.wav".into()),
+                ..proto::AudioParams::default()
+            }),
+        );
+        assert_eq!(bad.result.unwrap()["accepted"], false);
+        assert!(s.audio.take().is_none());
+    }
+
+    #[test]
+    fn audio_disabled_reports_supported_api_but_refuses_file_playback() {
+        let mut s = state();
+        s.audio_enabled = false;
+        s.has_voice = false;
+        let intents = Intents::new();
+        let status = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotAudio(proto::AudioParams::default()),
+        )
+        .result
+        .unwrap();
+        assert_eq!(status["file_audio"], true);
+        assert_eq!(status["available"], false);
+        let refused = dispatch(
+            &s,
+            &intents,
+            proto::Id::Number(2),
+            &proto::Call::RobotAudio(proto::AudioParams {
+                op: proto::AudioOp::Play,
+                file_id: Some("custom-id".into()),
+                ..proto::AudioParams::default()
+            }),
+        )
+        .result
+        .unwrap();
+        assert_eq!(refused["accepted"], false);
+        assert!(refused["reason"].as_str().unwrap().contains("未启用"));
+        assert!(s.audio.take().is_none());
     }
 
     #[tokio::test]

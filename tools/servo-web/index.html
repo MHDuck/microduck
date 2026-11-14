@@ -19,7 +19,7 @@
   input[type=number], input[type=text], select { width:80px; background:#0c110f; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 7px; font:inherit; }
   select { width:auto; }
   .layout { display:grid; grid-template-columns:minmax(320px,1fr) minmax(340px,1.1fr); gap:12px; padding:12px 14px; }
-  @media (max-width:900px) { .layout { grid-template-columns:1fr; } }
+  @media (max-width:900px) { .layout { grid-template-columns:minmax(0,1fr); } }
   #viewWrap { position:sticky; top:52px; height:calc(100vh - 64px); min-height:360px; background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
   @media (max-width:900px) { #viewWrap { position:static; height:52vw; min-height:300px; } }
   #view { width:100%; height:100%; display:block; }
@@ -34,6 +34,10 @@
   .servo:first-of-type { border-top:0; }
   .servo .id { color:var(--acc); font-weight:600; }
   .servo .name { font-size:11px; color:var(--muted); grid-column:2/6; margin-top:-5px; display:flex; gap:10px; flex-wrap:wrap; }
+  .servo-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .servo-angle { display:contents; }
+  .servo-actions button, .servo-angle input[type=number] { padding:2px 6px; }
+  .servo-angle input[type=number] { width:65px; }
   .servo.off .id { color:var(--bad); }
   .track { position:relative; height:26px; }
   .track input[type=range] { width:100%; margin:0; position:absolute; top:4px; left:0; }
@@ -325,7 +329,7 @@
 
 <script>
 // 跟 server.py 的 VERSION 一起改。连上后比对，不一致说明浏览器拿的是旧页面
-const PAGE_VERSION = "0.19.1";
+const PAGE_VERSION = "0.19.2";
 const $ = id => document.getElementById(id);
 const v = id => Number($(id).value);
 let ws, names = {}, present = [], ids = [], lastDump = null, sendTimer = {}, lastSent = {};
@@ -597,10 +601,20 @@ function build() {
       <div class="val" id="p${id}">–</div>
       <input type="checkbox" class="tq" id="t${id}" title="扭矩" ${on ? '' : 'disabled'}>
       <button class="dir" id="d${id}" title="3D 显示方向取反">${(dirs[id] || 1) > 0 ? '+' : '−'}</button>
-      <div class="name"><span>${names[id] || ''}</span><span id="i${id}"></span><button onclick="zeroOne(${id})" ${on ? '' : 'disabled'} style="font-size:11px;padding:1px 6px">此电机当前位置归零</button></div>`;
+      <div class="name"><span>${names[id] || ''}</span><span id="i${id}"></span>
+        <div class="servo-actions">
+          <button onclick="zeroOne(${id})" ${on ? '' : 'disabled'}>此电机当前位置归零</button>
+          <fieldset class="servo-angle" id="aCtrl${id}" aria-label="ID ${id} 的角度调节" disabled>
+            <button onclick="setServoAngle(${id}, 45)">正转45度</button>
+            <button onclick="setServoAngle(${id}, -45)">反转45度</button>
+            <input type="number" id="a${id}" step="any" required placeholder="角度 °" aria-label="ID ${id} 的目标角度（度）">
+            <button onclick="setServoAngle(${id})">设置角度</button>
+          </fieldset>
+        </div>
+      </div>`;
     $(g).appendChild(d);
     const r = $('r' + id);
-    r.oninput = () => { goalPos[id] = +r.value; $('p' + id).textContent = r.value; if ($('live').checked) throttledGoal(id, +r.value); if (!$('t' + id).checked) hint(`ID ${id} 扭矩没开，舵机不会动。勾上右边的扭矩框，或把 3D 的"显示"切成「滑块目标」预览`); };
+    r.oninput = () => { previewSliderGoal(id, +r.value); if ($('live').checked) throttledGoal(id, +r.value); };
     r.onchange = () => sendGoal(id, +r.value);
     $('t' + id).onchange = e => send({ op: 'torque', id, on: e.target.checked ? 1 : 0 });
     $('d' + id).onclick = () => { const d = -(dirs[id] || 1); dirs[id] = d; $('d' + id).textContent = d > 0 ? '+' : '−'; send({ op: 'set_dir', id, dir: d }); };
@@ -608,16 +622,39 @@ function build() {
   $('other').style.display = other ? '' : 'none';
   fillIdSelects();
 }
+function previewSliderGoal(id, pos) {
+  goalPos[id] = pos;
+  $('p' + id).textContent = pos;
+  if (!$('t' + id).checked) hint(`ID ${id} 扭矩没开，舵机不会动。勾上右边的扭矩框，或把 3D 的"显示"切成「滑块目标」预览`);
+}
+function setServoAngle(id, delta) {
+  if (ws?.readyState !== WebSocket.OPEN) { hint('等待调试台重新连接'); return; }
+  if ($('aCtrl' + id).disabled) return;
+  const dir = dirs[id] || 1;
+  let pos;
+  if (delta === undefined) {
+    const input = $('a' + id);
+    if (!input.reportValidity()) return;
+    pos = Math.round(2048 + input.valueAsNumber * 4096 / 360 * dir);
+  } else {
+    pos = rawPos[id] + delta * 4096 / 360 * dir;
+  }
+  if (!(pos >= 0 && pos <= 4095)) { hint(`ID ${id} 的目标角度超出滑块范围`); return; }
+  $('r' + id).value = pos;
+  previewSliderGoal(id, pos);
+  sendGoal(id, pos);
+}
 function throttledGoal(id, pos) {
   const now = Date.now();
   if (!lastSent[id] || now - lastSent[id] > 50) { sendGoal(id, pos); }
   else { clearTimeout(sendTimer[id]); sendTimer[id] = setTimeout(() => sendGoal(id, pos), 60); }
 }
-function sendGoal(id, pos) { lastSent[id] = Date.now(); send({ op: 'goal', id, pos }); }
+function sendGoal(id, pos) { clearTimeout(sendTimer[id]); lastSent[id] = Date.now(); send({ op: 'goal', id, pos }); }
 
 function update(states, stats) {
   for (const [id, s] of Object.entries(states)) {
     const el = $('s' + id); if (!el) continue;
+    $('aCtrl' + id).disabled = !s || $('r' + id).disabled;
     if (!s) { $('i' + id).innerHTML = '<span class="bad">无应答</span>'; continue; }
     rawPos[id] = s.pos;
     const pos = Math.max(0, Math.min(4095, s.pos));

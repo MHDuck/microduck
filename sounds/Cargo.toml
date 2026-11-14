@@ -16,3 +16,6 @@ anyhow = "1"
 clap = { workspace = true, features = ["derive"] }
 hound.workspace = true
 sha2 = "0.11"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"

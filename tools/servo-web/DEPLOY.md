@@ -1,4 +1,4 @@
-# Radxa 板端部署（v0.19.1）
+# Radxa 板端部署（v0.19.2）
 
 工程源代码在当前仓库 `tools/servo-web`；运行包由此目录的 `package.py` 生成。
 不再使用父目录中旧的 `tools/servo-web` 或原先根目录 `dist` 中的部署包。
@@ -24,16 +24,16 @@ sudo systemctl status servo-web --no-pager -l
 ## 从电脑快速更新（Linux / WSL）
 
 ```bash
-bash scripts/web.sh radxa@192.168.3.122
+sh xh_push.sh --servo-web radxa@192.168.3.122
 ```
 
-仅打包、上传并校验本仓库的 servo-web，不编译 Rust、不重启板子。
+从仓库根目录运行。省略 SSH 地址时连接 `radxa@192.168.2.248`。脚本打包、上传并校验本仓库的 servo-web，不编译 Rust、不重启板子。
 已运行的调试台会短暂停止并重启；原本停止的调试台保持停止。
 更新后刷新浏览器。板端 `directions.json`、`poses/`、`calib/`、`data/` 和持久 IMU 标定保留。
 此快捷方式复用现有虚拟环境和服务；首次安装或依赖、服务配置有变化时使用：
 
 ```bash
-bash scripts/web.sh --install radxa@192.168.3.122
+sh xh_push.sh --servo-web --install radxa@192.168.3.122
 ```
 
 `--install` 使用国内 APT / pip 源重新运行安装流程，仍只恢复原本已运行的调试台。

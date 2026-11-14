@@ -182,7 +182,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `robot.joints` exposes mechanical limits and exclusive, expiring debug sessions.
 /// # v21 — one-shot audio with optional PCM-driven beak motion
 /// `robot.audio` queries playback, plays a bank tag, or stops it; old `robot.sound` is unchanged.
-pub const API_VERSION: u32 = 21;
+/// # v22 — uploaded audio and fixed-button voice replacements
+/// `robot.audio` accepts an opaque `file_id` instead of a tag; tag playback uses installed overrides.
+pub const API_VERSION: u32 = 22;
 
 /// The longest an update may legitimately go quiet, in seconds — the pre-install hook's ceiling.
 ///
@@ -1664,13 +1666,16 @@ pub enum AudioOp {
     Stop,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioParams {
     #[serde(default)]
     pub op: AudioOp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<SoundTag>,
+    /// Opaque custom-library ID; a client cannot supply a filesystem path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
     #[serde(default)]
     pub mouth: bool,
 }
@@ -4281,6 +4286,36 @@ mod tests {
             params: Some(serde_json::json!({ "wrong": "shape" })),
         };
         assert_eq!(malformed.as_call().unwrap_err().code, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn uploaded_audio_id_round_trips_without_changing_legacy_tag_requests() {
+        let custom = Call::parse(
+            method::ROBOT_AUDIO,
+            Some(&serde_json::json!({
+                "op": "play", "file_id": "custom-id", "mouth": true
+            })),
+        )
+        .unwrap();
+        assert_eq!(custom.params()["file_id"], "custom-id");
+        assert_eq!(custom.params()["mouth"], true);
+        let Call::RobotAudio(legacy) = Call::parse(
+            method::ROBOT_AUDIO,
+            Some(&serde_json::json!({
+                "op": "play", "tag": "greet"
+            })),
+        )
+        .unwrap() else {
+            panic!("audio request")
+        };
+        assert!(legacy.file_id.is_none());
+        assert_eq!(legacy.tag, Some(SoundTag::Greet));
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("file_id")
+                .is_none()
+        );
     }
 
     /// A `params` member this release does not know is refused, and named, for every method that

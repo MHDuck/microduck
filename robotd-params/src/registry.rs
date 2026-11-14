@@ -386,6 +386,37 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Bool,
         "Sing with nearby ducks — off means silent AND invisible on the air",
     ),
+    // ── [tof] ────────────────────────────────────────────────────────────────
+    feature(
+        "tof.stop_on_obstacle",
+        Kind::Bool,
+        "Prevent forward walking when ToF detects an obstacle ahead",
+    ),
+    entry(
+        "tof.obstacle_min_mm",
+        Kind::Integer,
+        "Nearest obstacle stop distance, inclusive, in millimetres",
+    ),
+    entry(
+        "tof.obstacle_max_mm",
+        Kind::Integer,
+        "Farthest obstacle stop distance, inclusive, in millimetres",
+    ),
+    entry(
+        "tof.obstacle_min_zones",
+        Kind::Integer,
+        "Minimum in-range zones in each 8×8 frame (1 to 64)",
+    ),
+    entry(
+        "tof.obstacle_confirm_ms",
+        Kind::Integer,
+        "Minimum duration of consecutive qualifying depth frames, in milliseconds",
+    ),
+    entry(
+        "tof.obstacle_hold_ms",
+        Kind::Integer,
+        "Minimum time to block forward walking after confirmation, in milliseconds",
+    ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
         "theremin.enabled",
@@ -652,6 +683,7 @@ mod tests {
                 "safety.limp_fall",
                 "detect.enabled",
                 "chorale.accept",
+                "tof.stop_on_obstacle",
                 "theremin.enabled",
                 "audio.enabled",
                 "audio.greet",

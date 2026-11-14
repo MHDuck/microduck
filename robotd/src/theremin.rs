@@ -30,6 +30,7 @@
 //! frames do. Short dropouts never reach here at all: `hand::Tracker` bridges those.
 
 use std::io::{BufRead, BufReader, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,12 +39,21 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use duck_ipc_proto as proto;
 use kinematics::hand::{self, Tracker};
+use kinematics::tof::{COLS, ROWS};
 
 /// How long a depth frame stays playable.
 ///
 /// Longer than the tracker's own hold, and doing a different job: the tracker bridges a
 /// sensor that fumbled a zone, this notices a sensor that has stopped talking at all.
 const FRAME_STALE: Duration = Duration::from_millis(500);
+
+const OBSTACLE_FRAME_STALE: Duration = Duration::from_millis(250);
+
+pub struct ObstacleConfig {
+    pub range_mm: RangeInclusive<i16>,
+    pub min_zones: usize,
+    pub confirm_time: Duration,
+}
 
 /// How fast the reader thread retries a depth socket that is not there. `tofd` may be
 /// restarting, or may not be running at all on a duck without the sensor — either way this is
@@ -55,13 +65,62 @@ const SUBSCRIBE_ID: u64 = 1;
 
 /// One depth frame, as the wire sent it.
 ///
-/// Kept raw — distances and status bytes, uninterpreted — because which statuses count is
-/// [`hand::Config`]'s decision and it is the decision this feature turned out to hinge on.
-/// Interpreting here would have buried it.
+/// Kept raw so the theremin and forward obstacle check can interpret statuses independently.
 struct Frame {
+    rows: u8,
+    cols: u8,
     distance_mm: Vec<i16>,
     status: Vec<u8>,
     at: Instant,
+    obstacle: Option<bool>,
+}
+
+impl Frame {
+    fn obstacle_candidate(&self, config: &ObstacleConfig) -> Option<bool> {
+        if usize::from(self.rows) != ROWS
+            || usize::from(self.cols) != COLS
+            || self.distance_mm.len() != ROWS * COLS
+            || self.status.len() != ROWS * COLS
+        {
+            return None;
+        }
+
+        let hits = self
+            .status
+            .iter()
+            .copied()
+            .zip(&self.distance_mm)
+            .filter(|(status, distance)| {
+                matches!(status, 5 | 9) && config.range_mm.contains(distance)
+            })
+            .count();
+        Some(hits >= config.min_zones)
+    }
+}
+
+#[derive(Default)]
+struct ObstacleRun {
+    // Sequence, receipt time, and first hit in the current run.
+    last_hit: Option<(u64, Instant, Instant)>,
+}
+
+impl ObstacleRun {
+    fn observe(&mut self, seq: u64, frame: &Frame, config: &ObstacleConfig) -> Option<bool> {
+        let candidate = frame.obstacle_candidate(config);
+        if candidate != Some(true) {
+            self.last_hit = None;
+            return candidate;
+        }
+        let start = self
+            .last_hit
+            .filter(|(last_seq, last_at, _)| {
+                last_seq.checked_add(1) == Some(seq)
+                    && frame.at.saturating_duration_since(*last_at) < OBSTACLE_FRAME_STALE
+            })
+            .map_or(frame.at, |(_, _, start)| start);
+        self.last_hit = Some((seq, frame.at, start));
+        (frame.at.saturating_duration_since(start) >= config.confirm_time).then_some(true)
+    }
 }
 
 /// What one tick of the theremin produced.
@@ -97,12 +156,12 @@ impl Theremin {
     /// The reader runs whether or not a theremin is ever asked for: it is one parked read on a
     /// socket, and connecting lazily would make picking the instrument up wait for a
     /// connection as well as for frames.
-    pub fn spawn(socket: PathBuf, config: hand::Config) -> Self {
+    pub fn spawn(socket: PathBuf, config: hand::Config, obstacle: Option<ObstacleConfig>) -> Self {
         let theremin = Self::new(config);
         let slot = theremin.latest.clone();
         let spawned = std::thread::Builder::new()
             .name("tof-reader".into())
-            .spawn(move || read_frames(&socket, &slot));
+            .spawn(move || read_frames(&socket, &slot, obstacle.as_ref()));
         if spawned.is_err() {
             tracing::warn!("cannot spawn the depth reader; no theremin");
         }
@@ -136,6 +195,15 @@ impl Theremin {
             .load()
             .as_ref()
             .is_some_and(|frame| frame.at.elapsed() < FRAME_STALE)
+    }
+
+    /// The obstacle verdict from the latest fresh frame.
+    pub fn front_obstacle(&self, now: Instant) -> Option<bool> {
+        let latest = self.latest.load();
+        latest
+            .as_ref()
+            .filter(|frame| now.saturating_duration_since(frame.at) < OBSTACLE_FRAME_STALE)?
+            .obstacle
     }
 
     /// Pick the instrument up, or put it down.
@@ -217,9 +285,9 @@ fn describe(status: &[u8], config: &hand::Config) -> String {
 }
 
 /// Park on `tofd`'s depth stream, forever, leaving the newest frame in `slot`.
-fn read_frames(socket: &Path, slot: &ArcSwapOption<Frame>) {
+fn read_frames(socket: &Path, slot: &ArcSwapOption<Frame>, config: Option<&ObstacleConfig>) {
     loop {
-        if let Err(why) = stream_frames(socket, slot) {
+        if let Err(why) = stream_frames(socket, slot, config) {
             tracing::debug!(why, "theremin: the depth stream ended");
         }
         // Nothing is playable without frames, and `tick` already treats a stale frame as
@@ -231,7 +299,11 @@ fn read_frames(socket: &Path, slot: &ArcSwapOption<Frame>) {
 }
 
 /// One connection, from its subscribe to whatever ended it.
-fn stream_frames(socket: &Path, slot: &ArcSwapOption<Frame>) -> Result<(), String> {
+fn stream_frames(
+    socket: &Path,
+    slot: &ArcSwapOption<Frame>,
+    config: Option<&ObstacleConfig>,
+) -> Result<(), String> {
     let stream = UnixStream::connect(socket).map_err(|e| format!("connect: {e}"))?;
     let mut writer = stream.try_clone().map_err(|e| format!("clone: {e}"))?;
     let request = proto::Request::call(proto::Id::Number(SUBSCRIBE_ID), &proto::Call::TofStream);
@@ -242,6 +314,7 @@ fn stream_frames(socket: &Path, slot: &ArcSwapOption<Frame>) -> Result<(), Strin
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    let mut obstacle = ObstacleRun::default();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -269,11 +342,16 @@ fn stream_frames(socket: &Path, slot: &ArcSwapOption<Frame>) -> Result<(), Strin
         else {
             continue;
         };
-        slot.store(Some(Arc::new(Frame {
+        let mut frame = Frame {
+            rows: wire.rows,
+            cols: wire.cols,
             distance_mm: wire.distance_mm,
             status: wire.status,
             at: Instant::now(),
-        })));
+            obstacle: None,
+        };
+        frame.obstacle = config.and_then(|config| obstacle.observe(wire.seq, &frame, config));
+        slot.store(Some(Arc::new(frame)));
     }
 }
 
@@ -300,10 +378,114 @@ mod tests {
     fn push(t: &Theremin, distance_m: f64, code: u8, zones: usize) {
         let (distance_mm, status) = frame(distance_m, code, zones);
         t.latest.store(Some(Arc::new(Frame {
+            rows: ROWS as u8,
+            cols: COLS as u8,
             distance_mm,
             status,
             at: Instant::now(),
+            obstacle: None,
         })));
+    }
+
+    #[test]
+    fn front_obstacle_counts_valid_zones_across_the_full_frame() {
+        let now = Instant::now();
+        let mut config = obstacle_config();
+        let mut frame = obstacle_frame(now, 0);
+        frame.distance_mm.fill(16383);
+        frame.status.fill(5);
+        assert_eq!(frame.obstacle_candidate(&config), Some(false));
+        frame.distance_mm[..9].fill(150);
+        assert_eq!(frame.obstacle_candidate(&config), Some(false));
+
+        let last_zone = ROWS * COLS - 1;
+        for (distance, status) in [(201, 5), (149, 5), (15, 5), (20, 9), (175, 4), (175, 255)] {
+            frame.distance_mm[last_zone] = distance;
+            frame.status[last_zone] = status;
+            assert_eq!(frame.obstacle_candidate(&config), Some(false));
+        }
+        frame.distance_mm[last_zone] = 200;
+        frame.status[last_zone] = 9;
+        assert_eq!(frame.obstacle_candidate(&config), Some(true));
+        config.min_zones = 11;
+        assert_eq!(frame.obstacle_candidate(&config), Some(false));
+    }
+
+    #[test]
+    fn front_obstacle_confirms_after_consecutive_frames_and_clears() {
+        let start = Instant::now();
+        let mut config = obstacle_config();
+        let mut frame = obstacle_frame(start, 5);
+        let mut run = ObstacleRun::default();
+        for seq in 0..=3 {
+            frame.at = start + Duration::from_millis(seq * 100);
+            // Two disjoint sets can alternate without interrupting the count.
+            frame.distance_mm.fill(20);
+            let start_zone = if seq % 2 == 0 { 0 } else { ROWS * COLS / 2 };
+            frame.distance_mm[start_zone..start_zone + config.min_zones].fill(175);
+            assert_eq!(
+                run.observe(seq, &frame, &config),
+                (seq == 3).then_some(true)
+            );
+        }
+
+        // A frame with only short noise ends the detection run.
+        frame.distance_mm.fill(20);
+        frame.at += Duration::from_millis(100);
+        assert_eq!(run.observe(4, &frame, &config), Some(false));
+        frame.distance_mm.fill(175);
+        for seq in 5..=7 {
+            frame.at += Duration::from_millis(100);
+            assert_eq!(run.observe(seq, &frame, &config), None);
+        }
+
+        // The run is long enough, but a missing frame breaks continuity.
+        frame.at += Duration::from_millis(200);
+        assert_eq!(run.observe(9, &frame, &config), None);
+        frame.at += OBSTACLE_FRAME_STALE;
+        assert_eq!(run.observe(10, &frame, &config), None);
+        config.confirm_time = Duration::from_millis(100);
+        frame.at += config.confirm_time;
+        assert_eq!(run.observe(11, &frame, &config), Some(true));
+    }
+
+    #[test]
+    fn front_obstacle_ignores_stale_or_malformed_frames() {
+        let t = theremin();
+        let now = Instant::now();
+        let mut frame = obstacle_frame(now, 5);
+        frame.obstacle = Some(true);
+        t.latest.store(Some(Arc::new(frame)));
+        assert_eq!(t.front_obstacle(now), Some(true));
+        assert_eq!(t.front_obstacle(now + OBSTACLE_FRAME_STALE), None);
+
+        let mut frame = obstacle_frame(now, 5);
+        frame.rows = 4;
+        assert_eq!(frame.obstacle_candidate(&obstacle_config()), None);
+
+        let mut frame = obstacle_frame(now, 5);
+        frame.status.pop();
+        assert_eq!(frame.obstacle_candidate(&obstacle_config()), None);
+    }
+
+    fn obstacle_config() -> ObstacleConfig {
+        let config = robotd_params::TofParams::default();
+        ObstacleConfig {
+            range_mm: config.obstacle_min_mm..=config.obstacle_max_mm,
+            min_zones: config.obstacle_min_zones,
+            confirm_time: Duration::from_millis(config.obstacle_confirm_ms),
+        }
+    }
+
+    fn obstacle_frame(now: Instant, status: u8) -> Frame {
+        Frame {
+            rows: ROWS as u8,
+            cols: COLS as u8,
+            distance_mm: vec![175; ROWS * COLS],
+            status: vec![status; ROWS * COLS],
+            at: now,
+            obstacle: None,
+        }
     }
 
     /// A theremin that was never picked up produces nothing at all — not silence, nothing:
@@ -421,9 +603,12 @@ mod tests {
 
         let (distance_mm, status) = frame(0.25, 5, 8);
         t.latest.store(Some(Arc::new(Frame {
+            rows: ROWS as u8,
+            cols: COLS as u8,
             distance_mm,
             status,
             at: Instant::now() - FRAME_STALE * 2,
+            obstacle: None,
         })));
         let note = t.tick(Instant::now()).expect("still up");
         assert_eq!(note.mouth, 0.0, "a dead sensor closes the beak");

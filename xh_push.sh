@@ -4,17 +4,26 @@ cd "$(dirname "$0")"
 
 board=radxa@192.168.2.248
 build=no
+servo_web=no
+install=no
 bin_dir=${XH_BIN_DIR:-target/native/aarch64-unknown-linux-gnu/release}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --build) build=yes ;;
+        --servo-web) servo_web=yes ;;
+        --install) install=yes ;;
         -h|--help)
             printf '%s\n' \
                 'Usage: sh xh_push.sh [--build] [user@host]' \
+                '       sh xh_push.sh --servo-web [--install] [[user@]host]' \
                 'Default: upload robotd, mediad, padd, policies/*.onnx, config and control/test scripts.' \
                 '--build: incrementally build all three daemons with Cargo offline before uploading.' \
+                '--servo-web: upload only servo-web. Default board: radxa@192.168.2.248.' \
+                '--install: with --servo-web, install or refresh its dependencies and service.' \
                 'Restarts robotd and previously running mediad/padd; stopped clients stay stopped.' \
+                'Temporarily unlocks immutable upload targets and restores their +i protection on exit.' \
+                'Installs the mediad audio-library StateDirectory drop-in and reloads systemd.' \
                 'XH_BIN_DIR overrides target/native/aarch64-unknown-linux-gnu/release.'
             exit 0
             ;;
@@ -23,6 +32,20 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$servo_web" = yes ]; then
+    if [ "$build" = yes ]; then
+        echo '--servo-web and --build cannot be combined.' >&2
+        exit 2
+    fi
+    set -- "$board"
+    if [ "$install" = yes ]; then set -- --install "$@"; fi
+    exec bash scripts/web.sh "$@"
+fi
+if [ "$install" = yes ]; then
+    echo '--install requires --servo-web.' >&2
+    exit 2
+fi
 
 if [ "$build" = yes ]; then
     bash build.sh --offline
@@ -36,6 +59,7 @@ for daemon in robotd mediad padd; do
     }
 done
 [ -f deploy/robotd.toml ] || { echo 'Missing deploy/robotd.toml' >&2; exit 1; }
+[ -f mediad/systemd/60-duck-audio.conf ] || { echo 'Missing mediad/systemd/60-duck-audio.conf' >&2; exit 1; }
 for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py capture-stand-calibration.py; do
     [ -f "scripts/$script" ] || { echo "Missing scripts/$script" >&2; exit 1; }
 done
@@ -56,6 +80,7 @@ esac
 incoming=".cache/xh-push/upload-$(date +%Y%m%d-%H%M%S)-$$"
 ssh "$board" "mkdir -p .cache/xh-push && mkdir '$incoming'"
 scp "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" deploy/robotd.toml \
+    mediad/systemd/60-duck-audio.conf \
     scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
     scripts/standup-test.py scripts/capture-stand-calibration.py \
     "$@" "$destination:$incoming/"
@@ -69,6 +94,68 @@ release=$(readlink -e /opt/robot/daemon/current)
 
 echo "==> sudo authentication required to install and restart services"
 sudo -v
+audio_dropin_dir=/etc/systemd/system/mediad.service.d
+audio_dropin="$audio_dropin_dir/60-duck-audio.conf"
+for directory in "$audio_dropin_dir" /var/lib/duck-audio; do
+    if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
+        echo "Refusing invalid audio-library deployment directory: $directory" >&2
+        exit 1
+    fi
+done
+# Direct Update protects individual files in the resolved release, not the boot config.
+set -- /etc/robot/robotd.toml "$audio_dropin"
+for daemon in robotd mediad padd; do
+    set -- "$@" "$release/bin/$daemon"
+done
+for model in "$incoming"/*.onnx; do
+    set -- "$@" "$release/policies/${model##*/}"
+done
+for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py capture-stand-calibration.py; do
+    set -- "$@" "$release/scripts/$script"
+done
+protected_targets=""
+newline="
+"
+for target do
+    case "$target" in *"$newline"*) echo "Unsupported newline in upload target" >&2; exit 1 ;; esac
+    if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+        echo "Refusing non-regular upload target: $target" >&2
+        exit 1
+    fi
+    if [ -f "$target" ]; then
+        attrs=$(sudo lsattr -d "$target")
+        case "${attrs%% *}" in
+            *i*) protected_targets="${protected_targets}${target}${newline}" ;;
+        esac
+    fi
+done
+restore_file_locks() {
+    status=$?
+    trap - 0 HUP INT TERM
+    while IFS= read -r target; do
+        [ -n "$target" ] || continue
+        echo "==> restoring immutable protection: $target"
+        if ! sudo chattr +i "$target"; then
+            echo "Failed to restore +i on $target; restore it manually before leaving the board" >&2
+            status=1
+        fi
+    done <<EOF
+$protected_targets
+EOF
+    exit "$status"
+}
+# Register before unlocking so errors and catchable interruptions restore protection too.
+trap restore_file_locks 0
+trap "exit 129" HUP
+trap "exit 130" INT
+trap "exit 143" TERM
+while IFS= read -r target; do
+    [ -n "$target" ] || continue
+    echo "==> temporarily unlocking: $target"
+    sudo chattr -i "$target"
+done <<EOF
+$protected_targets
+EOF
 for daemon in robotd mediad padd; do
     sudo install -m 755 "$incoming/$daemon" "$release/bin/$daemon.xh-new"
 done
@@ -77,6 +164,8 @@ for model in "$incoming"/*.onnx; do
     sudo install -m 644 "$model" "$release/policies/$name.xh-new"
 done
 sudo install -m 644 "$incoming/robotd.toml" /etc/robot/robotd.toml.xh-new
+echo "==> installing mediad audio-library write permissions"
+sudo install -D -m 644 "$incoming/60-duck-audio.conf" "$audio_dropin.xh-new"
 sudo install -D -m 644 "$incoming/keyboard-control.py" "$release/scripts/keyboard-control.py.xh-new"
 sudo install -D -m 755 "$incoming/duck-voice.py" "$release/scripts/duck-voice.py.xh-new"
 sudo install -D -m 755 "$incoming/camera-detect-test.py" "$release/scripts/camera-detect-test.py.xh-new"
@@ -104,6 +193,7 @@ for model in "$incoming"/*.onnx; do
     sudo mv -f "$release/policies/$name.xh-new" "$release/policies/$name"
 done
 sudo mv -f /etc/robot/robotd.toml.xh-new /etc/robot/robotd.toml
+sudo mv -f "$audio_dropin.xh-new" "$audio_dropin"
 sudo mv -f "$release/scripts/keyboard-control.py.xh-new" "$release/scripts/keyboard-control.py"
 sudo mv -f "$release/scripts/duck-voice.py.xh-new" "$release/scripts/duck-voice.py"
 sudo mv -f "$release/scripts/camera-detect-test.py.xh-new" "$release/scripts/camera-detect-test.py"
@@ -113,6 +203,8 @@ if systemctl is-active --quiet servo-web.service; then
     echo "==> stopping servo-web so robotd can own the servo bus"
     sudo systemctl stop servo-web.service
 fi
+sudo systemctl daemon-reload
+echo "==> audio-library configuration loaded; mediad will manage /var/lib/duck-audio on startup"
 sudo systemctl start robotd
 systemctl is-active --quiet robotd
 for daemon in $restart_clients; do

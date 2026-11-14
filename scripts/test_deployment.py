@@ -303,6 +303,7 @@ main "$@"
             self.write(binaries / name, f"new {name}")
         self.env["XH_BIN_DIR"] = str(binaries)
         self.write(self.root / "deploy/robotd.toml", "new config")
+        self.write(self.root / "mediad/systemd/60-duck-audio.conf", (ROOT / "mediad/systemd/60-duck-audio.conf").read_text())
         self.write(self.root / "policies/walk.onnx", "model")
         for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py", "capture-stand-calibration.py"):
             self.write(self.root / "scripts" / name, f"new {name}")
@@ -315,6 +316,18 @@ main "$@"
             self.write(release / "bin" / name, f"old {name}")
         self.write(release / "policies/walk.onnx", "old model")
         self.write(board_root / "etc/robot/robotd.toml", "old config")
+        self.write(board_root / "boot/armbianEnv.txt", "overlays=fixture\n")
+        self.write(release / "deploy/robotd.toml", "protected template outside this upload")
+        self.write(release / "speech/models/voice.onnx", "protected speech outside this upload")
+        self.protected_push_targets = [str(board_root / "etc/robot/robotd.toml"),
+                                       str(release / "bin/robotd"), str(release / "policies/walk.onnx")]
+        self.push_initial_attrs = {path: True for path in self.protected_push_targets}
+        self.push_initial_attrs.update({str(board_root / "boot/armbianEnv.txt"): True,
+                                        str(release / "deploy/robotd.toml"): True,
+                                        str(release / "speech/models/voice.onnx"): True,
+                                        str(release / "bin/mediad"): False, str(release / "bin/padd"): False})
+        attrs = self.write(board_root / "file-attrs.json", json.dumps(self.push_initial_attrs))
+        self.env["FILE_ATTRS"] = str(attrs)
         (release.parent.parent / "current").symlink_to("releases/old")
         states = self.write(board_root / "states.json", json.dumps({"robotd": True, "mediad": True, "padd": True}))
         self.env["SERVICE_STATES"] = str(states)
@@ -323,24 +336,64 @@ cmd = sys.argv[-1]
 root = pathlib.Path(os.environ['BOARD_ROOT'])
 if 'sha256sum robotd mediad padd' in cmd and os.environ.get('CORRUPT_BINARY'):
     (root / 'opt/robot/daemon/current/bin' / os.environ['CORRUPT_BINARY']).write_text('corrupt')
-for prefix in ('/opt/robot', '/etc/robot'):
+for prefix in ('/opt/robot', '/etc/robot', '/boot/armbianEnv.txt', '/etc/systemd/system', '/var/lib/duck-audio'):
     cmd = cmd.replace(prefix, str(root / prefix.lstrip('/')))
 env = dict(os.environ, HOME=os.environ['REMOTE'])
-sys.exit(subprocess.run(['sh', '-c', cmd], cwd=env['HOME'], env=env).returncode)
+sys.exit(subprocess.run(['sh', '-c', 'PUSH_SHELL_PID=$$; export PUSH_SHELL_PID; ' + cmd], cwd=env['HOME'], env=env).returncode)
 """)
         self.fake("scp", """
 target = pathlib.Path(os.environ['REMOTE']) / sys.argv[-1].rsplit(':', 1)[1]
 for source in sys.argv[1:-1]: shutil.copy(source, target)
 """)
         self.fake("sudo", "if sys.argv[1] != '-v': sys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+        self.fake("lsattr", """
+assert sys.argv[1] == '-d'
+path = pathlib.Path(sys.argv[2])
+assert path.is_file() and path.is_relative_to(pathlib.Path(os.environ['BOARD_ROOT']))
+if os.environ.get('FAIL_LSATTR'): sys.exit(7)
+attrs = json.loads(pathlib.Path(os.environ['FILE_ATTRS']).read_text())
+print(('----i---------e-------' if attrs.get(str(path), False) else '--------------e-------') + ' ' + str(path))
+""")
+        self.fake("chattr", """
+root = pathlib.Path(os.environ['BOARD_ROOT'])
+assert sys.argv[1] in ('-i', '+i')
+target = pathlib.Path(sys.argv[2])
+assert target.is_file() and target.is_relative_to(root)
+if (os.environ.get('FAIL_CHATTR') == sys.argv[1]
+        and (not os.environ.get('FAIL_CHATTR_TARGET') or str(target).endswith(os.environ['FAIL_CHATTR_TARGET']))): sys.exit(7)
+path = pathlib.Path(os.environ['FILE_ATTRS'])
+attrs = json.loads(path.read_text())
+attrs[str(target)] = sys.argv[1] == '+i'
+path.write_text(json.dumps(attrs))
+""")
+        self.fake("mv", """
+target = pathlib.Path(sys.argv[-1])
+assert target.is_relative_to(pathlib.Path(os.environ['BOARD_ROOT']))
+attrs = json.loads(pathlib.Path(os.environ['FILE_ATTRS']).read_text())
+if attrs.get(str(target), False): sys.exit('Operation not permitted: immutable target ' + str(target))
+sys.exit(subprocess.run(['/usr/bin/mv', *sys.argv[1:]]).returncode)
+""")
         self.fake("systemctl", """
 path = pathlib.Path(os.environ['SERVICE_STATES'])
 states = json.loads(path.read_text())
 action = sys.argv[1]
 if action == 'is-active': sys.exit(0 if states.get(sys.argv[-1], False) else 3)
+if action == 'daemon-reload':
+    root = pathlib.Path(os.environ['BOARD_ROOT'])
+    dropin = root / 'etc/systemd/system/mediad.service.d/60-duck-audio.conf'
+    assert dropin.read_text() == '[Service]\\nStateDirectory=duck-audio\\nStateDirectoryMode=0750\\n'
+    (root / 'systemd-reloaded').write_text('yes')
+    sys.exit(0)
 if action not in ('stop', 'start'): sys.exit('unexpected systemctl operation')
+if action == 'start' and os.environ.get('INTERRUPT_PUSH'):
+    import signal
+    os.kill(int(os.environ['PUSH_SHELL_PID']), signal.SIGTERM)
+    sys.exit(0)
 for service in sys.argv[2:]:
     if action == 'start' and service == os.environ.get('FAIL_SERVICE'): sys.exit(1)
+    if action == 'start' and service == 'mediad':
+        root = pathlib.Path(os.environ['BOARD_ROOT'])
+        assert (root / 'systemd-reloaded').is_file(), 'service started before daemon-reload'
     states[service] = action == 'start'
 path.write_text(json.dumps(states))
 """)
@@ -359,6 +412,22 @@ path.write_text(json.dumps(states))
             self.assertIn(str(binaries / name), scp)
         transitions = [call[1:] for call in calls if call[0] == "systemctl" and call[1] in ("start", "stop")]
         self.assertEqual(transitions, [["stop", "padd", "mediad", "robotd"], ["start", "robotd"], ["start", "mediad"], ["start", "padd"]])
+        self.assertEqual([call[1:] for call in calls if call[0] == "chattr"],
+                         [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
+        unlock = next(i for i, call in enumerate(calls) if call[:2] == ["chattr", "-i"])
+        install = next(i for i, call in enumerate(calls) if call[:2] == ["sudo", "install"])
+        relock = next(i for i, call in enumerate(calls) if call[:2] == ["chattr", "+i"])
+        self.assertLess(unlock, install)
+        self.assertGreater(relock, max(i for i, call in enumerate(calls) if call[:2] == ["systemctl", "start"]))
+        root = Path(self.env["BOARD_ROOT"])
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+        self.assertEqual((root / "boot/armbianEnv.txt").read_text(), "overlays=fixture\n")
+        self.assertEqual((release / "deploy/robotd.toml").read_text(), "protected template outside this upload")
+        self.assertEqual((release / "speech/models/voice.onnx").read_text(), "protected speech outside this upload")
+        dropin = root / "etc/systemd/system/mediad.service.d/60-duck-audio.conf"
+        self.assertEqual(dropin.read_bytes(), (ROOT / "mediad/systemd/60-duck-audio.conf").read_bytes())
+        reload_at = calls.index(["systemctl", "daemon-reload"])
+        self.assertLess(reload_at, calls.index(["systemctl", "start", "mediad"]))
 
     def test_push_keeps_stopped_clients_stopped(self):
         script, _, release, states = self.push_fixture()
@@ -390,6 +459,101 @@ path.write_text(json.dumps(states))
         result = self.run_script(script, "radxa@board", success=False)
         self.assertNotIn("==> verified:", result.stdout)
         self.assertNotIn(["systemctl", "start", "padd"], self.calls())
+        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
+                         [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_push_unlock_failure_stops_before_install_or_service_changes(self):
+        script, _, _, _ = self.push_fixture()
+        self.env["FAIL_CHATTR"] = "-i"
+        self.env["FAIL_CHATTR_TARGET"] = "/bin/robotd"
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertEqual(result.returncode, 7)
+        self.assertFalse(any(call[:2] == ["sudo", "install"] or call[0] == "systemctl" for call in self.calls()))
+        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
+                         [["-i", target] for target in self.protected_push_targets[:2]]
+                         + [["+i", target] for target in self.protected_push_targets])
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_push_relock_failure_is_reported_as_failure(self):
+        script, _, _, _ = self.push_fixture()
+        self.env["FAIL_CHATTR"] = "+i"
+        self.env["FAIL_CHATTR_TARGET"] = "/etc/robot/robotd.toml"
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("Failed to restore +i", result.stderr)
+        self.assertNotIn("==> verified:", result.stdout)
+        attrs = json.loads(Path(self.env["FILE_ATTRS"]).read_text())
+        self.assertFalse(attrs[self.protected_push_targets[0]])
+        self.assertTrue(all(attrs[target] for target in self.protected_push_targets[1:]))
+
+    def test_push_termination_restores_file_locks(self):
+        script, _, _, _ = self.push_fixture()
+        self.env["INTERRUPT_PUSH"] = "1"
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertEqual(result.returncode, 143)
+        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
+                         [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_push_unprotected_and_new_files_stay_writable(self):
+        script, _, release, _ = self.push_fixture()
+        self.write(self.root / "policies/new.onnx", "new model")
+        attrs = {path: False for path in self.push_initial_attrs}
+        Path(self.env["FILE_ATTRS"]).write_text(json.dumps(attrs))
+        self.run_script(script, "radxa@board")
+        self.assertFalse(any(call[0] == "chattr" for call in self.calls()))
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
+        self.assertEqual((release / "policies/new.onnx").read_text(), "new model")
+
+    def test_push_protected_script_and_model_with_spaces_are_relocked(self):
+        script, _, release, _ = self.push_fixture()
+        model_name = "dance happy.onnx"
+        self.write(self.root / "policies" / model_name, "new dance")
+        self.write(release / "policies" / model_name, "old dance")
+        self.write(release / "scripts/keyboard-control.py", "old script")
+        attrs = dict(self.push_initial_attrs)
+        for target in (release / "policies" / model_name, release / "scripts/keyboard-control.py"):
+            attrs[str(target)] = True
+        Path(self.env["FILE_ATTRS"]).write_text(json.dumps(attrs))
+        self.run_script(script, "radxa@board")
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
+        self.assertEqual((release / "policies" / model_name).read_text(), "new dance")
+        self.assertEqual((release / "scripts/keyboard-control.py").read_text(), "new keyboard-control.py")
+
+    def test_push_attribute_read_failure_stops_before_any_write_or_unlock(self):
+        script, _, _, _ = self.push_fixture()
+        self.env["FAIL_LSATTR"] = "1"
+        self.run_script(script, "radxa@board", success=False)
+        self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") or call[:2] == ["sudo", "install"] for call in self.calls()))
+
+    def test_push_refuses_symlink_target_without_unlocking_its_destination(self):
+        script, _, release, _ = self.push_fixture()
+        path = release / "bin/robotd"
+        path.unlink()
+        path.symlink_to(release / "bin/padd")
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("Refusing non-regular upload target", result.stderr)
+        self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") for call in self.calls()))
+
+    def test_push_refuses_symlinked_audio_directory_before_installing(self):
+        script, _, _, _ = self.push_fixture()
+        root = Path(self.env["BOARD_ROOT"])
+        directory = root / "var/lib/duck-audio"
+        directory.parent.mkdir(parents=True)
+        directory.symlink_to(root / "etc/robot", target_is_directory=True)
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("invalid audio-library deployment directory", result.stderr)
+        self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") for call in self.calls()))
+
+    def test_push_updates_and_relocks_protected_audio_dropin(self):
+        script, _, _, _ = self.push_fixture()
+        path = Path(self.env["BOARD_ROOT"]) / "etc/systemd/system/mediad.service.d/60-duck-audio.conf"
+        self.write(path, "[Service]\n# old\n")
+        attrs = {**self.push_initial_attrs, str(path): True}
+        Path(self.env["FILE_ATTRS"]).write_text(json.dumps(attrs))
+        self.run_script(script, "radxa@board")
+        self.assertEqual(path.read_bytes(), (ROOT / "mediad/systemd/60-duck-audio.conf").read_bytes())
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
 
     def test_build_defaults_to_three_daemons_and_sets_sysroot(self):
         script = self.write(self.root / "build.sh", (ROOT / "build.sh").read_text())
@@ -661,6 +825,24 @@ else: sys.exit('unexpected systemctl call')
                 self.assertFalse(Path(str(self.log) + ".steps").exists())
                 self.assertFalse(list(self.remote.glob(".servo-web-update-*")))
                 self.assertTrue(next(call for call in self.calls() if call[0] == "scp")[-1].startswith("radxa@[2001:db8::1]:"))
+
+    def test_push_servo_web_mode_uploads_only_servo_web(self):
+        _, app = self.web_fixture()
+        script = self.write(self.root / "xh_push.sh", (ROOT / "xh_push.sh").read_text())
+        for args, host in (((), "radxa@192.168.2.248"), (("--install", "radxa@board"), "radxa@board")):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                self.run_script(script, "--servo-web", *args)
+                self.assertEqual((app / "server.py").read_text(), "updated server")
+                scp = next(call[1:] for call in self.calls() if call[0] == "scp")
+                while scp[0] == "-o":
+                    scp = scp[2:]
+                self.assertEqual([Path(source).name for source in scp[:-1]],
+                                 ["servo-web-board.tar.gz", "servo-web-board.tar.gz.sha256"])
+                self.assertTrue(scp[-1].startswith(f"{host}:"))
+                self.assertTrue(all(call[-1] == "servo-web.service"
+                                    for call in self.calls() if call[0] == "systemctl" and call[1] != "show"))
+        self.assertIn("install /dev/ttyS4 --install-only", Path(str(self.log) + ".steps").read_text())
 
     def test_web_bad_checksum_does_not_stop_or_overwrite(self):
         script, app = self.web_fixture()

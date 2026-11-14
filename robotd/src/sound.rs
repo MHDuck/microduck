@@ -28,6 +28,7 @@
 //! bounded, because a wedged PCM must not be able to hold up the power-off.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use sounds::{Personality, Stream};
 
-use crate::audio::{Envelope, Status};
+use crate::audio::{Envelope, Prepared, Status};
 use crate::intents::WheeeHold;
 
 /// How long the blocking goodbye peck may hold up the power-off. The longest bank sound is
@@ -103,6 +104,8 @@ enum Ride {
     /// The chorale holds the PCM: a writer thread is rendering one part of a score at whatever
     /// position the loop last published.
     Singing,
+    /// A short obstacle alarm has priority over automatic sounds and held triggers.
+    ObstacleAlarm,
 }
 
 /// The theremin's parameters, as the control loop hands them to the writer thread.
@@ -308,7 +311,7 @@ impl Sound {
         // The blocking goodbye peck is the exception, and the only one: it is the last
         // sound this process makes, so it takes the PCM off whatever holds it.
         if self.ride != Ride::Off && !blocking {
-            tracing::debug!(tag, "sound skipped: the wheee ride has the PCM");
+            tracing::debug!(tag, "sound skipped: the PCM is busy");
             return;
         }
         self.stop_child();
@@ -325,15 +328,38 @@ impl Sound {
         self.start_file(tag, &wav, blocking, None);
     }
 
+    pub fn play_obstacle_alarm(&mut self) {
+        if self.ride == Ride::ObstacleAlarm {
+            return;
+        }
+        let Some(wav) = self.pick("alarm") else {
+            return;
+        };
+        self.stop_child();
+        self.start_file("alarm", &wav, false, None);
+        if self.child.is_some() {
+            self.ride = Ride::ObstacleAlarm;
+        }
+    }
+
     fn start_file(&mut self, tag: &str, wav: &Path, blocking: bool, envelope: Option<Envelope>) {
-        self.playback_error = None;
-        let child = Command::new("aplay")
+        let mut command = Command::new("aplay");
+        command
             .args(["-q", "-D", &self.device])
             .arg(wav)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+            .stdin(Stdio::null());
+        self.start_player(tag, command, blocking, envelope);
+    }
+
+    fn start_player(
+        &mut self,
+        tag: &str,
+        mut command: Command,
+        blocking: bool,
+        envelope: Option<Envelope>,
+    ) {
+        self.playback_error = None;
+        let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         match child {
             Ok(mut c) if blocking => wait_bounded(&mut c, BLOCKING_PLAY_MAX),
             Ok(c) => {
@@ -373,6 +399,23 @@ impl Sound {
             .get(&wav)
             .map_or(Duration::from_secs(120), Envelope::duration);
         self.start_file(tag, &wav, false, envelope);
+        if self.child.is_some() {
+            self.app_deadline = Some(Instant::now() + duration + Duration::from_secs(2));
+        }
+        if self.envelope.is_some() {
+            self.mouth_owner = Some(generation);
+            self.close_pending = false;
+        }
+    }
+
+    pub fn play_prepared(&mut self, label: &str, prepared: Prepared, mouth: bool, generation: u64) {
+        self.stop_child();
+        let duration = prepared.envelope.duration();
+        let mut command = Command::new("aplay");
+        command
+            .args(["-q", "-D", &self.device])
+            .stdin(Stdio::from(prepared.file));
+        self.start_player(label, command, false, mouth.then_some(prepared.envelope));
         if self.child.is_some() {
             self.app_deadline = Some(Instant::now() + duration + Duration::from_secs(2));
         }
@@ -473,6 +516,9 @@ impl Sound {
     /// in hand is left playing rather than restarted, because restarting it would drop the
     /// note the player is in the middle of.
     pub fn theremin_start(&mut self) -> bool {
+        if self.ride == Ride::ObstacleAlarm {
+            return false;
+        }
         if self.ride == Ride::Theremin && self.live.is_some() {
             return true;
         }
@@ -590,6 +636,9 @@ impl Sound {
         score: &sounds::chorale::Score,
         part: sounds::chorale::Part,
     ) -> bool {
+        if self.ride == Ride::ObstacleAlarm {
+            return false;
+        }
         if self.ride == Ride::Singing
             && self.singing.as_ref() == Some(&(score.name.clone(), part))
             && self.live.is_some()
@@ -827,7 +876,10 @@ impl Sound {
         // the pad), and a ride restarting under a theremin would be an instrument that
         // stops whenever the player touches anything. The instrument keeps the PCM until
         // the loop takes it away; the trigger is simply inaudible while it does.
-        if matches!(self.ride, Ride::Theremin | Ride::Singing) {
+        if matches!(
+            self.ride,
+            Ride::Theremin | Ride::Singing | Ride::ObstacleAlarm
+        ) {
             return;
         }
         match hold {
@@ -1006,6 +1058,31 @@ fn read_wav_pcm(path: &Path) -> Option<(u32, Vec<u8>)> {
         return None;
     }
     let b = std::fs::read(path).ok()?;
+    parse_wav_pcm(&b)
+}
+
+/// Only called by the RPC side; no file reads or envelope calculation reach the IO tick.
+pub fn prepare_file(mut file: std::fs::File) -> Result<Prepared, String> {
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("无法读取自定义音频：{e}"))?;
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err("自定义音频超过8MiB限制".into());
+    }
+    let (rate, pcm) = parse_wav_pcm(&bytes)
+        .ok_or_else(|| "自定义音频必须是有效的单声道16位PCM WAV".to_string())?;
+    let envelope = Envelope::from_pcm(rate, &pcm);
+    if envelope.duration() > Duration::from_secs(120) {
+        return Err("自定义音频不能超过120秒".into());
+    }
+    file.rewind()
+        .map_err(|e| format!("无法准备音频播放：{e}"))?;
+    Ok(Prepared { file, envelope })
+}
+
+fn parse_wav_pcm(b: &[u8]) -> Option<(u32, Vec<u8>)> {
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return None;
     }
@@ -1212,5 +1289,24 @@ mod tests {
         }
         std::fs::write(&path, &original[..original.len() - 1]).unwrap();
         assert!(read_wav_pcm(&path).is_none());
+    }
+
+    #[test]
+    fn prepared_wav_is_measured_and_rewound_before_it_reaches_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sound.wav");
+        sounds::to_wav(&[0.4; 4800], &path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut prepared = prepare_file(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(prepared.envelope.duration(), Duration::from_millis(100));
+        assert!(prepared.envelope.at(Duration::ZERO) > 0.5);
+        let mut replay = Vec::new();
+        prepared.file.read_to_end(&mut replay).unwrap();
+        assert_eq!(
+            replay, original,
+            "aplay receives the RIFF header, not an EOF cursor"
+        );
+        std::fs::write(&path, b"invalid wav").unwrap();
+        assert!(prepare_file(std::fs::File::open(&path).unwrap()).is_err());
     }
 }

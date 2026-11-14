@@ -1,16 +1,39 @@
 #!/usr/bin/python3
 """Keep robotd.toml with the active OTA release, including rollback to legacy releases."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 
 CONFIG = Path('/etc/robot/robotd.toml')
 CURRENT = Path('/opt/robot/daemon/current')
 STATE = Path('/var/lib/robot/robotd-config/state.json')
+
+
+def is_immutable(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f'Refusing non-regular configuration file: {path}')
+    if not path.exists():
+        return False
+    result = subprocess.run(['lsattr', '-d', '--', str(path)],
+                            check=True, capture_output=True, text=True)
+    return 'i' in result.stdout.split()[0]
+
+
+@contextmanager
+def writable_config(path, restore_protection):
+    if is_immutable(path):
+        subprocess.run(['chattr', '-i', '--', str(path)], check=True)
+    try:
+        yield
+    finally:
+        if restore_protection and path.exists():
+            subprocess.run(['chattr', '+i', '--', str(path)], check=True)
 
 
 def atomic_write(path, data, mode):
@@ -56,7 +79,14 @@ def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False)
                 previous = str(current.resolve()) if current.exists() else ''
                 original = snapshot(config)
                 save({'active': previous, 'pending': None,
+                      'immutable': is_immutable(config),
                       'configs': {'': original, previous: original}})
+            else:
+                state = json.loads(state_path.read_text(encoding='utf-8'))
+                # Keep the recorded protection if a previous attempt lost power after unlocking.
+                if state['pending'] is None:
+                    state['immutable'] = is_immutable(config)
+                    save(state)
             return
 
         state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -72,17 +102,19 @@ def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False)
             state['configs'][target] = candidate
         if state['pending'] is None:
             state['configs'][state['active']] = snapshot(config)
+            state['immutable'] = is_immutable(config)
         # Persist the old config before replacing it. A retry or rollback after power loss
         # must never mistake the partially applied new config for the old version's backup.
         state['pending'] = target
         save(state)
         candidate = state['configs'][target]
         config.parent.mkdir(parents=True, exist_ok=True)
-        if candidate is None:
-            config.unlink(missing_ok=True)
-            sync_directory(config.parent)
-        else:
-            atomic_write(config, candidate['text'].encode('utf-8'), candidate['mode'])
+        with writable_config(config, state.get('immutable', False)):
+            if candidate is None:
+                config.unlink(missing_ok=True)
+                sync_directory(config.parent)
+            else:
+                atomic_write(config, candidate['text'].encode('utf-8'), candidate['mode'])
         state['active'] = target
         state['pending'] = None
         save(state)

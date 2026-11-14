@@ -154,12 +154,12 @@ enabled = true
 gain = 5
 mode = "walk"
 walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
-stand = "/opt/robot/daemon/current/policies/standup_v2.5.onnx"
+stand = "/opt/robot/daemon/current/policies/standup_v2.8.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v2.13.onnx"
-ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v2.14.onnx"
+ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
 kick_left = "none"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
-roulade = "/opt/robot/daemon/current/policies/roulade_v2.4.onnx"
+roulade = "/opt/robot/daemon/current/policies/roulade_v3.2.onnx"
 # Policy files. Unset means the mode's default inside the release directory, so an ordinary
 # update carries the policies alongside the binaries that were trained against them. Point
 # one at your own .onnx to try a build without cutting a release — the loop anyone
@@ -220,7 +220,7 @@ ground_pick_mouth_close_s = 2.5
 # Holding X chains rolls of this length; the roll in flight always completes. The scale
 # and gain multiplier apply while a roll runs — 1.0 means full walking values, which is
 # what the roll is trained against.
-roulade_duration = 3.0
+roulade_duration = 5.0
 # roulade_action_scale = 1.0
 # roulade_gain_ratio = 1.0
 
@@ -347,6 +347,20 @@ device = "plughw:CARD=microducki2s3,DEV=0"
 # pet_model = ".../current/models/pet_detect.onnx"
 # pet_enter_threshold = 0.95
 # pet_exit_threshold = 0.85
+
+[tof]
+# walk 模式下，按头部 ToF 整张 8×8 帧统计有效测距。连续达到下方条件时，清零前进速度、张嘴并播放 alarm。
+# 设为 false 可关闭，修改后重启 robotd 生效。
+stop_on_obstacle = true
+# 距离单位为毫米，包含两端。下限须大于零且不超过上限。
+obstacle_min_mm = 150
+obstacle_max_mm = 200
+# 每帧落在距离范围内的有效格子总数，可设 1 到 64。命中位置可以随帧变化。
+obstacle_min_zones = 10
+# 连续达标帧需要覆盖的时长，单位为毫秒，须大于零。
+obstacle_confirm_ms = 300
+# 从障碍确认起至少禁止前进的时长，单位为毫秒。设为 0 可取消最短保持时间。
+obstacle_hold_ms = 3000
 
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth

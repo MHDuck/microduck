@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,128 @@ class ConfigUpdateTests(unittest.TestCase):
     def apply(self, prepare=False):
         with chdir(self.new):
             sync.synchronize(self.config, self.current, self.state, prepare=prepare)
+
+    def protected_config(self, enabled=True):
+        self.protection = enabled
+        self.attr_calls = []
+        self.fail_attr = None
+        real_replace = sync.os.replace
+
+        def attr_command(command, **kwargs):
+            self.assertEqual(command[-1], str(self.config))
+            if command[0] == 'lsattr':
+                return subprocess.CompletedProcess(command, 0,
+                    stdout=('----i--------' if self.protection else '-------------') + ' ' + str(self.config))
+            self.assertEqual(command[0], 'chattr')
+            self.attr_calls.append(command[1])
+            if command[1] == self.fail_attr:
+                raise subprocess.CalledProcessError(1, command)
+            self.protection = command[1] == '+i'
+
+        def guarded_replace(source, destination):
+            if destination == self.config and self.protection:
+                raise PermissionError('immutable configuration')
+            return real_replace(source, destination)
+
+        for mock in [patch.object(sync.subprocess, 'run', side_effect=attr_command),
+                     patch.object(sync.os, 'replace', side_effect=guarded_replace)]:
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_immutable_config_can_upgrade_and_rollback_with_protection_restored(self):
+        self.protected_config()
+        original = self.config.read_bytes()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.config.read_bytes(), (self.new / 'deploy/robotd.toml').read_bytes())
+        self.switch(self.old)
+        self.apply()
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertTrue(self.protection)
+        self.assertEqual(self.attr_calls, ['-i', '+i', '-i', '+i'])
+
+    def test_mutable_config_is_not_made_immutable(self):
+        self.protected_config(enabled=False)
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.apply()
+        self.assertFalse(self.protection)
+        self.assertEqual(self.attr_calls, [])
+
+    def test_failed_unlock_preserves_original_config(self):
+        self.protected_config()
+        original = self.config.read_bytes()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.fail_attr = '-i'
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_failed_write_relocks_config_and_can_retry(self):
+        self.protected_config()
+        original = self.config.read_bytes()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        real_write = sync.atomic_write
+
+        def fail(path, data, mode):
+            if path == self.config:
+                raise OSError('disk full')
+            return real_write(path, data, mode)
+
+        with patch.object(sync, 'atomic_write', side_effect=fail):
+            with self.assertRaises(OSError):
+                self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.apply()
+        self.assertTrue(self.protection)
+
+    def test_failed_relock_is_reported_and_prepare_keeps_recovery_intent(self):
+        self.protected_config()
+        original = self.config.read_bytes()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.fail_attr = '+i'
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        state = json.loads(self.state.read_text())
+        self.assertTrue(state['immutable'])
+        self.assertEqual(state['pending'], str(self.new))
+        self.assertFalse(self.protection)
+        self.apply(prepare=True)
+        self.fail_attr = None
+        self.switch(self.old)
+        self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_power_loss_after_unlock_recovers_protection(self):
+        self.protected_config()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        state = json.loads(self.state.read_text())
+        state['pending'] = str(self.new)
+        self.state.write_text(json.dumps(state))
+        self.protection = False  # Previous process died after chattr -i.
+        self.apply(prepare=True)
+        self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.attr_calls, ['+i'])
+
+    def test_symlink_config_rejected_before_backup(self):
+        self.config.unlink()
+        other = self.root / 'unrelated'
+        other.write_text('keep')
+        self.config.symlink_to(other)
+        with self.assertRaises(ValueError):
+            self.apply(prepare=True)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(other.read_text(), 'keep')
 
     def test_update_then_legacy_rollback_preserves_original_bytes_and_permissions(self):
         original = self.config.read_bytes()

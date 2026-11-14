@@ -2494,6 +2494,7 @@ version = "0.10.2"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "duck-detect",
  "duck-ipc-proto",
@@ -2503,7 +2504,9 @@ dependencies = [
  "gstreamer-video",
  "gstreamer-webrtc",
  "robotd-params",
+ "serde",
  "serde_json",
+ "sounds",
  "tempfile",
  "tokio",
  "tracing",
@@ -3943,7 +3946,10 @@ dependencies = [
  "anyhow",
  "clap",
  "hound",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
+ "tempfile",
 ]
 
 [[package]]

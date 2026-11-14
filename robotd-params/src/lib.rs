@@ -41,6 +41,7 @@ pub struct Params {
     pub update_gate: UpdateGate,
     pub policy: PolicyParams,
     pub safety: SafetyParams,
+    pub tof: TofParams,
     pub audio: AudioParams,
     pub theremin: ThereminParams,
     pub chorale: ChoraleParams,
@@ -341,6 +342,37 @@ pub struct ChoraleParams {
     /// Whether this robot may sing with others at all. `false` — and it is derived rather than
     /// written out, so that the default cannot be changed by editing one word.
     pub accept: bool,
+}
+
+/// `[tof]` controls how depth readings affect walking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TofParams {
+    /// Prevent forward walking when ToF detects an obstacle ahead.
+    pub stop_on_obstacle: bool,
+    /// Closest valid distance that triggers the stop, in millimetres.
+    pub obstacle_min_mm: i16,
+    /// Farthest valid distance that triggers the stop, in millimetres.
+    pub obstacle_max_mm: i16,
+    /// Fewest in-range zones required in each frame.
+    pub obstacle_min_zones: usize,
+    /// How long consecutive qualifying frames must span, in milliseconds.
+    pub obstacle_confirm_ms: u64,
+    /// Minimum time to block forward walking after an obstacle is confirmed, in milliseconds.
+    pub obstacle_hold_ms: u64,
+}
+
+impl Default for TofParams {
+    fn default() -> Self {
+        Self {
+            stop_on_obstacle: true,
+            obstacle_min_mm: 150,
+            obstacle_max_mm: 200,
+            obstacle_min_zones: 10,
+            obstacle_confirm_ms: 300,
+            obstacle_hold_ms: 3000,
+        }
+    }
 }
 
 /// `[theremin]` — the ToF theremin: what counts as a hand, and where the depth frames come
@@ -1087,6 +1119,18 @@ pub enum ParamsError {
     #[error("{path}: policy ground-pick mouth times must be finite, with 0 <= ground_pick_mouth_open_s < ground_pick_mouth_close_s")]
     GroundPickMouth { path: String },
     #[error(
+        "{path}: ToF obstacle range must satisfy 0 < tof.obstacle_min_mm <= tof.obstacle_max_mm"
+    )]
+    TofObstacleRange { path: String },
+    #[error("{path}: tof.obstacle_min_zones must be between 1 and {max}, got {got}")]
+    TofObstacleZones {
+        path: String,
+        got: usize,
+        max: usize,
+    },
+    #[error("{path}: tof.obstacle_confirm_ms must be greater than zero")]
+    TofObstacleConfirm { path: String },
+    #[error(
         "{path}: media.bitrate must be between {min} and {max} bits per second, got {got} — \
          the unit is bits, so 2 Mb/s is 2000000"
     )]
@@ -1208,6 +1252,24 @@ impl Params {
             return Err(ParamsError::Rate {
                 path: path.display().to_string(),
                 got: self.control.hz,
+            });
+        }
+        if self.tof.obstacle_min_mm <= 0 || self.tof.obstacle_min_mm > self.tof.obstacle_max_mm {
+            return Err(ParamsError::TofObstacleRange {
+                path: path.display().to_string(),
+            });
+        }
+        let tof_zones = kinematics::tof::ROWS * kinematics::tof::COLS;
+        if !(1..=tof_zones).contains(&self.tof.obstacle_min_zones) {
+            return Err(ParamsError::TofObstacleZones {
+                path: path.display().to_string(),
+                got: self.tof.obstacle_min_zones,
+                max: tof_zones,
+            });
+        }
+        if self.tof.obstacle_confirm_ms == 0 {
+            return Err(ParamsError::TofObstacleConfirm {
+                path: path.display().to_string(),
             });
         }
         // Checked here rather than in `mediad`, so `robotctl configure` refuses to write it:
@@ -1399,6 +1461,95 @@ mod tests {
         assert_eq!(p.bus.port, "/dev/ttyUSB0");
         assert_eq!(p.control.hz, 50);
         assert_eq!(p.update_gate.stall_periods, 25);
+        assert!(p.tof.stop_on_obstacle);
+        assert_eq!(p.tof.obstacle_min_mm, 150);
+        assert_eq!(p.tof.obstacle_max_mm, 200);
+        assert_eq!(p.tof.obstacle_min_zones, 10);
+        assert_eq!(p.tof.obstacle_confirm_ms, 300);
+        assert_eq!(p.tof.obstacle_hold_ms, 3000);
+    }
+
+    #[test]
+    fn tof_obstacle_stop_can_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "[tof]\nstop_on_obstacle = false\n");
+        let params = Params::load(&path, true).unwrap();
+        assert!(!params.tof.stop_on_obstacle);
+    }
+
+    #[test]
+    fn tof_obstacle_range_can_be_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "[tof]\nobstacle_min_mm = 400\nobstacle_max_mm = 400\n",
+        );
+        let params = Params::load(&path, true).unwrap();
+        assert_eq!(params.tof.obstacle_min_mm, 400);
+        assert_eq!(params.tof.obstacle_max_mm, 400);
+    }
+
+    #[test]
+    fn tof_obstacle_range_rejects_nonpositive_or_reversed_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        for (min, max) in [(0, 300), (-20, 300), (200, 0), (301, 300)] {
+            let path = write(
+                dir.path(),
+                &format!("[tof]\nobstacle_min_mm = {min}\nobstacle_max_mm = {max}\n"),
+            );
+            assert!(matches!(
+                Params::load(&path, true),
+                Err(ParamsError::TofObstacleRange { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn tof_obstacle_confirmation_can_be_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        for zones in [1, 64] {
+            let path = write(
+                dir.path(),
+                &format!("[tof]\nobstacle_min_zones = {zones}\nobstacle_confirm_ms = 1500\n"),
+            );
+            let params = Params::load(&path, true).unwrap();
+            assert_eq!(params.tof.obstacle_min_zones, zones);
+            assert_eq!(params.tof.obstacle_confirm_ms, 1500);
+            assert_eq!(params.tof.obstacle_hold_ms, 3000);
+        }
+    }
+
+    #[test]
+    fn tof_obstacle_hold_can_be_configured_or_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        for hold_ms in [1500, 0] {
+            let path = write(
+                dir.path(),
+                &format!("[tof]\nobstacle_hold_ms = {hold_ms}\n"),
+            );
+            let params = Params::load(&path, true).unwrap();
+            assert_eq!(params.tof.obstacle_hold_ms, hold_ms);
+        }
+    }
+
+    #[test]
+    fn tof_obstacle_confirmation_rejects_invalid_zone_counts_and_zero_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        for zones in [0, 65] {
+            let path = write(
+                dir.path(),
+                &format!("[tof]\nobstacle_min_zones = {zones}\n"),
+            );
+            assert!(matches!(
+                Params::load(&path, true),
+                Err(ParamsError::TofObstacleZones { .. })
+            ));
+        }
+        let path = write(dir.path(), "[tof]\nobstacle_confirm_ms = 0\n");
+        assert!(matches!(
+            Params::load(&path, true),
+            Err(ParamsError::TofObstacleConfirm { .. })
+        ));
     }
 
     /// [`QUALITY_LABELS`] is what the registry offers and what the file may contain, and
@@ -1489,6 +1640,7 @@ mod tests {
         assert_eq!(from_file.control.hz, built_in.control.hz);
         assert_eq!(from_file.control.cmd_alpha, built_in.control.cmd_alpha);
         assert_eq!(from_file.control.head_alpha, built_in.control.head_alpha);
+        assert_eq!(from_file.tof, built_in.tof);
         assert_eq!(from_file.policy.resolved(), built_in.policy.resolved());
         assert_eq!(from_file.safety.limp_fall, built_in.safety.limp_fall);
         assert_eq!(

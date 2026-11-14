@@ -109,6 +109,8 @@ StandardError=journal
 # ProtectSystem=strict, and systemd removes it on stop so a stopped daemon cannot leave behind an
 # identity claiming to be running.
 RuntimeDirectory=mediad
+StateDirectory=duck-audio
+StateDirectoryMode=0750
 
 # **This section is what makes `mediad` a daemon rather than something to remember.**
 #
