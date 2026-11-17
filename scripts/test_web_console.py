@@ -27,6 +27,7 @@ class StandUpButtons(unittest.IsolatedAsyncioTestCase):
           window.health = {healthy: true, imu: {ready: true}};
           window.models = {stand: 'standup.onnx'};
           window.enableResult = {accepted: true};
+          window.realCall = call; window.realTell = tell;
           call = async (method, params = {}) => {
             window.calls.push({method, params});
             if (method === 'robot.health') return window.health;
@@ -47,14 +48,126 @@ class StandUpButtons(unittest.IsolatedAsyncioTestCase):
     async def complete(self):
         await self.page.evaluate("onState({policy: 'standup'}); onState({policy: 'stand'})")
 
-    async def test_both_buttons_request_explicit_standup(self):
-        for index in (0, 1):
-            await self.start(index)
-            command = await self.page.evaluate("window.calls.filter(c => c.method === 'robot.enable').at(-1)")
-            self.assertEqual(command["params"], {"on": True, "toggle": False, "stand_up": True, "ignore_protection": True})
-            self.assertNotIn("robot.init", await self.page.evaluate("window.calls.map(c => c.method)"))
-            await self.complete()
-            self.assertIn("起身完成", await self.page.locator("#standup-status").text_content())
+    async def test_enable_requests_explicit_standup(self):
+        await self.start()
+        command = await self.page.evaluate("window.calls.filter(c => c.method === 'robot.enable').at(-1)")
+        self.assertEqual(command["params"], {"on": True, "toggle": False, "stand_up": True, "ignore_protection": True})
+        self.assertNotIn("robot.init", await self.page.evaluate("window.calls.map(c => c.method)"))
+        await self.complete()
+        self.assertIn("起身完成", await self.page.locator("#standup-status").text_content())
+
+    async def mock_restart(self):
+        await self.page.evaluate("""() => {
+          window.restartWire = []; window.closedSessions = [];
+          window.restartResult = {accepted:true};
+          call = window.realCall; tell = window.realTell;
+          window.connectRestartControl = () => {
+            control = {readyState:'open', send:line => {
+              const request = JSON.parse(line); window.restartWire.push(request);
+              const reply = () => onControl(JSON.stringify({jsonrpc:'2.0', id:request.id,
+                ...(window.restartError ? {error:window.restartError} : {result:window.restartResult})}));
+              if (window.delayRestart) window.finishRestart = reply;
+              else queueMicrotask(reply);
+            }, close:() => window.closedSessions.push('control')};
+            pc = {close:() => window.closedSessions.push('peer')};
+            ws = {close:() => window.closedSessions.push('signalling')};
+          };
+          window.connectRestartControl();
+          window.httpMutations = [];
+          const originalFetch = fetch;
+          fetch = (url, options) => {
+            if (options?.method && options.method !== 'GET') window.httpMutations.push(url);
+            return originalFetch(url, options);
+          };
+        }""")
+
+    async def test_init_sends_json_rpc_without_requiring_healthy_hardware(self):
+        await self.mock_restart()
+        for health in ({"healthy": False, "reason": "servo bus failed"},
+                       {"healthy": False, "imu": {"ready": False}},
+                       {"healthy": True, "imu": {"ready": True}}):
+            await self.page.evaluate("health => window.health = health", health)
+            await self.page.evaluate('window.connectRestartControl()')
+            await self.page.locator('#restart-robot').click()
+            self.assertIn('重启请求已提交', await self.page.locator('#restart-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.restartWire'), [
+            {"jsonrpc": "2.0", "id": n, "method": "system.restartRobot", "params": {}} for n in (1, 2, 3)])
+        self.assertEqual(await self.page.evaluate('window.calls'), [])
+        self.assertEqual(await self.page.evaluate('window.httpMutations'), [])
+        self.assertTrue(await self.page.locator('button[data-stand-up]').is_enabled())
+
+    async def test_restart_failure_and_old_server_are_visible_and_retryable(self):
+        await self.mock_restart()
+        await self.page.evaluate("window.restartError={code:-32603,message:'configd unavailable'}")
+        await self.page.locator('#restart-robot').click()
+        self.assertIn('configd unavailable', await self.page.locator('#restart-status').text_content())
+        self.assertTrue(await self.page.locator('#restart-robot').is_enabled())
+        await self.page.evaluate("window.connectRestartControl(); window.restartError={code:-32601,message:'method not found'}")
+        await self.page.locator('#restart-robot').click()
+        self.assertIn('更新 mediad', await self.page.locator('#restart-status').text_content())
+        await self.page.evaluate("window.connectRestartControl(); window.restartError=null; window.restartResult={accepted:false,reason:'restart refused'}")
+        await self.page.locator('#restart-robot').click()
+        self.assertIn('restart refused', await self.page.locator('#restart-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.restartWire.length'), 3)
+        self.assertEqual(await self.page.evaluate('window.httpMutations'), [])
+
+    async def test_restart_requires_control_channel_without_http_fallback(self):
+        await self.mock_restart()
+        await self.page.evaluate('control = null')
+        await self.page.locator('#restart-robot').click()
+        self.assertIn('控制通道未连接', await self.page.locator('#restart-status').text_content())
+        self.assertEqual(await self.page.evaluate('[window.restartWire, window.httpMutations, window.closedSessions]'), [[], [], []])
+
+    async def test_restart_timeout_is_unknown_and_not_retried(self):
+        await self.mock_restart()
+        await self.page.evaluate("""() => {
+          window.delayRestart = true;
+          const original = setTimeout;
+          setTimeout = (callback, ms) => original(callback, ms === 10000 ? 25 : ms);
+        }""")
+        await self.page.locator('#restart-robot').click()
+        await self.page.wait_for_function('!restartPending')
+        self.assertIn('结果未知', await self.page.locator('#restart-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.restartWire.length'), 1)
+        self.assertEqual(await self.page.evaluate('window.httpMutations'), [])
+
+    async def test_restart_cancels_inflight_standup_and_clears_held_controls(self):
+        await self.mock_restart()
+        await self.page.evaluate("""() => {
+          window.delayRestart = true;
+          const original = call;
+          call = (method, params) => method === 'robot.health'
+            ? new Promise(resolve => window.finishHealth = resolve) : original(method, params);
+        }""")
+        await self.page.locator('button[data-stand-up]').click()
+        await self.page.evaluate("keys.add('w'); twist.vx = padTwist.vx = 0.3; sending = looking = true")
+        await self.page.locator('#restart-robot').click()
+        await self.page.evaluate('restartRobot(); standUp(); window.finishHealth(window.health)')
+        await self.page.keyboard.press('w')
+        self.assertEqual(await self.page.evaluate('window.restartWire.length'), 1)
+        self.assertFalse(await self.page.evaluate("window.calls.some(c => c.method === 'robot.enable')"))
+        self.assertEqual(await self.page.evaluate('[twist.vx, padTwist.vx, keys.size, sending, looking]'), [0, 0, 0, False, False])
+        self.assertTrue(await self.page.locator('#connect').is_disabled())
+        await self.page.evaluate('window.finishRestart()')
+        await self.page.wait_for_function('!restartPending')
+        self.assertTrue(await self.page.locator('#connect').is_enabled())
+
+    async def test_restart_waits_for_rpc_reply_before_closing_and_blocks_other_writes(self):
+        await self.mock_restart()
+        await self.page.evaluate('window.delayRestart = true')
+        await self.page.locator('#restart-robot').click()
+        self.assertEqual(await self.page.evaluate('window.closedSessions'), [])
+        await self.page.evaluate("""async () => {
+          tell('robot.move', {vx:0.3});
+          await call('robot.mouth', {open:1}).catch(() => {});
+          document.getElementById('raw').value = '{"jsonrpc":"2.0","id":99,"method":"robot.init"}';
+          document.getElementById('send').click();
+        }""")
+        self.assertEqual(await self.page.evaluate('window.restartWire.length'), 1)
+        await self.page.evaluate('window.finishRestart()')
+        await self.page.wait_for_function('!restartPending')
+        self.assertEqual(await self.page.evaluate('window.closedSessions'), ['control', 'peer', 'signalling'])
+        self.assertEqual(await self.page.evaluate('window.httpMutations'), [])
 
     async def test_unready_imu_does_not_enable(self):
         await self.page.evaluate("window.health.imu.ready = false")

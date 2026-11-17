@@ -39,21 +39,21 @@ Type=exec
 #
 # Note what is NOT here: nothing grants the `robot` group as a whole. Being able to talk to
 # configd and being able to reconfigure the robot stay separate.
-ExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd
+# mediad is the HTTP/WebRTC gateway, including explicit robotd restart requests. Its primary
+# group is mediad, so supplementary membership in robot alone does not authorize mutations.
+ExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd,mediad
 
 # Root, and this is the one thing here that deserves justification rather than assumption.
 #
-# configd needs exactly two privileges: NetworkManager's D-Bus API (which needs polkit or root
-# to modify connections) and logind's Reboot (likewise). There is NO polkit on this image, and
-# without it systemd denies both to any session-less non-root caller. So the choice was root, or
-# installing a JS policy engine to authorise two calls.
+# configd needs NetworkManager's configuration API, logind's Reboot and systemd's RestartUnit
+# for robotd. There is NO polkit on this image, so these operations require root here.
 #
 # The trust boundary is still in the right place: btd — the process parsing bytes from anyone in
 # radio range — is unprivileged, and configd only ever sees typed JSON arriving over a
 # peer-credentialled local socket. Making the parser unprivileged matters more than making the
 # dispatcher unprivileged.
 #
-# If polkit ever arrives for another reason, this should drop to a dedicated user plus two
+# If polkit ever arrives for another reason, this should drop to a dedicated user plus narrow
 # polkit rules. Until then the sandbox below is what limits it, and unlike robotd — which needs
 # raw device access — configd can be locked down properly because it touches no hardware.
 User=root

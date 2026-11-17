@@ -128,6 +128,8 @@ fn permits(call: &proto::Call) -> bool {
         // Drops this session, and unlike an update leaves nothing mid-transition: the robot comes
         // back and the client reconnects. It is what you offer a confused robot.
         SystemReboot => true,
+        // Handled by configd, so recovery remains available when robotd is down.
+        SystemRestartRobot => true,
         // Read-only network state. Useful for showing a remote operator why the link is poor.
         NetStatus | NetScan => true,
         PadStatus | PadForget(_) => true,
@@ -216,6 +218,14 @@ pub fn refusal(call: &proto::Call) -> proto::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarting_robotd_reaches_configd() {
+        assert_eq!(
+            route_for(&proto::Call::SystemRestartRobot),
+            Route::To(proto::Service::Config, proto::Lane::Prompt)
+        );
+    }
 
     /// Everything permitted must be deliverable, for the reason `btd`'s twin of this test exists:
     /// permission and destination are decided in two places, so permitting a call no service

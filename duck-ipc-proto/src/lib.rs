@@ -184,7 +184,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `robot.audio` queries playback, plays a bank tag, or stops it; old `robot.sound` is unchanged.
 /// # v22 — uploaded audio and fixed-button voice replacements
 /// `robot.audio` accepts an opaque `file_id` instead of a tag; tag playback uses installed overrides.
-pub const API_VERSION: u32 = 22;
+/// # v23 — restart the robot control service
+/// `system.restartRobot` asks configd to restart robotd, even when robotd cannot answer.
+pub const API_VERSION: u32 = 23;
 
 /// The longest an update may legitimately go quiet, in seconds — the pre-install hook's ceiling.
 ///
@@ -475,6 +477,7 @@ pub mod method {
     pub const SYSTEM_SET_NAME: &str = "system.setName";
     /// Reboot, cleanly, through systemd.
     pub const SYSTEM_REBOOT: &str = "system.reboot";
+    pub const SYSTEM_RESTART_ROBOT: &str = "system.restartRobot";
     /// The Bluetooth pairing PIN. Never reachable over Bluetooth itself.
     pub const SYSTEM_PAIRING_PIN: &str = "system.pairingPin";
     /// Set the Bluetooth pairing PIN.
@@ -690,6 +693,9 @@ pub enum Call {
     SystemServices,
     SystemSetName(SetNameParams),
     SystemReboot,
+    /// Restart only robotd through configd. [`IntentResult::accepted`] means systemd
+    /// accepted the restart request, not that robotd or its hardware is ready.
+    SystemRestartRobot,
     /// Read the pairing PIN.
     ///
     /// Exists so `btd` can answer a BLE passkey request without owning config. It must never be
@@ -817,6 +823,7 @@ impl Call {
             Call::SystemServices => method::SYSTEM_SERVICES,
             Call::SystemSetName(_) => method::SYSTEM_SET_NAME,
             Call::SystemReboot => method::SYSTEM_REBOOT,
+            Call::SystemRestartRobot => method::SYSTEM_RESTART_ROBOT,
             Call::SystemPairingPin => method::SYSTEM_PAIRING_PIN,
             Call::SystemSetPairingPin(_) => method::SYSTEM_SET_PAIRING_PIN,
             Call::SystemAuthenticate(_) => method::SYSTEM_AUTHENTICATE,
@@ -846,6 +853,7 @@ impl Call {
                 | Call::NetForget(_)
                 | Call::SystemSetName(_)
                 | Call::SystemReboot
+                | Call::SystemRestartRobot
                 | Call::SystemSetPairingPin(_)
                 // Powering the machine off is at least as disruptive as rebooting it.
                 | Call::RobotShutdown
@@ -941,6 +949,7 @@ impl Call {
             | Call::SystemServices
             | Call::SystemSetName(_)
             | Call::SystemReboot
+            | Call::SystemRestartRobot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
             | Call::PadStatus
@@ -1045,6 +1054,7 @@ impl Call {
             | Call::SystemInfo
             | Call::SystemServices
             | Call::SystemReboot
+            | Call::SystemRestartRobot
             | Call::SystemPairingPin
             | Call::PadStatus
             | Call::PadInput
@@ -1113,6 +1123,7 @@ impl Call {
             method::SYSTEM_SERVICES => Call::SystemServices,
             method::SYSTEM_SET_NAME => Call::SystemSetName(decode(params)?),
             method::SYSTEM_REBOOT => Call::SystemReboot,
+            method::SYSTEM_RESTART_ROBOT => Call::SystemRestartRobot,
             method::SYSTEM_PAIRING_PIN => Call::SystemPairingPin,
             method::SYSTEM_SET_PAIRING_PIN => Call::SystemSetPairingPin(decode(params)?),
             method::SYSTEM_AUTHENTICATE => Call::SystemAuthenticate(decode(params)?),
@@ -1264,6 +1275,7 @@ pub mod test_support {
                 name: "duck-01".into(),
             }),
             Call::SystemReboot,
+            Call::SystemRestartRobot,
             Call::SystemPairingPin,
             Call::SystemSetPairingPin(SetPairingPinParams {
                 pin: "042042".into(),
@@ -4163,7 +4175,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            50,
+            51,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -4289,6 +4301,19 @@ mod tests {
     }
 
     #[test]
+    fn restarting_robotd_is_a_config_mutation_with_no_parameters() {
+        let call = Call::SystemRestartRobot;
+        let request = Request::call(Id::Number(7), &call);
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["method"], "system.restartRobot");
+        assert_eq!(wire["params"], serde_json::json!({}));
+        let decoded: Request = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.as_call().unwrap(), call);
+        assert!(call.is_mutating());
+        assert_eq!(call.destination(), Some((Service::Config, Lane::Prompt)));
+    }
+
+    #[test]
     fn uploaded_audio_id_round_trips_without_changing_legacy_tag_requests() {
         let custom = Call::parse(
             method::ROBOT_AUDIO,
@@ -4401,6 +4426,7 @@ mod tests {
                 method::NET_FORGET,
                 method::SYSTEM_SET_NAME,
                 method::SYSTEM_REBOOT,
+                method::SYSTEM_RESTART_ROBOT,
                 method::SYSTEM_SET_PAIRING_PIN,
                 // Bonding a pad decides what may drive this robot. `pad.status` must stay off this
                 // list: reading which pads are paired is exactly the kind of inspection support

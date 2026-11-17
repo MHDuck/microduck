@@ -511,6 +511,7 @@ async fn dispatch(
         }
         proto::Call::PadForget(params) => reply(id, service.pads.forget(&params.mac).await),
 
+        proto::Call::SystemRestartRobot => reply(id, units::restart_robot().await),
         proto::Call::SystemReboot => {
             power::schedule();
             proto::Response::ok(
@@ -581,5 +582,38 @@ async fn shutdown() {
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn robot_restart_requires_an_authorized_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (peer, _other) = UnixStream::pair().unwrap();
+        let credentials = peer.peer_cred().unwrap();
+        let service = Service {
+            net: Arc::new(FakeNet::new()),
+            pads: Arc::new(FakePads::new()),
+            store: Store::new(dir.path().join("config.json"), "test"),
+            serial: None,
+            policy: PeerPolicy {
+                owner_uid: credentials.uid().wrapping_add(1),
+                allow_uids: Vec::new(),
+                allow_gids: Vec::new(),
+            },
+        };
+        for peer in [None, Some(&credentials)] {
+            let response = dispatch(
+                &service,
+                peer,
+                proto::Id::Number(1),
+                &proto::Call::SystemRestartRobot,
+            )
+            .await;
+            assert_eq!(response.error.unwrap().code, proto::code::PERMISSION_DENIED);
+        }
     }
 }

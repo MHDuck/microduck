@@ -196,7 +196,7 @@
     <h2>posture</h2>
     <div class="row">
       <button data-stand-up>enable · 起身</button>
-      <button data-stand-up>init · 起身</button>
+      <button id="restart-robot">初始化 · 重启 robotd</button>
       <button data-call="robot.relax">relax</button>
       <button data-call="robot.stop" data-confirm="Zero the robot's intents?">stop</button>
       <button data-call="robot.shutdown" data-confirm="Power the robot off?">shutdown</button>
@@ -204,10 +204,12 @@
     <p class="hint">
       <b>stop</b> zeroes the intents this session is sending. It is not a physical emergency stop —
       nothing here cuts power to the servos — and it is a plain button for that reason.
-      <b>enable / init</b> 都请求 StandUp 起身（与键盘 Enter 使用同一起身动作）；请先扶稳机器人。
+      <b>enable</b> 请求 StandUp 起身；请先扶稳机器人。
       本次起身临时忽略倒地和软件过流保护，最多 12 秒，结束后恢复原保护；按 <b>relax</b> 可取消并卸力。
+      <b>初始化</b> 通过已连接的控制通道重启 robotd，适用于各类控制故障。重启会中断控制，请先支撑好机器人；完成后重新 connect 并检查硬件状态，再按 enable 起身。
     </p>
     <p id="standup-status" role="status" aria-live="polite"></p>
+    <p id="restart-status" role="status" aria-live="polite"></p>
   </section>
 
   <section>
@@ -581,6 +583,7 @@ function open() { return control && control.readyState === "open"; }
 // are the page working, not something a person did — logging their requests and their answers would
 // bury the one line anybody opens this drawer to read. Errors are logged whatever `quiet` says.
 function call(method, params = {}, quiet = false) {
+  if (restartPending && method !== "system.restartRobot") return Promise.reject(new Error("正在重启 robotd，控制已暂停"));
   if (!open()) {
     log("bad", "!! no control channel yet");
     return Promise.reject(new Error("no control channel"));
@@ -603,7 +606,7 @@ function call(method, params = {}, quiet = false) {
 // frame, and its answer carries nothing a knob can show. The id is still registered, so the reply it
 // produces is recognised as this rather than logged as an answer to something nobody asked.
 function tell(method, params) {
-  if (!open()) return;
+  if (restartPending || !open()) return;
   const id = nextId++;
   inflight.set(id, { quiet: true });
   setTimeout(() => inflight.delete(id), 10_000);
@@ -832,7 +835,7 @@ function keyTwist() {
 const padTwist = { vx: 0, vy: 0, vyaw: 0 };
 
 function refreshTwist() {
-  if (standUpPending) return;
+  if (standUpPending || restartPending) return;
   const fromKeys = keyTwist();
   // The pads win where they are held, because a pad at rest is 0 and adding the two would make a
   // key held while a pad is pushed produce a velocity neither asked for.
@@ -846,14 +849,14 @@ function refreshTwist() {
 }
 
 setInterval(() => {
-  if (sending && !standUpPending) tell("robot.move", { vx: twist.vx, vy: twist.vy, vyaw: twist.vyaw });
+  if (sending && !standUpPending && !restartPending) tell("robot.move", { vx: twist.vx, vy: twist.vy, vyaw: twist.vyaw });
 }, 1000 / INTENT_HZ);
 
 addEventListener("keydown", (event) => {
   // Keys are the robot's while nothing text-shaped has focus — the raw box in the drawer is a
   // text field, and typing `robot.mode` into it should not walk the robot across the room. The
   // optional call is for a keydown whose target is the document itself, which has no `matches`.
-  if (standUpPending || event.target?.matches?.("input, textarea, select")) return;
+  if (standUpPending || restartPending || event.target?.matches?.("input, textarea, select")) return;
   const key = event.key.toLowerCase();
   if (!["w", "a", "s", "d", "q", "e", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) return;
   event.preventDefault();
@@ -1029,7 +1032,7 @@ function aim(event) {
 // Its own timer rather than the twist's: a gaze and a velocity are separate intents, and one
 // stopping must not stop the other.
 setInterval(async () => {
-  if (standUpPending || !looking || !lookAt || !open()) return;
+  if (standUpPending || restartPending || !looking || !lookAt || !open()) return;
   const point = lookAt;
   try {
     const result = await call("robot.look", point, true);
@@ -1103,6 +1106,48 @@ for (const name of Object.keys(features)) $(`${name}-switch`).onclick = () => se
 // ── posture, skills, sounds ────────────────────────────────────────────────────
 
 let standUpPending = false, sawStandUp = false, standUpTimer = null, standUpGeneration = 0;
+let restartPending = false;
+
+async function restartRobot() {
+  if (restartPending) return;
+  const button = $("restart-robot"), status = $("restart-status");
+  if (!open()) {
+    status.className = "bad";
+    status.textContent = "控制通道未连接，请先 connect 后再初始化。";
+    return;
+  }
+  restartPending = true;
+  finishStandUp("");
+  stopTelemetry();
+  clearInterval(riding); riding = null;
+  button.disabled = true;
+  $("connect").disabled = true;
+  status.className = "";
+  status.textContent = "正在请求重启 robotd……";
+  try {
+    const result = await call("system.restartRobot", {});
+    if (result?.accepted !== true) throw new Error(result?.reason || "板端未确认接受重启请求");
+    status.className = "in";
+    status.textContent = "robotd 重启请求已提交。请稍候重新 connect，并检查硬件状态；若故障仍在，请查看 robotd 日志。";
+  } catch (error) {
+    status.className = "bad";
+    status.textContent = error.code === -32601
+      ? "当前板端尚不支持 system.restartRobot，请更新 mediad、configd 和服务配置。"
+      : `重启未确认，结果未知：${error.message || error}。请先检查服务状态；不会自动重试。`;
+  } finally {
+    // Keep the channel until the restart reply arrives or fails; then discard the old session.
+    stopTelemetry();
+    if (control) { control.close(); control = null; }
+    if (pc) { pc.close(); pc = null; }
+    if (ws) ws.close();
+    restartPending = false;
+    finishStandUp("");
+    button.disabled = false;
+    $("connect").disabled = false;
+  }
+}
+
+$("restart-robot").onclick = restartRobot;
 
 function finishStandUp(message, failed = false) {
   clearTimeout(standUpTimer);
@@ -1112,13 +1157,13 @@ function finishStandUp(message, failed = false) {
   sending = looking = false;
   lookAt = null;
   for (const axis of [twist, padTwist]) Object.assign(axis, { vx: 0, vy: 0, vyaw: 0 });
-  for (const button of document.querySelectorAll("button[data-stand-up]")) button.disabled = false;
+  for (const button of document.querySelectorAll("button[data-stand-up]")) button.disabled = restartPending;
   $("standup-status").textContent = message;
   $("standup-status").className = failed ? "bad" : "in";
 }
 
 async function standUp() {
-  if (standUpPending) return;
+  if (standUpPending || restartPending) return;
   const generation = ++standUpGeneration;
   const current = () => standUpPending && generation === standUpGeneration;
   standUpPending = true;
@@ -1191,6 +1236,7 @@ addEventListener("blur", endRide);
 // page has no button for — including something malformed, to see what the robot says about it.
 
 $("send").onclick = () => {
+  if (restartPending) { log("bad", "!! 正在重启 robotd，控制已暂停"); return; }
   if (!open()) { log("bad", "!! no control channel yet"); return; }
   const line = $("raw").value;
   log("out", "control →", line);

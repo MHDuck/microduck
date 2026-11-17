@@ -667,6 +667,7 @@ impl Server {
             | Call::SystemServices
             | Call::SystemSetName(_)
             | Call::SystemReboot
+            | Call::SystemRestartRobot
             | Call::SystemPairingPin
             | Call::SystemSetPairingPin(_)
             // `pad.*` is `configd`'s for the same reason: pairing a gamepad is a root-only question

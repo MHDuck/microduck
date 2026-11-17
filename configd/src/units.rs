@@ -7,8 +7,8 @@
 //! every unit a release manages.
 //!
 //! Asked of systemd rather than tracked: these are started, stopped and restarted by systemd, so
-//! systemd is the only thing that knows. `configd` deliberately holds no opinion — it does not start
-//! them, does not restart them, and reporting is the whole of its involvement.
+//! systemd is the only thing that knows. The one explicit lifecycle action is restarting `robotd`
+//! on request, so the recovery path remains available when `robotd` cannot answer.
 //!
 //! ## Which release is running
 //!
@@ -48,6 +48,40 @@ pub const MANAGED: [&str; 7] = [
     "mediad.service",
     "tofd.service",
 ];
+
+/// Ask systemd to restart robotd. Acceptance means a job was queued, not that robotd is healthy.
+#[cfg(target_os = "linux")]
+pub async fn restart_robot() -> Result<proto::IntentResult, String> {
+    let bus = zbus::Connection::system()
+        .await
+        .map_err(|e| format!("cannot reach systemd: {e}"))?;
+    restart_robot_on(&bus).await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn restart_robot() -> Result<proto::IntentResult, String> {
+    Err("robotd restart requires Linux systemd".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+async fn restart_robot_on(bus: &zbus::Connection) -> Result<proto::IntentResult, String> {
+    let reply = bus
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "RestartUnit",
+            &("robotd.service", "replace"),
+        )
+        .await
+        .map_err(|e| format!("systemd refused robotd restart: {e}"))?;
+    let job: zbus::zvariant::OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid systemd restart response: {e}"))?;
+    tracing::warn!(%job, "robotd restart job submitted");
+    Ok(proto::IntentResult::accepted())
+}
 
 /// What systemd says about one unit. The narrow question, kept for `pad.status`.
 pub async fn state(unit: &str) -> proto::UnitState {
@@ -251,5 +285,91 @@ mod tests {
             state_of("maintenance", "whatever", "robotd.service"),
             proto::UnitState::Unknown
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restart_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct FakeManager {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        refuse: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeManager {
+        fn restart_unit(
+            &self,
+            unit: &str,
+            mode: &str,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            self.calls.lock().unwrap().push((unit.into(), mode.into()));
+            if self.refuse {
+                return Err(zbus::fdo::Error::AccessDenied("restart denied".into()));
+            }
+            Ok("/org/freedesktop/systemd1/job/1".try_into().unwrap())
+        }
+    }
+
+    // A private socket pair cannot accidentally reach the host's real systemd.
+    async fn fake_manager(
+        refuse: bool,
+    ) -> (
+        zbus::Connection,
+        zbus::Connection,
+        Arc<Mutex<Vec<(String, String)>>>,
+    ) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = zbus::connection::Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at(
+                "/org/freedesktop/systemd1",
+                FakeManager {
+                    calls: calls.clone(),
+                    refuse,
+                },
+            )
+            .unwrap()
+            .build();
+        let client = zbus::connection::Builder::unix_stream(client).p2p().build();
+        let (server, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        (client, server, calls)
+    }
+
+    #[tokio::test]
+    async fn restart_only_queues_the_fixed_robotd_unit() {
+        let (client, _server, calls) = fake_manager(false).await;
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), restart_robot_on(&client))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(result, proto::IntentResult::accepted());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [("robotd.service".to_owned(), "replace".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_reports_systemd_refusal() {
+        let (client, _server, calls) = fake_manager(true).await;
+        let error =
+            tokio::time::timeout(std::time::Duration::from_secs(5), restart_robot_on(&client))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert!(error.contains("restart denied"), "{error}");
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }

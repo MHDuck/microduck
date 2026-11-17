@@ -158,6 +158,8 @@ fn permits(call: &proto::Call) -> bool {
         // confused — the alternative being "unplug it", which for a walking robot is worse.
         // Unlike `resetToGolden` it discards nothing.
         SystemReboot => true,
+        // Recovery for the web console; no BLE client uses this operation.
+        SystemRestartRobot => false,
 
         // ── the gamepad ─────────────────────────────────────────────────────
         //
@@ -446,6 +448,7 @@ mod tests {
     #[test]
     fn the_refused_calls_stay_refused() {
         for call in [
+            proto::Call::SystemRestartRobot,
             proto::Call::ResetToGolden(proto::ComponentParams {
                 component: component(),
             }),

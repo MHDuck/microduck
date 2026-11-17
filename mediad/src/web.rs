@@ -227,6 +227,34 @@ mod tests {
         task.abort();
     }
 
+    /// Restart is available only on the existing JSON-RPC control channel.
+    #[tokio::test]
+    async fn restart_has_no_http_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(
+                    String::new(),
+                    Diagnostics::new("/absent".into(), "default".into()),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"POST /api/robot/restart HTTP/1.1\r\nHost: robot\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+        task.abort();
+    }
+
     /// The token is in the page, spelled the way this module spells it. Without this, a rename on
     /// either side leaves a page that silently falls back to 8443 — which works on every robot
     /// until someone moves the port, and then fails with nothing to read.

@@ -1,6 +1,6 @@
 # 网页端控制完整指南
 
-适用于本仓库 master 的 duck console，更新于 2026-10-31。当前机器人地址为 `192.168.3.127`；换网络后请使用新的 IP。
+适用于本仓库 master 的 duck console，更新于 2026-11-17。下文以机器人地址 `192.168.3.127` 为例；请使用机器人的实际 IP。
 
 ## 1. 打开网页并连接
 
@@ -8,7 +8,7 @@
 2. 使用 Edge / Chrome 打开 `http://192.168.3.127:8080/`。更新程序后先按 **Ctrl+F5** 强制刷新。
 3. 点击 **connect**，等待顶部同时显示 **connected** 和 **control open**。
 4. 确认 TELEMETRY 持续更新，HEALTH 正常，IMU 就绪。
-5. 给机器人留出起身空间，准备好支撑，再点击 **enable · 起身** 或 **init · 起身**。
+5. 给机器人留出起身空间，准备好支撑，再点击 **enable · 起身**。
 6. 等待“起身完成，可以行走”，再操作方向键或屏幕摇杆。需要取消并卸力时按 **relax**。
 
 **无需运行 `sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py`。**
@@ -28,7 +28,7 @@
 | 网页显示 | 含义与处理 |
 |---|---|
 | `no producer` | 信令服务在线，但未发现媒体生产者；检查 mediad 启动日志，等其就绪后 disconnect / connect |
-| `no control channel` | 尚未建立命令通道，按钮无法把请求送到 robotd |
+| `no control channel` | 尚未建立 WebRTC 控制通道；先 connect，再发送动作或初始化请求 |
 | `connected`，但没有 `control open` | WebRTC 已连接，命令通道还未打开；展开 CONSOLE 查看错误 |
 | `control open`，HEALTH 异常 | 命令通路已通，需要查看 robotd、IMU、舵机通信或模型错误 |
 | `control open`，POLICY 为 `protection` | 机器人处于保护锁定；单纯扶正不会清除已有锁定 |
@@ -37,9 +37,21 @@
 最初截图中的 `no producer` / `no control channel` 表示当时还没有可用的控制通道。
 后续出现 `connected` 仍应继续确认 `control open`、HEALTH 和 POLICY。
 
-## 3. enable / init 的起身行为
+## 3. 起身与初始化
 
-这两个网页按钮执行相同的流程：检查 `robot.health` 和 `robot.subscribe` 返回的 StandUp 模型，清零旧运动指令，再发送一次显式起身请求。
+**初始化 · 重启 robotd** 始终请求重启 `robotd.service`，不限于 IMU 故障，也不要求 robotd 正常应答。请先支撑好机器人并建立 WebRTC 控制连接；点击后网页清除本页的旧控制输入，沿用与起身相同的 `control` DataChannel 发送下面的 JSON-RPC，由 mediad 转发给 configd，再由 configd 向 systemd 提交重启。收到回复或请求失败后，网页断开旧控制连接。此操作不发送起身指令，也不重启整机。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"system.restartRobot","params":{}}
+```
+
+客户端使用独立请求 ID 关联响应。成功响应为 `{"jsonrpc":"2.0","id":1,"result":{"accepted":true}}`；失败读取 JSON-RPC 的 `error`。重启仅使用 WebRTC JSON-RPC，不提供 HTTP 重启入口或回退。
+
+“重启请求已提交”表示 systemd 已接受请求，不代表服务或硬件已恢复。稍候重新 **connect**，检查硬件诊断、HEALTH 和 IMU，再按 **enable · 起身**。接口失败或超时会显示原因，超时不会自动重试；先检查服务状态再决定是否重试。IMU、供电或总线等持续故障仍需排除。
+
+此功能需要同时更新 `mediad`、`configd` 及 `configd.service`（允许 mediad 用户调用配置写接口），修改 unit 后执行 `systemctl daemon-reload`。无需为此修改 robotd 的控制逻辑。页面和 configd 版本不匹配时会显示不支持或调用失败。
+
+**enable · 起身** 检查 `robot.health` 和 `robot.subscribe` 返回的 StandUp 模型，清零旧运动指令，再发送一次显式起身请求。
 
 ```json
 {"jsonrpc":"2.0","id":101,"method":"robot.enable","params":{"on":true,"stand_up":true}}
@@ -66,7 +78,7 @@
 没有 `stand_up=true` 的普通使能，以及自动倒地恢复，不会获得这一豁免。
 键盘 Enter 原有的重启服务流程与网页请求不同，但使用同一个 StandUp 起身模型。
 
-注意：网页上的 **init · 起身** 是按钮名称；它现在发送的是上述 `robot.enable` 请求。协议原有的 `robot.init` 仍是原有初始化动作，不等于这个按钮。
+协议原有的 `robot.init` 仍是原有初始化动作；网页的“初始化”按钮现用于重启服务，不调用 `robot.init`。
 
 ## 4. 日常控制
 
@@ -79,7 +91,8 @@
 | FORWARD · STRAFE 摇杆 | 前后和横向运动 |
 | TURN 摇杆 | 转向 |
 | 视频画面拖动 | 请求机器人朝对应方向看 |
-| enable · 起身 / init · 起身 | 单次 StandUp 起身，使用上一节的临时豁免 |
+| enable · 起身 | 单次 StandUp 起身，使用上一节的临时豁免 |
+| 初始化 · 重启 robotd | 请求重启 robotd，之后重新连接并检查状态 |
 | stop | 清零运动意图，保留策略控制；不是卸力或物理急停，也不取消 StandUp |
 | relax | 取消动作并请求卸力 |
 | shutdown | 坐下并关机 |

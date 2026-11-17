@@ -517,6 +517,28 @@ mod tests {
         assert!(updater_seen.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn robot_restart_uses_configd_and_preserves_its_rpc_reply() {
+        for reply in [
+            r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"restart denied"}}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config_seen = fake_daemon(dir.path(), "configd.sock", vec![reply.into()]);
+            let mut robot_seen = fake_daemon(dir.path(), "robotd.sock", vec![]);
+            let mut h = harness(sockets_in(dir.path()), dir);
+            let request = r#"{"jsonrpc":"2.0","id":7,"method":"system.restartRobot","params":{}}"#;
+            h.from_peer.send(request.into()).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(config_seen.recv().await.unwrap(), request);
+            assert_eq!(received, reply);
+            assert!(robot_seen.try_recv().is_err());
+        }
+    }
+
     /// A refused call is answered by `mediad` and never reaches a socket.
     ///
     /// `net.connect` is the interesting one: it is *permitted over BLE* and refused here, because
