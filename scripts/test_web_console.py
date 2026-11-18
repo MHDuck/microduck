@@ -48,6 +48,112 @@ class StandUpButtons(unittest.IsolatedAsyncioTestCase):
     async def complete(self):
         await self.page.evaluate("onState({policy: 'standup'}); onState({policy: 'stand'})")
 
+    async def mock_modes(self):
+        await self.page.evaluate("""() => {
+          open = () => true;
+          window.driveMode = 'walk';
+          window.modeResult = {accepted:true};
+          window.models.walk = 'rollerswalk_v1.0.onnx';
+          const original = call;
+          call = async (method, params = {}) => {
+            if (method === 'robot.mode') return {mode:window.driveMode, switching:window.modeSwitching};
+            if (method === 'robot.setMode') {
+              window.calls.push({method, params});
+              return window.modeResult;
+            }
+            return original(method, params);
+          };
+        }""")
+        await self.page.evaluate('poll()')
+
+    async def test_mode_switch_waits_for_actual_mode_and_clears_motion(self):
+        await self.mock_modes()
+        await self.page.evaluate("keys.add('w'); twist.vx = padTwist.vx = 0.3; sending = looking = true")
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        await self.page.wait_for_function("window.calls.some(c => c.method === 'robot.setMode')")
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => ["robot.stop", "robot.setMode"].includes(c.method))'), [
+            {"method": "robot.stop", "params": {}},
+            {"method": "robot.setMode", "params": {"mode": "roller"}},
+        ])
+        self.assertIn('等待模型加载', await self.page.locator('#drive-mode-status').text_content())
+        await self.page.keyboard.press('w')
+        await self.page.evaluate("setDriveMode('walk'); standUp(); document.getElementById('do').click()")
+        self.assertEqual(await self.page.evaluate('[twist.vx, padTwist.vx, keys.size, sending, looking]'), [0, 0, 0, False, False])
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.setMode").length'), 1)
+        self.assertFalse(await self.page.evaluate('window.calls.some(c => ["robot.enable", "robot.do"].includes(c.method))'))
+        await self.page.evaluate("window.driveMode = 'roller'")
+        await self.page.wait_for_function('!modeSwitchPending')
+        self.assertIn('已切换到轮滑（rollers），ONNX=rollerswalk_v1.0.onnx', await self.page.locator('#drive-mode-status').text_content())
+        self.assertEqual(await self.page.locator('#t-mode').text_content(), 'roller')
+        await self.page.evaluate('poll()')
+        await self.page.locator('[data-drive-mode="walk"]').click()
+        await self.page.evaluate("window.models.walk = 'walk_v2.9.onnx'; window.driveMode = 'walk'")
+        await self.page.wait_for_function('!modeSwitchPending')
+        self.assertIn('已切换到步行，ONNX=walk_v2.9.onnx', await self.page.locator('#drive-mode-status').text_content())
+
+    async def test_mode_refusal_and_load_failure_do_not_report_success(self):
+        await self.mock_modes()
+        await self.page.evaluate("window.modeResult = {accepted:false, reason:'busy'}")
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        self.assertIn('busy', await self.page.locator('#drive-mode-status').text_content())
+        await self.page.evaluate("window.modeResult = {accepted:true}; window.health = {healthy:false, reason:'policy unavailable: rollerswalk_v1.0.onnx missing'}")
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        self.assertIn('onnx missing', await self.page.locator('#drive-mode-status').text_content())
+        self.assertNotIn('已切换到', await self.page.locator('#drive-mode-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.setMode").length'), 2)
+
+    async def test_stale_health_is_ignored_while_mode_is_loading(self):
+        await self.mock_modes()
+        await self.page.evaluate("window.modeSwitching = true; window.health = {healthy:false, reason:'policy unavailable: stale error'}")
+        before = await self.page.evaluate('window.calls.filter(c => c.method === "robot.health").length')
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        await self.page.wait_for_function("window.calls.some(c => c.method === 'robot.setMode')")
+        await self.page.wait_for_timeout(250)
+        self.assertTrue(await self.page.evaluate('modeSwitchPending'))
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.health").length'), before)
+        await self.page.evaluate("window.driveMode = 'roller'; window.modeSwitching = false; window.health = {healthy:true}")
+        await self.page.wait_for_function('!modeSwitchPending')
+        self.assertIn('已切换到轮滑', await self.page.locator('#drive-mode-status').text_content())
+
+    async def test_unavailable_current_mode_can_reload_without_premature_success(self):
+        await self.mock_modes()
+        await self.page.evaluate("window.health = {healthy:false, reason:'policy unavailable: failed roller load'}; window.modeSwitching = false")
+        await self.page.evaluate('poll()')
+        button = self.page.locator('[data-drive-mode="walk"]')
+        self.assertTrue(await button.is_enabled())
+        await self.page.evaluate("window.modeSwitching = true")
+        await button.click()
+        await self.page.wait_for_function("window.calls.some(c => c.method === 'robot.setMode')")
+        await self.page.wait_for_timeout(250)
+        self.assertTrue(await self.page.evaluate('modeSwitchPending'))
+        self.assertNotIn('已切换到', await self.page.locator('#drive-mode-status').text_content())
+        await self.page.evaluate("window.modeSwitching = false; window.health = {healthy:true}; window.models.walk = 'walk_v2.9.onnx'")
+        await self.page.wait_for_function('!modeSwitchPending')
+        self.assertIn('已切换到步行，ONNX=walk_v2.9.onnx', await self.page.locator('#drive-mode-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.setMode")'), [
+            {"method": "robot.setMode", "params": {"mode": "walk"}},
+        ])
+
+    async def test_disconnect_cancels_mode_confirmation_without_retry(self):
+        await self.mock_modes()
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        await self.page.wait_for_function("window.calls.some(c => c.method === 'robot.setMode')")
+        await self.page.evaluate("stopTelemetry(); window.driveMode = 'roller'")
+        await self.page.wait_for_timeout(250)
+        self.assertIn('无法确认模式切换结果', await self.page.locator('#drive-mode-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.setMode").length'), 1)
+
+    async def test_mode_timeout_is_visible_without_retry(self):
+        await self.mock_modes()
+        await self.page.evaluate("""() => {
+          let clock = 0;
+          performance.now = () => { clock += 21000; return clock; };
+        }""")
+        await self.page.locator('[data-drive-mode="roller"]').click()
+        await self.page.wait_for_function('!modeSwitchPending')
+        self.assertIn('未确认模式切换完成', await self.page.locator('#drive-mode-status').text_content())
+        self.assertEqual(await self.page.evaluate('window.calls.filter(c => c.method === "robot.setMode").length'), 1)
+
     async def test_enable_requests_explicit_standup(self):
         await self.start()
         command = await self.page.evaluate("window.calls.filter(c => c.method === 'robot.enable').at(-1)")

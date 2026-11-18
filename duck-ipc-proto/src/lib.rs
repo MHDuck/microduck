@@ -435,10 +435,10 @@ pub mod method {
 
     /// Switch drive mode: `walk` or `roller`.
     ///
-    /// Held on the gamepad's D-pad up, as the prototype held it — putting wheels on a duck is a
-    /// thing you do in the room with it, not from a laptop. The robot returns to its home pose,
+    /// Used by the keyboard, gamepad, web console and app. The robot returns to its home pose,
     /// loads the other mode's policies, and drives again; the config is untouched, so a reboot
-    /// comes back in the configured mode.
+    /// comes back in the configured mode. Acceptance only queues the request; read ROBOT_MODE
+    /// and ROBOT_HEALTH to confirm that loading succeeded.
     pub const ROBOT_SET_MODE: &str = "robot.setMode";
 
     /// Turn the connection into a stream of [`ROBOT_STATE`] notifications.
@@ -1842,6 +1842,8 @@ pub struct ModeResult {
     /// `"walk"` or `"roller"`. A string rather than an enum so a client older than a new
     /// mode reports it instead of failing to parse the answer.
     pub mode: String,
+    /// A mode request is queued, homing or loading. Wait until false before checking its result.
+    pub switching: bool,
 }
 
 /// How often a subscriber wants [`method::ROBOT_STATE`].
@@ -3979,6 +3981,16 @@ macro_rules! log_startup_identity {
 mod tests {
     use super::test_support::every_call;
     use super::*;
+
+    #[test]
+    fn mode_result_accepts_older_peers_without_switching() {
+        let old: ModeResult = serde_json::from_str(r#"{"mode":"walk"}"#).unwrap();
+        assert!(!old.switching);
+        let pending: ModeResult =
+            serde_json::from_str(r#"{"mode":"walk","switching":true}"#).unwrap();
+        assert!(pending.switching);
+        assert_eq!(serde_json::to_value(pending).unwrap()["switching"], true);
+    }
 
     #[test]
     fn joints_defaults_to_status_and_strictly_roundtrips_selected_bus_id() {

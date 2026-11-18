@@ -28,7 +28,7 @@ class DeploymentTests(unittest.TestCase):
         self.log = self.root / "calls"
         self.env = dict(os.environ, HOME=str(self.home), REMOTE=str(self.remote), STUB_BIN=str(self.bin),
                         CALLS=str(self.log), PATH=f"{self.bin}:/usr/bin:/bin")
-        for key in ("PYTHON", "VIRTUAL_ENV", "PYTHONPATH", "DUCK_DEV_SECRET_KEY"):
+        for key in ("PYTHON", "VIRTUAL_ENV", "PYTHONPATH", "DUCK_DEV_SECRET_KEY", "DUCK_PACKAGE_OUT"):
             self.env.pop(key, None)
 
     def write(self, path, contents):
@@ -57,7 +57,7 @@ class DeploymentTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def test_release_entrypoints_accept_sh_and_bash_from_another_directory(self):
-        for name in ("xh_push_update.sh", "xh_push_gitee.sh"):
+        for name in ("xh_push_factory.sh", "xh_push_gitee.sh"):
             script = self.write(self.root / "source with spaces" / name, (ROOT / name).read_text())
             for shell in ("sh", "bash"):
                 with self.subTest(script=name, shell=shell):
@@ -92,14 +92,31 @@ elif sys.argv[1] == 'board':
 elif 'package' not in sys.argv:
     sys.exit('unsigned package must not generate keys or sign')
 """)
+        factory_marker = self.write(self.root / "dist/MicroDuck-Factory/factory-edit.txt", "keep factory")
+        package_output = self.root / "isolated artifacts"
         self.env.update(DUCK_RELEASE_VERSION="0.10.6", DUCK_CHANGELOG_FILE="notes.txt",
-                        CARGO_TARGET_DIR=str(self.root / "build"))
+                        CARGO_TARGET_DIR=str(self.root / "build"), DUCK_PACKAGE_OUT=str(package_output))
         self.run_script(script, "--unsigned", "--package-only")
-        self.assertTrue(any(call[0] == "cargo" and "package" in call for call in self.calls()))
+        package_call = next(call for call in self.calls() if call[0] == "cargo" and "package" in call)
+        self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
+        self.assertEqual(factory_marker.read_text(), "keep factory")
         self.assertFalse(any(call[0] in ("ssh", "scp") for call in self.calls()))
         self.assertFalse((self.home / ".duck-keys").exists())
         result = self.run_script(script, "--package-only", success=False)
         self.assertIn("set DUCK_DEV_SECRET_KEY", result.stderr)
+
+    def test_isolated_package_output_rejects_deployment_and_existing_paths(self):
+        script = self.write(self.root / "scripts/dev-push.sh", (ROOT / "scripts/dev-push.sh").read_text())
+        self.env["DUCK_PACKAGE_OUT"] = str(self.root / "fresh output")
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("requires --package-only", result.stderr)
+        existing = self.root / "existing output"
+        marker = self.write(existing / "keep", "existing kit")
+        self.env["DUCK_PACKAGE_OUT"] = str(existing)
+        result = self.run_script(script, "--package-only", "--unsigned", success=False)
+        self.assertIn("must be a new directory", result.stderr)
+        self.assertEqual(marker.read_text(), "existing kit")
+        self.assertEqual(self.calls(), [])
 
     def speech_fixture(self):
         speech = self.root / "speech"

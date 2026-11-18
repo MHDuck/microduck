@@ -19,6 +19,8 @@ public static class FakeSsh {
         try {
             var callLog = Environment.GetEnvironmentVariable("XH_TEST_SSH_LOG");
             if (!String.IsNullOrEmpty(callLog)) File.AppendAllText(callLog, "called\n");
+            var board = Environment.GetEnvironmentVariable("XH_TEST_EXPECTED_BOARD");
+            if (!String.IsNullOrEmpty(board)) Check(Array.IndexOf(args, board) >= 0, "Incorrect target board");
             Check(Environment.CommandLine.Length < 30000, "SSH command line approaches the Windows limit");
             var encoded = Regex.Match(String.Join(" ", args), @"echo ([A-Za-z0-9+/=]+) \| base64 -d");
             Check(encoded.Success, "Missing helper command encoding");
@@ -97,11 +99,16 @@ public static class FakeSsh {
 $ErrorActionPreference = 'Stop'
 function Read-Host {
     param([string]$Prompt, [switch]$AsSecureString)
-    if (-not $AsSecureString) { throw 'Unexpected interactive input' }
+    if (-not $AsSecureString) {
+        if ($env:XH_TEST_PROMPT_BOARD -ne '1') { throw 'Unexpected interactive input' }
+        return $env:XH_TEST_BOARD_ANSWER
+    }
     ConvertTo-SecureString 'factory-test-only' -AsPlainText -Force
 }
 $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
-& ([scriptblock]::Create($source.Replace('$PSScriptRoot', '$env:XH_TEST_FIXTURE'))) -Board 'test@invalid.example'
+$launch = [scriptblock]::Create($source.Replace('$PSScriptRoot', '$env:XH_TEST_FIXTURE'))
+if ($env:XH_TEST_PROMPT_BOARD -eq '1') { & $launch }
+else { & $launch -Board 'test@invalid.example' }
 '@
     $runnerPath = Join-Path $scratch 'run.ps1'
     [IO.File]::WriteAllText($runnerPath, $runner, (New-Object Text.UTF8Encoding($true)))
@@ -115,6 +122,7 @@ $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
     $start.EnvironmentVariables['PATH'] = $scratch + ';' + $env:PATH
     $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $PackageRoot
     $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = $launcher
+    $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = 'test@invalid.example'
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
@@ -151,6 +159,24 @@ $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
         }
     }
     Write-Output 'MINIMAL_PACKAGE_PASS: one payload file accepted, empty package rejected before SSH, progress logged without password'
+    [IO.File]::WriteAllText((Join-Path $minimalRoot 'bin/configd'), 'fixture binary')
+    $start.EnvironmentVariables['XH_TEST_PROMPT_BOARD'] = '1'
+    foreach ($answer in @(' factory@192.0.2.123 ', '', '-invalid')) {
+        [IO.File]::Delete($sshLog)
+        $start.EnvironmentVariables['XH_TEST_BOARD_ANSWER'] = $answer
+        $expectedBoard = $answer.Trim()
+        if (-not $expectedBoard) { $expectedBoard = 'radxa@192.168.3.182' }
+        $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = $expectedBoard
+        $process = [Diagnostics.Process]::Start($start)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Board prompt regression test timed out' }
+        $output = $stdout.Result + $stderr.Result
+        if ($answer -eq '-invalid') {
+            if ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) { throw "Invalid board was not rejected before SSH: $output" }
+        } elseif ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 2 payload files') { throw $output }
+    }
+    Write-Output 'BOARD_PROMPT_PASS: custom and default targets received by SSH; invalid option rejected before SSH'
 } finally {
     # Only delete the explicitly created temporary test directory, never the supplied package.
     $resolved = [IO.Path]::GetFullPath($scratch)

@@ -546,11 +546,13 @@ pub struct PolicyParams {
     /// `walk` (default) or `roller`. Changes which policies load *and* the tuning defaults
     /// below — every unset field resolves per mode, so a roller robot needs one line.
     pub mode: Mode,
-    /// Policy paths. Absent means the mode's default inside the release directory, so a
-    /// normal update ships them; point one elsewhere to try a build without cutting a
-    /// release. The literal `"none"` disables a slot outright — the prototype's convention.
+    /// Walking locomotion policy. Absent means the release's alpha_walking.onnx.
+    /// Walking and roller paths stay independent when the mode changes; neither accepts `"none"`.
     pub walk: Option<PathBuf>,
-    /// Standing policy. Without one the walking policy runs at every velocity.
+    /// Roller locomotion policy. Absent means the release's roller.onnx.
+    pub roller: Option<PathBuf>,
+    /// Standing policy. Without one the locomotion policy runs at every velocity.
+    /// Optional skill paths resolve per mode when absent; `"none"` disables a slot outright.
     pub stand: Option<PathBuf>,
     /// Measured standing-pose correction, bound to the standing model's SHA-256.
     pub stand_calibration: Option<PathBuf>,
@@ -619,6 +621,7 @@ fn is_none_sentinel(path: &std::path::Path) -> bool {
 pub struct ResolvedPolicy {
     pub enabled: bool,
     pub mode: Mode,
+    /// Active locomotion model, selected from `PolicyParams::walk` or `PolicyParams::roller`.
     pub walk: PathBuf,
     pub stand: Option<PathBuf>,
     pub stand_calibration: Option<PathBuf>,
@@ -665,8 +668,9 @@ impl PolicyParams {
             }
         };
 
-        let (walk_default, stand, sitstand, ground_pick, kick) = match self.mode {
+        let (locomotion, walk_default, stand, sitstand, ground_pick, kick) = match self.mode {
             Mode::Walk => (
+                &self.walk,
                 "alpha_walking.onnx",
                 Some("alpha_stand.onnx"),
                 Some("alpha_sitstand.onnx"),
@@ -680,6 +684,7 @@ impl PolicyParams {
             // mode and then skips every standing transition while `roller_mode` is set, so
             // it never runs — not loading it is the same robot without the dead session.
             Mode::Roller => (
+                &self.roller,
                 "roller.onnx",
                 None,
                 Some("alpha_sitstand.onnx"),
@@ -691,7 +696,7 @@ impl PolicyParams {
         ResolvedPolicy {
             enabled: self.enabled,
             mode: self.mode,
-            walk: path(&self.walk, Some(walk_default)).expect("walk always has a default"),
+            walk: locomotion.clone().unwrap_or_else(|| release(walk_default)),
             stand: path(&self.stand, stand),
             stand_calibration: self
                 .stand_calibration
@@ -799,6 +804,7 @@ impl Default for PolicyParams {
             enabled: true,
             mode: Mode::Walk,
             walk: None,
+            roller: None,
             stand: None,
             stand_calibration: None,
             sitstand: None,
@@ -1098,6 +1104,8 @@ impl Default for UpdateGate {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParamsError {
+    #[error("{path}: policy.{slot} cannot be \"none\"; unset it to use the release's model")]
+    LocomotionPolicy { path: String, slot: &'static str },
     #[error("{path}: policy.joint_offset must contain 14 finite radians, with no mouth slot")]
     JointOffset { path: String },
     #[error("reading {path}: {source}")]
@@ -1210,6 +1218,14 @@ impl Params {
     /// Reject values that would produce a loop that cannot work, at startup rather than as
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
+        for (slot, model) in [("walk", &self.policy.walk), ("roller", &self.policy.roller)] {
+            if model.as_deref().is_some_and(is_none_sentinel) {
+                return Err(ParamsError::LocomotionPolicy {
+                    path: path.display().to_string(),
+                    slot,
+                });
+            }
+        }
         if self
             .policy
             .joint_offset
@@ -1782,6 +1798,70 @@ mod tests {
         );
         assert_eq!(p.legs_lowpass, None);
         assert_eq!(p.gain, 5, "variant default, not the drive mode");
+    }
+
+    #[test]
+    fn deployed_modes_keep_independent_locomotion_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), include_str!("../../deploy/robotd.toml"));
+        let mut params = Params::load(&path, true).unwrap();
+        let walking = params.resolved_policy();
+        assert_eq!(walking.mode, Mode::Walk);
+        assert!(walking.walk.ends_with("walk_v2.9.onnx"));
+        let configured_walk = params.policy.walk.clone();
+        let configured_roller = params.policy.roller.clone();
+
+        params.policy.mode = Mode::Roller;
+        std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
+        params = Params::load(&path, true).unwrap();
+        let roller = params.resolved_policy();
+        assert!(roller.walk.ends_with("rollerswalk_v1.0.onnx"));
+        assert_eq!(roller.ground_pick, walking.ground_pick);
+        assert_eq!(roller.gain, walking.gain);
+        assert_eq!(roller.action_scale, walking.action_scale);
+        assert_eq!(params.policy.walk, configured_walk);
+        assert_eq!(params.policy.roller, configured_roller);
+
+        params.policy.mode = Mode::Walk;
+        assert_eq!(params.resolved_policy(), walking);
+    }
+
+    #[test]
+    fn each_locomotion_mode_uses_its_own_default() {
+        let mut policy = PolicyParams {
+            mode: Mode::Roller,
+            walk: Some("custom_walk.onnx".into()),
+            ..PolicyParams::default()
+        };
+        assert!(policy.resolved().walk.ends_with("policies/roller.onnx"));
+        policy.mode = Mode::Walk;
+        policy.walk = None;
+        policy.roller = Some("custom_roller.onnx".into());
+        assert!(
+            policy
+                .resolved()
+                .walk
+                .ends_with("policies/alpha_walking.onnx")
+        );
+    }
+
+    #[test]
+    fn locomotion_models_cannot_be_disabled_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in ["walk", "roller"] {
+            for slot in ["walk", "roller"] {
+                for sentinel in ["none", "None", "NONE"] {
+                    let path = write(
+                        dir.path(),
+                        &format!("[policy]\nmode = \"{mode}\"\n{slot} = \"{sentinel}\"\n"),
+                    );
+                    assert!(matches!(
+                        Params::load(&path, true),
+                        Err(ParamsError::LocomotionPolicy { slot: rejected, .. }) if rejected == slot
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

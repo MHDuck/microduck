@@ -518,6 +518,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mode_switch_reaches_robotd_and_preserves_acceptance_or_refusal() {
+        for mode in ["roller", "walk"] {
+            for result in [
+                r#"{"accepted":true}"#,
+                r#"{"accepted":false,"reason":"safety protection latched"}"#,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let reply = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{result}}}"#);
+                let mut robot_seen = fake_daemon(dir.path(), "robotd.sock", vec![reply.clone()]);
+                let mut h = harness(sockets_in(dir.path()), dir);
+                let request = format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"robot.setMode","params":{{"mode":"{mode}"}}}}"#
+                );
+                h.from_peer.send(request.clone()).await.unwrap();
+                let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(robot_seen.recv().await.unwrap(), request);
+                assert_eq!(received, reply);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn robot_restart_uses_configd_and_preserves_its_rpc_reply() {
         for reply in [
             r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#,

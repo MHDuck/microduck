@@ -1,8 +1,14 @@
 MicroDuck Windows 更新工具
 
 在 Windows 双击 Update-MicroDuck.cmd，或运行 Update-MicroDuck.ps1。
-按需修改 PS1 开头的 $Board，默认 radxa@192.168.3.182。
+按提示输入主板地址（用户名@IP 或主机名），直接回车使用 radxa@192.168.3.182，无需修改脚本。
+命令行也可通过 -Board 指定地址，例如 .\Update-MicroDuck.ps1 -Board radxa@192.168.3.183。
 仅输入一次主板密码，SSH 和 sudo 共用。需要 Windows PowerShell 5.1、OpenSSH 客户端。
+
+使用前请先给新 Duck 写入项目标准系统镜像，并确认主板已能通过 SSH 登录。
+主板应已有标准 MicroDuck 0.10.x 安装、运行依赖和 systemd 服务，且
+/opt/robot/daemon/current 指向 /opt/robot/daemon/releases/ 下的已安装版本。
+本工具在此基础上部署更新；不负责给空白主板刷系统或安装基础运行环境。
 
 执行流程：
 1. 连接主板，上传本目录中保留的文件到临时目录。

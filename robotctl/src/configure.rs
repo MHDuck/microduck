@@ -180,7 +180,12 @@ impl Model {
     /// defaults, release-relative paths, the mic's mode-dependent switch. Parsed from the
     /// pending state, so flipping `mode` updates every hint that depends on it.
     fn resolved_hint(&self, key: &str) -> Option<String> {
-        let params: Params = toml::from_str(&self.rendered()).ok()?;
+        let mut params: Params = toml::from_str(&self.rendered()).ok()?;
+        match key {
+            "policy.walk" => params.policy.mode = robotd_params::Mode::Walk,
+            "policy.roller" => params.policy.mode = robotd_params::Mode::Roller,
+            _ => {}
+        }
         let policy = params.resolved_policy();
         let path = |p: Option<std::path::PathBuf>| {
             Some(match p {
@@ -190,7 +195,7 @@ impl Model {
         };
         let float = |f: f64| Some(f.to_string());
         match key {
-            "policy.walk" => Some(policy.walk.display().to_string()),
+            "policy.walk" | "policy.roller" => Some(policy.walk.display().to_string()),
             "policy.stand" => path(policy.stand),
             "policy.sitstand" => path(policy.sitstand),
             "policy.ground_pick" => path(policy.ground_pick),
@@ -1230,6 +1235,18 @@ mod tests {
         // A set key hints nothing — the value speaks for itself.
         m.edit(entry("policy.legs_lowpass"), "0.6").expect("edits");
         assert_eq!(hint(&m, "policy.legs_lowpass"), None);
+    }
+
+    #[test]
+    fn locomotion_path_hints_stay_independent_of_the_selected_mode() {
+        let mut m = model("");
+        for mode in ["walk", "roller"] {
+            m.edit(entry("policy.mode"), mode).unwrap();
+            let walk = m.resolved_hint("policy.walk").unwrap();
+            let roller = m.resolved_hint("policy.roller").unwrap();
+            assert!(walk.ends_with("alpha_walking.onnx"), "{walk}");
+            assert!(roller.ends_with("roller.onnx"), "{roller}");
+        }
     }
 
     /// The whole first screen renders without panicking, features first — the same

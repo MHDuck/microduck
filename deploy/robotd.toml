@@ -145,8 +145,8 @@ enabled = true
 
 # Drive mode: "walk" (legs, the default) or "roller". The mode changes which policies load
 # AND the tuning defaults below — every value left unset resolves per mode, so switching a
-# robot to the roller is this one line plus `systemctl restart robotd`. The roller preset
-# uses roller.onnx as the locomotion policy and the crouch on the ground-pick trigger
+# robot to the roller selects policy.roller without replacing policy.walk. The default
+# roller preset uses roller.onnx and the crouch on the ground-pick trigger
 # (3.0 s, scale 1.0), with the same unfiltered actions as walking. Only the standing
 # network stays out: the prototype loads it in roller
 # mode and then never runs it, standing transitions being skipped on wheels.
@@ -154,6 +154,7 @@ enabled = true
 gain = 5
 mode = "walk"
 walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
+roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_v2.11.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
 ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-param([string]$Board = 'radxa@192.168.3.182')
+param([string]$Board = '')
 $ErrorActionPreference = 'Stop'
 $transcriptStarted = $false
 
@@ -34,6 +34,12 @@ try {
         }
     )
     if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
+    if ([string]::IsNullOrWhiteSpace($Board)) {
+        $Board = Read-Host '主板地址（用户名@IP 或主机名，直接回车使用 radxa@192.168.3.182）'
+        if ([string]::IsNullOrWhiteSpace($Board)) { $Board = 'radxa@192.168.3.182' }
+    }
+    $Board = $Board.Trim()
+    if ($Board -match '(^-|\s)') { throw '主板地址不能以 - 开头或包含空格，请输入 用户名@IP 或主机名。' }
     Write-Host "更新包 $packageVersion：目标 $Board，更新 $($files.Count - 1) 个现有文件。"
     $payload = @($files | ForEach-Object { $_.FullName })
     $receive = foreach ($file in $files) {

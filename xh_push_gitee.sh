@@ -59,11 +59,18 @@ if [ "$mode" != publish-only ]; then
         apk="APP/dist/MicroDuck-${apk_version}.apk"
     fi
     [ -f "$apk" ] || { echo "APK not found: $apk" >&2; exit 1; }
-    # dev-push recreates dist, so preserve an explicitly supplied APK outside it first.
+    # Build apart from dist so the factory kit and a failed previous release stay intact.
     apk_copy=$(mktemp -d)
     trap 'rm -rf -- "$apk_copy"' EXIT
     cp -- "$apk" "$apk_copy/$(basename -- "$apk")"
-    DUCK_RELEASE_VERSION="$version" DUCK_CHANGELOG_FILE="$notes" sh scripts/dev-push.sh --package-only
+    DUCK_RELEASE_VERSION="$version" DUCK_CHANGELOG_FILE="$notes" \
+        DUCK_PACKAGE_OUT="$apk_copy/artifacts" sh scripts/dev-push.sh --package-only
+    mkdir -p dist
+    cp -- "$apk_copy/artifacts/"* dist/
+    # The customer release has exactly one selected APK; factory APKs live in their own folder.
+    for previous_apk in dist/*.apk; do
+        [ ! -f "$previous_apk" ] || rm -- "$previous_apk"
+    done
     cp -- "$apk_copy/$(basename -- "$apk")" dist/
 elif [ -n "$apk" ]; then
     [ -f "$apk" ] || { echo "APK not found: $apk" >&2; exit 1; }

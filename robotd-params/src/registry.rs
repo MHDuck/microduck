@@ -150,6 +150,11 @@ pub const REGISTRY: &[Entry] = &[
         "Walking policy; unset = the release's",
     ),
     entry(
+        "policy.roller",
+        Kind::OptionalPath,
+        "Roller policy; unset = the release's roller.onnx; independent of walking",
+    ),
+    entry(
         "policy.stand",
         Kind::OptionalPath,
         "Standing policy; unset = the release's",

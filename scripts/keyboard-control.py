@@ -104,6 +104,37 @@ def velocity_status(velocity):
     return f"指令 VX={vx:+.2f} VY={vy:+.2f} m/s VTHETA={vtheta:+.2f} rad/s"
 
 
+def switch_drive_mode(call, check_cancel):
+    """Wait for the loaded mode, not just the acknowledgement of the request."""
+    current = call("robot.mode", {})["mode"]
+    if current not in ("walk", "roller"):
+        raise RuntimeError(f"未知行走模式：{current}")
+    target = "roller" if current == "walk" else "walk"
+    result = call("robot.setMode", {"mode": target})
+    if result.get("accepted") is not True:
+        raise RuntimeError(result.get("reason") or "模式切换未被接受")
+    label = "轮滑（rollers）" if target == "roller" else "步行"
+    print(f"\r\033[K已请求切换到{label}，等待模型加载……", flush=True)
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        check_cancel()
+        mode = call("robot.mode", {})
+        if mode.get("switching") is True:
+            time.sleep(0.1)
+            continue
+        health = call("robot.health", {})
+        if str(health.get("reason", "")).startswith("policy unavailable:"):
+            raise RuntimeError(health["reason"])
+        if mode.get("mode") == target:
+            models = call("robot.subscribe", {"hz": 10})
+            if models.get("unavailable"):
+                raise RuntimeError(models["unavailable"])
+            print(f"\r\033[K已切换到{label}，ONNX={models.get('walk') or '未上报'}。", flush=True)
+            return target, models
+        time.sleep(0.1)
+    raise TimeoutError("未确认模式切换完成；请查看 robotd 状态和日志，不会自动重试")
+
+
 def choose_emotion(emotions, previous, rng):
     choices = [name for name in emotions if name != previous] or list(emotions)
     return rng.choice(choices)
@@ -235,9 +266,11 @@ class RobotdDiagnostics:
         self._state = (None, 0.0)
         self._health = {}
         self._health_error = ""
+        self._health_warning = ""
         self._phase = None
         self._fall_config = None
         self._models = {}
+        self.drive_mode = None
         self._policy = None
         if socket_path == "/run/robotd.sock":
             try:
@@ -272,6 +305,7 @@ class RobotdDiagnostics:
                     while not self._stop.is_set():
                         if time.monotonic() >= next_health:
                             stream.sendall(b'{"jsonrpc":"2.0","id":3,"method":"robot.health","params":{}}\n')
+                            stream.sendall(b'{"jsonrpc":"2.0","id":4,"method":"robot.mode","params":{}}\n')
                             if self.runtime_verbose:
                                 stream.sendall(b'{"jsonrpc":"2.0","id":2,"method":"robot.subscribe","params":{"hz":10}}\n')
                             next_health = time.monotonic() + 1.0
@@ -296,22 +330,31 @@ class RobotdDiagnostics:
                             elif message.get("id") == 2:
                                 self._models = result
                             elif message.get("id") == 3:
-                                self._health = result
-                                self._health_error = "" if result.get("healthy") else str(
-                                    result.get("reason") or "robotd 健康检查未通过"
-                                )
-                                if self._health_error:
-                                    self.report(self._health_error)
+                                self._accept_health(result)
+                            elif message.get("id") == 4:
+                                self.drive_mode = result.get("mode")
             except (OSError, ValueError, RuntimeError) as error:
                 self._state = (None, 0.0)
                 self._health = {}
                 self._health_error = str(error)
+                self._health_warning = ""
                 self._phase = self._fall_config = None
                 self._models = {}
+                self.drive_mode = None
                 self._policy = None
                 if not self._stop.is_set():
                     self.report(f"实时状态未连接：{error}；正在重连")
                     self._stop.wait(0.5)
+
+    def _accept_health(self, result):
+        self._health = result
+        self._health_error = "" if result.get("healthy") else str(
+            result.get("reason") or "robotd 健康检查未通过"
+        )
+        transient = self.brief_error(self._health_error) == "控制循环异常"
+        self._health_warning = "控制循环异常" if transient else ""
+        if self._health_error:
+            self.report(self._health_error, latch=not transient)
 
     def _accept_state(self, state):
         if not isinstance(state, dict):
@@ -473,7 +516,8 @@ class RobotdDiagnostics:
                 status = "倾倒中"
             elif policy in ("walk", "roller"):
                 moving = any(abs(value) > 0.001 for value in movement.get("applied", []))
-                status = ("轮式行走中" if policy == "roller" else "行走中") if moving else "站立中"
+                roller = self.drive_mode == "roller" or policy == "roller"
+                status = ("轮滑中" if roller else "行走中") if moving else ("轮滑待命" if roller else "站立中")
             else:
                 status = {
                     "stand": "站立中", "homing": "准备站立", "limp_pose": "恢复站姿中",
@@ -482,7 +526,7 @@ class RobotdDiagnostics:
                     "ground_pick": "拾取中", "roulade": "翻滚中",
                     "held": "控制暂停" if enabled else "未启用，按 ENTER，启动 DUCK",
                 }.get(policy, "动作执行中")
-        return self.last_error or status
+        return self.last_error or self._health_warning or status
 
     def model_name(self, policy):
         if policy in ("held", "protection", "homing", "limp_fall", "limp_pose"):
@@ -499,14 +543,14 @@ class RobotdDiagnostics:
         return (f"t={state.get('t', 0):.3f}s 策略={policy}，ONNX={self.model_name(policy)}；"
                 f"指令={movement.get('requested')}，应用={movement.get('applied')}；{self.state_status()}")
 
-    def report(self, message, *, fault=True, summary=None, runtime=False):
+    def report(self, message, *, fault=True, summary=None, runtime=False, latch=True):
         message = re.sub(r"\x1b\[[0-9;]*m", "", message).strip()
         if not runtime:
             message = re.sub(r"^\d{4}-\d\d-\d\dT\S+\s+", "", message)
         if not message or message == self._previous:
             return
         self._previous = message
-        if fault:
+        if fault and latch:
             brief = summary or self.brief_error(message)
             if brief == STANDUP_FAILED:
                 self.recovery_failed = True
@@ -786,7 +830,7 @@ def main():
             print("头部：W/S 俯仰、A/D 偏航、I/K 颈部俯仰、J/L 侧倾；身体：W/S 高度、I/K 俯仰、J/L 侧倾。")
             print("姿态按键逐次调整，松开保持；空格同时将当前姿态归零。")
             print("G = A 拾取  Z/V = LB/RB 踢腿  X 翻滚（长按连续）  R/F = RT/LT 张嘴与声音。")
-            print("M 长按 3 秒切换步行/轮式  P 长按 2 秒坐下并关机；单次按住只触发一次。")
+            print("M 长按 3 秒切换步行/轮滑（rollers），完成后显示 ONNX；P 长按 2 秒坐下并关机。")
             print("终端以按键重复估算长按和松开；R/F/X 松开约 0.3 秒释放，开关类按键两次点按请间隔 1 秒以上。")
             print("H 开启/关闭行走随机讲话；只在速度指令非零时发声，R/F 手动发声期间暂停。")
             print("退出会卸力，请先托住机器人；默认连接还会停止 robotd 服务。")
@@ -1023,13 +1067,25 @@ def main():
                                     roll_until = rt_until = lt_until = 0.0
                                     call("robot.stop", {})
                                     if key == "m":
-                                        result = call("robot.mode", {}, allow_refusal=True)
-                                        if result is None:
-                                            continue
-                                        current_mode = result["mode"]
-                                        target = "roller" if current_mode == "walk" else "walk"
-                                        if call("robot.setMode", {"mode": target}, allow_refusal=True) is not None:
-                                            print(f"\r\033[K已请求切换到 {target}。", flush=True)
+                                        walking_voice.set_moving(False)
+                                        mode = "drive"
+                                        send("robot.pose", {"active": False})
+                                        if mouth_active:
+                                            send("robot.mouth", {"open": 0.0})
+                                        if wheee_active:
+                                            send("robot.sound", {"tag": "wheee", "hold": False})
+                                        mouth_active = wheee_active = False
+                                        try:
+                                            diagnostics.drive_mode, diagnostics._models = switch_drive_mode(call, recovery_keys)
+                                        except (OSError, ValueError, RuntimeError) as error:
+                                            diagnostics.report(f"模式切换失败或未确认：{error}")
+                                        if connected:
+                                            # The model query subscribed this socket. As after Enter,
+                                            # reopen it so unread state frames cannot block commands.
+                                            try:
+                                                connect()
+                                            except (OSError, ValueError, RuntimeError) as error:
+                                                disconnected(error)
                                     else:
                                         walking_voice.close()
                                         send("robot.pose", {"active": False})

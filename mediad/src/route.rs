@@ -97,11 +97,9 @@ fn permits(call: &proto::Call) -> bool {
         // which is the condition BLE could not meet.
         RobotShutdown => true,
 
-        // Not this one, even though the peer can watch. A mode switch says "this duck now has
-        // wheels on it", which is a claim about hardware only somebody in the room can make —
-        // and getting it wrong drives the robot with the wrong policy. The pad in that room is
-        // where it belongs.
-        RobotSetMode(_) => false,
+        // The web console and app share the same mode switch as the local keyboard/pad.
+        // robotd owns the transition and reports the loaded mode through robot.mode.
+        RobotSetMode(_) => true,
 
         // ── the streams BLE pointed here ────────────────────────────────────
         //
@@ -296,6 +294,7 @@ mod tests {
                     | proto::Call::RobotHead(_)
                     | proto::Call::RobotLook(_)
                     | proto::Call::RobotStop
+                    | proto::Call::RobotSetMode(_)
                     | proto::Call::RobotSubscribe(_)
                     | proto::Call::TofStream
                     | proto::Call::PadInput

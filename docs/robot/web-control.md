@@ -220,6 +220,51 @@ sudo journalctl -u robotd -n 40 --no-pager -o cat
 
 更多传输细节见 [WebRTC 协议设计](../design/remote-webrtc.md)。
 
+### 轮滑模式测试
+
+`deploy/robotd.toml` 中两个运动模型独立配置：
+
+```toml
+[policy]
+mode = "walk"
+walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
+roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
+```
+
+先将新 `robotd`、`mediad`、键盘脚本、配置和模型一起部署；仅上传 ONNX 或只更新 APP
+不能启用本次功能。已有板端环境可使用 `sh xh_push.sh --build <用户@地址>`，该命令会更新
+配置并重启服务。APP 安装对应新版 APK；使用可选 Python 扩展服务的用户还需同步更新
+`APP/board/duck_app_server.py`。
+
+装好轮滑鞋并支撑机器人后，在 `keyboard-control.py` 长按 **M 3 秒**，或点击网页 / APP 的
+**轮滑（rollers）** 按钮。客户端先停止移动，等待模式确认；完成后应显示轮滑模式，活动
+运动模型为 `rollerswalk_v1.0.onnx`。再次长按 M 或点击步行可切回 `walk_v2.9.onnx`。
+切换只影响本次运行，重启仍使用配置中的 `mode`。
+
+第三方客户端在 WebRTC `control` DataChannel 上依次发送（8443 WebSocket 仅用于信令）：
+
+```json
+{"jsonrpc":"2.0","id":401,"method":"robot.stop","params":{}}
+{"jsonrpc":"2.0","id":402,"method":"robot.setMode","params":{"mode":"roller"}}
+{"jsonrpc":"2.0","id":403,"method":"robot.mode","params":{}}
+{"jsonrpc":"2.0","id":404,"method":"robot.health","params":{}}
+{"jsonrpc":"2.0","id":405,"method":"robot.subscribe","params":{"hz":2}}
+```
+
+每次等待前一个响应再继续；`accepted:true` 只表示接收请求。轮询 `robot.mode`，等待
+`switching:false` 且 `mode:"roller"`，并检查 `robot.health` 无模型错误、订阅响应的
+`walk` 为轮滑模型。`switching:true` 期间旧模型错误不能作为本次切换的结果。
+加载失败时机器人保持 HOME，模式不会被标为切换成功；修复文件或配置后重试，或请求
+`{"mode":"walk"}` 恢复步行模型。协议值保持单数 `roller`，界面名称为 rollers。
+
+该模型已离线验证 `obs[1,61] → actions[1,14]`，嘴部不在策略动作中。此次接入沿用现有
+增益与动作缩放；模型元数据标记电机配置为 `luwu`，离线推理通过不代表已验证实机稳定性。
+
+切换时同步加载、预热模型会计入约一秒的控制频率统计窗口，因此可能出现一次
+`control loop at 44.9 Hz, below the 45.0 Hz floor`。后续健康恢复时，键盘状态提示应自动恢复；
+持续低频或停滞仍会报警。键盘获取新模型名称后会重新建立控制连接，避免遥测积压阻塞
+WASD/QE 指令。更新脚本后需退出旧键盘进程并重新运行，已运行进程不会自动加载新文件。
+
 ## 8. 蓝牙名称和 Wi-Fi
 
 协议支持修改机器人名称，网页 WebRTC 路由也允许 `system.setName`。例如在 raw 输入框发送：
@@ -237,14 +282,14 @@ sudo journalctl -u robotd -n 40 --no-pager -o cat
 
 ## 9. 编译和验证
 
-显式起身自动豁免由 `robotd` 执行，已有支持 `stand_up` 的客户端及 `mediad` 无需修改。
-此次更新只需替换 `robotd`。交叉编译：
+轮滑切换需要同时更新 `robotd` 和 `mediad`（含网页资源），并同步配置、ONNX 与客户端脚本。
+交叉编译：
 
 ```bash
-bash build.sh -p robotd --offline
+bash build.sh -p robotd -p mediad --offline
 ```
 
-输出位于 `target/native/aarch64-unknown-linux-gnu/release/robotd`。部署前备份当前二进制，在机器人停止动作后替换并重启服务。不要通过修改全局 `fall_protection` / `overcurrent_protection` 来代替这次有期限的豁免。
+输出位于 `target/native/aarch64-unknown-linux-gnu/release/`。部署前备份当前二进制，在机器人停止动作后替换并重启服务。不要通过修改全局 `fall_protection` / `overcurrent_protection` 来代替显式起身的有期限豁免。
 
 自动测试：
 

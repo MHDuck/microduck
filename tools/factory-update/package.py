@@ -1,5 +1,6 @@
 """Unpack the full release as an editable Windows factory kit, with no signed manifest."""
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -42,13 +43,81 @@ def unpack(artifact, output):
             raise RuntimeError('Could not decompress the release artifact')
 
 
-def package(artifact, apk, output):
-    artifact, apk, output = artifact.resolve(), apk.resolve(), output.resolve()
-    archive_path = output.with_name(output.name + '.zip')
-    if output.exists() or archive_path.exists():
+def checked_target(path):
+    path = path.absolute()
+    for part in (path, *path.parents):
+        if part.is_symlink() or getattr(part, 'is_junction', lambda: False)():
+            raise ValueError(f'Refusing a symlink or junction in factory output: {part}')
+    return path.resolve()
+
+
+def check_output(output, archive_path, replace):
+    for path in (output, archive_path):
+        checked_target(path)
+    if not replace and (output.exists() or archive_path.exists()):
         raise FileExistsError(f'Refusing to overwrite an existing factory kit: {output}')
+    if output.exists() and not output.is_dir():
+        raise ValueError(f'Factory output is not a directory: {output}')
+    if archive_path.exists() and not archive_path.is_file():
+        raise ValueError(f'Factory ZIP is not a regular file: {archive_path}')
+    # A typo in --output must not move a source tree or an unrelated directory.
+    if output.exists() and not all((output / name).is_file() for name in (
+            'version.toml', 'Update-MicroDuck.cmd')):
+        raise ValueError(f'Refusing to replace a directory without factory-kit markers: {output}')
+
+
+def publish(stage, temporary_zip, output, archive_path, replace):
+    check_output(output, archive_path, replace)
+    backup = None
+    moved, installed = [], []
+    if output.exists() or archive_path.exists():
+        backups = checked_target(output.with_name(output.name + '-backups'))
+        backups.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f-')
+        backup = Path(tempfile.mkdtemp(prefix=stamp, dir=backups))
+    try:
+        for target in (output, archive_path):
+            if target.exists():
+                saved = backup / target.name
+                target.rename(saved)
+                moved.append((target, saved))
+        for source, target in ((stage, output), (temporary_zip, archive_path)):
+            source.rename(target)
+            installed.append((source, target))
+    except BaseException as error:
+        rollback_errors = []
+        # Move our new files back into staging; never recursively delete an output path.
+        for source, target in reversed(installed):
+            try:
+                target.rename(source)
+            except OSError as rollback_error:
+                rollback_errors.append(str(rollback_error))
+        for target, saved in reversed(moved):
+            try:
+                saved.rename(target)
+            except OSError as rollback_error:
+                rollback_errors.append(str(rollback_error))
+        if rollback_errors:
+            raise RuntimeError(f'Factory replacement failed; previous files remain in {backup}; '
+                               f'restore errors: {rollback_errors}') from error
+        raise
+    if backup:
+        print(f'Previous factory kit backup: {backup}')
+
+
+def package(artifact, apk, output, *, replace=False):
+    output = checked_target(output)
+    if output == output.parent or any(path.resolve().is_relative_to(output)
+                                     for path in (Path.cwd(), Path.home(), TEMPLATE)):
+        raise ValueError(f'Refusing a root, home or source directory as factory output: {output}')
+    artifact, apk = artifact.resolve(), apk.resolve()
+    archive_path = output.with_name(output.name + '.zip')
+    check_output(output, archive_path, replace)
     if not artifact.is_file() or not apk.is_file():
         raise FileNotFoundError('Both the full daemon tar.zst and APK must exist')
+    if artifact == archive_path or apk == archive_path:
+        raise ValueError('A source file cannot also be the output factory ZIP')
+    # Inputs inside a previous kit are safe: both are fully consumed before it is moved.
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.factory-package-', dir=output.parent) as temporary:
         stage = Path(temporary) / output.name
@@ -69,8 +138,7 @@ def package(artifact, apk, output):
             for path in sorted(stage.rglob('*')):
                 if path.is_file():
                     archive.write(path, path.relative_to(stage.parent).as_posix())
-        stage.rename(output)
-        temporary_zip.rename(archive_path)
+        publish(stage, temporary_zip, output, archive_path, replace)
     print(f'Factory directory: {output}\nFactory ZIP: {archive_path}')
 
 
@@ -79,8 +147,10 @@ def main():
     parser.add_argument('--artifact', required=True, type=Path)
     parser.add_argument('--apk', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--replace', action='store_true',
+                        help='Refresh an existing kit after staging; retain the old directory and ZIP in backups')
     args = parser.parse_args()
-    package(args.artifact, args.apk, args.output)
+    package(args.artifact, args.apk, args.output, replace=args.replace)
 
 
 if __name__ == '__main__':

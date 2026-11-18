@@ -445,6 +445,8 @@ struct RobotState {
     /// rather than read from the params it started as. An `AtomicU8` over [`Mode`] because it is
     /// read on the IPC side and written by the control loop, and there is nothing to allocate.
     mode: AtomicU8,
+    /// Set before acknowledging a request; cleared after publishing its result or cancellation.
+    mode_switching: AtomicBool,
     /// Published by the loop so the IPC side can answer without consulting it.
     fallen: AtomicBool,
     protection_latched: AtomicBool,
@@ -501,6 +503,7 @@ impl RobotState {
             theremin_ready: AtomicBool::new(false),
             chorale_accepted: params.chorale.accept,
             mode: AtomicU8::new(mode_code(params.policy.mode)),
+            mode_switching: AtomicBool::new(false),
             fallen: AtomicBool::new(false),
             protection_latched: AtomicBool::new(false),
             moving: AtomicBool::new(false),
@@ -1921,7 +1924,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 intents.request_relax();
             }
             intents.take_skills();
-            intents.take_mode_switch();
+            let queued_mode = intents.take_mode_switch();
+            if mode_change.take().is_some() || queued_mode.is_some() {
+                state.mode_switching.store(false, Ordering::Release);
+            }
             intents.take_theremin_request();
             intents.take_chorale_request();
             intents.take_chorale_heard();
@@ -2211,11 +2217,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             intents.take_power_request();
             power_request = None;
             intents.take_skills();
-            intents.take_mode_switch();
+            let queued_mode = intents.take_mode_switch();
+            if mode_change.take().is_some() || queued_mode.is_some() {
+                state.mode_switching.store(false, Ordering::Release);
+            }
             bringup = Bringup::Limp;
             mouth_only_torqued = false;
             limp_fall = LimpFall::Idle;
-            mode_change = None;
             was_driving = false;
             hold = coast.known_positions(hold);
             twist_ema = [0.0; 3];
@@ -2344,19 +2352,25 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 // a silent no-op.
                 (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
             },
-            Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
-                Ok(()) => {
-                    tracing::warn!("robot.relax: torque off");
-                    // Back to the start, so the next `init` or Start ramps from wherever the robot
-                    // ends up rather than assuming it is still at the home pose.
-                    bringup = Bringup::Limp;
-                    was_driving = false;
-                    mouth_only_torqued = false;
+            Some(intents::PowerRequest::Relax) => {
+                let queued_mode = intents.take_mode_switch();
+                if mode_change.take().is_some() || queued_mode.is_some() {
+                    state.mode_switching.store(false, Ordering::Release);
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
+                match safety.set_torque(false) {
+                    Ok(()) => {
+                        tracing::warn!("robot.relax: torque off");
+                        // Back to the start, so the next `init` or Start ramps from wherever the robot
+                        // ends up rather than assuming it is still at the home pose.
+                        bringup = Bringup::Limp;
+                        was_driving = false;
+                        mouth_only_torqued = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
+                    }
                 }
-            },
+            }
             Some(intents::PowerRequest::StandUp { .. }) | None => {}
         }
 
@@ -2502,15 +2516,20 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // throughout — the robot holds itself up across the swap rather than sitting down.
         if let Some(code) = intents.take_mode_switch() {
             let target = mode_of(code);
-            if target == policy_params.mode {
+            if mode_change.is_some() {
+                tracing::warn!(mode = target.as_str(), "a mode switch is already in flight");
+            } else if target == policy_params.mode && controller.is_some() {
                 tracing::info!(
                     mode = target.as_str(),
                     "already in that mode; nothing to switch"
                 );
-            } else if mode_change.is_some() {
-                tracing::warn!(mode = target.as_str(), "a mode switch is already in flight");
+                state.mode_switching.store(false, Ordering::Release);
             } else if stand_up_until.is_some() {
                 tracing::warn!("mode switch refused during stand-up recovery");
+                state.mode_switching.store(false, Ordering::Release);
+            } else if powered_off || shutdown_sit.is_some() || sensors.is_none() {
+                tracing::warn!("mode switch refused: shutting down or no joint sample");
+                state.mode_switching.store(false, Ordering::Release);
             } else {
                 tracing::warn!(
                     from = policy_params.mode.as_str(),
@@ -2545,6 +2564,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && battery_v > 0.0
             && battery_v <= duck_control::model::BATTERY_EMPTY_V;
         if !powered_off && shutdown_sit.is_none() && (intents.take_shutdown() || battery_empty) {
+            let queued_mode = intents.take_mode_switch();
+            if mode_change.take().is_some() || queued_mode.is_some() {
+                state.mode_switching.store(false, Ordering::Release);
+            }
             let can_sit = snapshot.enabled
                 && bringup == Bringup::Ready
                 && !safety.fallen()
@@ -2805,20 +2828,26 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             // place where a stalled command stream costs nothing, because the robot is holding a
             // pose rather than mid-stride. Missed ticks in that window are expected.
             if let Some(target) = mode_change.take() {
-                policy_params.mode = target;
-                let cfg = policy_params.resolved_for(params.platform.variant);
+                let mut next_params = policy_params.clone();
+                next_params.mode = target;
+                let cfg = next_params.resolved_for(params.platform.variant);
                 state.policy_error.store(None);
                 controller = build_controller(&cfg, params.safety.limp_fall, &state);
-                // Published together with the mode, and only after the load: a client that reads
-                // `robot.mode` and gets the new one must not then be told the old mode's networks.
-                state.policies.store(Arc::new(PolicyNames::of(&cfg)));
-                state.mode.store(mode_code(target), Ordering::Relaxed);
-                policy_cfg = cfg;
-                tracing::warn!(
-                    mode = target.as_str(),
-                    loaded = controller.is_some(),
-                    "mode switch complete"
-                );
+                if controller.is_some() {
+                    // Publish the new mode only after its model actually loaded. A failed load
+                    // leaves the robot holding HOME and exposes the cause via robot.health.
+                    state.policies.store(Arc::new(PolicyNames::of(&cfg)));
+                    state.mode.store(mode_code(target), Ordering::Relaxed);
+                    policy_params = next_params;
+                    policy_cfg = cfg;
+                    tracing::warn!(mode = target.as_str(), "mode switch complete");
+                } else {
+                    tracing::error!(
+                        mode = target.as_str(),
+                        "mode switch failed; holding the pose"
+                    );
+                }
+                state.mode_switching.store(false, Ordering::Release);
             }
             tracing::warn!("at the home pose; the policy has the robot");
             bringup = Bringup::Ready;
@@ -3389,6 +3418,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
         }
     }
+    state.mode_switching.store(false, Ordering::Release);
     if let Err(e) = safety.set_torque(false) {
         tracing::warn!(error = %e, "cannot cut torque on shutdown");
     } else {
@@ -4134,6 +4164,14 @@ fn dispatch(
                 Some(_) if state.policies.load().walk.is_none() => proto::IntentResult::refused(
                     "no policy on this robot, so there is nothing to switch between",
                 ),
+                Some(_)
+                    if state
+                        .mode_switching
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err() =>
+                {
+                    proto::IntentResult::refused("mode switch already in progress")
+                }
                 Some(mode) => {
                     intents.request_mode_switch(mode_code(mode));
                     proto::IntentResult::accepted()
@@ -4142,14 +4180,18 @@ fn dispatch(
             proto::Response::ok(Some(id), &result)
         }
 
-        proto::Call::RobotMode => proto::Response::ok(
-            Some(id),
-            &proto::ModeResult {
-                mode: mode_of(state.mode.load(Ordering::Relaxed))
-                    .as_str()
-                    .to_owned(),
-            },
-        ),
+        proto::Call::RobotMode => {
+            let switching = state.mode_switching.load(Ordering::Acquire);
+            proto::Response::ok(
+                Some(id),
+                &proto::ModeResult {
+                    mode: mode_of(state.mode.load(Ordering::Relaxed))
+                        .as_str()
+                        .to_owned(),
+                    switching,
+                },
+            )
+        }
 
         // Handled by the caller, which owns the connection; answering here keeps the
         // request/response pairing in one place.
@@ -4747,15 +4789,26 @@ mod tests {
 
         // Default params name a walking bundle, so there is something to switch between.
         assert!(set("roller").accepted, "a real mode is accepted");
+        let pending: proto::ModeResult = dispatch(&s, &intents, id(), &proto::Call::RobotMode)
+            .result_as()
+            .unwrap();
+        assert!(pending.switching, "published before the acknowledgement");
+        assert_eq!(pending.mode, "walk", "a queued mode is not a loaded mode");
+        assert!(
+            !set("walk").accepted,
+            "a second request cannot replace an in-flight one"
+        );
         assert_eq!(
             intents.take_mode_switch(),
             Some(mode_code(Mode::Roller)),
             "the loop is the thing that switches; dispatch only queues it"
         );
+        s.mode_switching.store(false, Ordering::Release);
 
         // The same mode is an acceptance, not a refusal: the caller asked for a state.
         assert!(set("walk").accepted);
         assert_eq!(intents.take_mode_switch(), Some(mode_code(Mode::Walk)));
+        s.mode_switching.store(false, Ordering::Release);
 
         let refused = set("hovercraft");
         assert!(!refused.accepted);
@@ -4786,10 +4839,114 @@ mod tests {
         let result: proto::IntentResult =
             serde_json::from_value(response.result.expect("a result")).expect("shape");
         assert!(!result.accepted);
+        assert!(!s.mode_switching.load(Ordering::Acquire));
         assert!(
             result.reason.unwrap_or_default().contains("no policy"),
             "the reason must name the cause"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_mode_load_keeps_the_previous_mode_and_reports_the_error() {
+        let mut params = Params::default();
+        let dir = tempfile::tempdir().unwrap();
+        params.policy.walk = Some(dir.path().join("missing-walk.onnx"));
+        params.policy.roller = Some(dir.path().join("missing-roller.onnx"));
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let old_walk = state.policies.load().walk.clone();
+        let intents = Arc::new(Intents::new());
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            FakeImu::new(),
+            state.clone(),
+            intents.clone(),
+            params,
+            Duration::from_millis(2),
+            noop_poweroff(),
+        ));
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            while state.ticks.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(
+                state.policy_error.load().is_some(),
+                "startup failure is still visible"
+            );
+            let result: proto::IntentResult = dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotSetMode(proto::SetModeParams {
+                    mode: "roller".into(),
+                }),
+            )
+            .result_as()
+            .unwrap();
+            assert!(result.accepted);
+            assert!(state.mode_switching.load(Ordering::Acquire));
+            while state.mode_switching.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        completed.expect("mode load must finish or fail within the home ramp");
+        assert_eq!(mode_of(state.mode.load(Ordering::Relaxed)), Mode::Walk);
+        assert_eq!(state.policies.load().walk, old_walk);
+        assert!(!state.health().healthy);
+        assert!(state.policy_error.load().is_some());
+        assert!(!state.mode_switching.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn relax_cancels_an_in_flight_mode_switch() {
+        let mut params = Params::default();
+        let dir = tempfile::tempdir().unwrap();
+        params.policy.walk = Some(dir.path().join("missing-walk.onnx"));
+        params.policy.roller = Some(dir.path().join("missing-roller.onnx"));
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut states = state.state_tx.subscribe();
+        let intents = Arc::new(Intents::new());
+        let result: proto::IntentResult = dispatch(
+            &state,
+            &intents,
+            proto::Id::Number(1),
+            &proto::Call::RobotSetMode(proto::SetModeParams {
+                mode: "roller".into(),
+            }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(result.accepted);
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            FakeImu::new(),
+            state.clone(),
+            intents.clone(),
+            params,
+            Duration::from_millis(2),
+            noop_poweroff(),
+        ));
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            while states.recv().await.unwrap().policy != "homing" {}
+            assert!(state.mode_switching.load(Ordering::Acquire));
+            dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(2),
+                &proto::Call::RobotRelax,
+            );
+            while state.mode_switching.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        completed.expect("relax must cancel the pending mode switch");
+        assert_eq!(mode_of(state.mode.load(Ordering::Relaxed)), Mode::Walk);
+        assert!(!state.homed.load(Ordering::Relaxed));
     }
 
     /// Roller mode has no standing network, and the published set must say so.

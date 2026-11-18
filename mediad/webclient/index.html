@@ -190,6 +190,11 @@
       Intents are resent at 10 Hz while anything is held: the robot stops on its own 500 ms after
       they stop arriving.
     </p>
+    <div class="row">
+      <button data-drive-mode="walk" disabled>步行</button>
+      <button data-drive-mode="roller" disabled>轮滑 · rollers</button>
+    </div>
+    <p id="drive-mode-status" role="status" aria-live="polite">连接后可切换步行 / 轮滑；切换前停止移动。</p>
   </section>
 
   <section>
@@ -707,6 +712,8 @@ function startTelemetry() {
 
 function stopTelemetry() {
   resetFeatures();
+  if (modeSwitchPending) finishModeSwitch("连接已断开，无法确认模式切换结果；重新连接后检查状态。", true);
+  for (const button of document.querySelectorAll("button[data-drive-mode]")) button.disabled = true;
   if (standUpPending) finishStandUp("连接已断开，无法确认起身结果；重新连接后检查状态。", true);
   clearInterval(healthTimer); healthTimer = null;
   clearInterval(statsTimer); statsTimer = null;
@@ -725,12 +732,20 @@ function stopTelemetry() {
 async function poll() {
   if (!open()) return;
   pollFeatures();
+  let mode;
   try {
-    const mode = await call("robot.mode", {}, true);
+    mode = await call("robot.mode", {}, true);
     $("t-mode").textContent = mode.mode || "–";
   } catch { /* logged by `call` */ }
   try {
     const health = await call("robot.health", {}, true);
+    if (mode) {
+      const unavailable = health.reason?.startsWith("policy unavailable:");
+      for (const button of document.querySelectorAll("button[data-drive-mode]")) {
+        button.disabled = !open() || modeSwitchPending || standUpPending || restartPending || mode.switching === true
+          || (button.dataset.driveMode === mode.mode && !unavailable);
+      }
+    }
     const verdict = health.healthy ? "healthy" : (health.degraded ? "degraded" : "unhealthy");
     $("t-health").textContent = health.reason ? `${verdict} — ${health.reason}` : verdict;
     $("t-health").className = health.healthy ? "" : (health.degraded ? "warn" : "bad");
@@ -835,7 +850,7 @@ function keyTwist() {
 const padTwist = { vx: 0, vy: 0, vyaw: 0 };
 
 function refreshTwist() {
-  if (standUpPending || restartPending) return;
+  if (standUpPending || restartPending || modeSwitchPending) return;
   const fromKeys = keyTwist();
   // The pads win where they are held, because a pad at rest is 0 and adding the two would make a
   // key held while a pad is pushed produce a velocity neither asked for.
@@ -849,14 +864,14 @@ function refreshTwist() {
 }
 
 setInterval(() => {
-  if (sending && !standUpPending && !restartPending) tell("robot.move", { vx: twist.vx, vy: twist.vy, vyaw: twist.vyaw });
+  if (sending && !standUpPending && !restartPending && !modeSwitchPending) tell("robot.move", { vx: twist.vx, vy: twist.vy, vyaw: twist.vyaw });
 }, 1000 / INTENT_HZ);
 
 addEventListener("keydown", (event) => {
   // Keys are the robot's while nothing text-shaped has focus — the raw box in the drawer is a
   // text field, and typing `robot.mode` into it should not walk the robot across the room. The
   // optional call is for a keydown whose target is the document itself, which has no `matches`.
-  if (standUpPending || restartPending || event.target?.matches?.("input, textarea, select")) return;
+  if (standUpPending || restartPending || modeSwitchPending || event.target?.matches?.("input, textarea, select")) return;
   const key = event.key.toLowerCase();
   if (!["w", "a", "s", "d", "q", "e", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(key)) return;
   event.preventDefault();
@@ -884,11 +899,13 @@ function wirePad(pad, knob, onMove) {
     knob.style.top = `${50 + 50 * y}%`;
   };
   pad.addEventListener("pointerdown", (event) => {
+    if (standUpPending || restartPending || modeSwitchPending) return;
     pad.setPointerCapture(event.pointerId);
     const at = read(event);
     draw(at.x, at.y); onMove(at);
   });
   pad.addEventListener("pointermove", (event) => {
+    if (standUpPending || restartPending || modeSwitchPending) return;
     if (!pad.hasPointerCapture(event.pointerId)) return;
     const at = read(event);
     draw(at.x, at.y); onMove(at);
@@ -1032,7 +1049,7 @@ function aim(event) {
 // Its own timer rather than the twist's: a gaze and a velocity are separate intents, and one
 // stopping must not stop the other.
 setInterval(async () => {
-  if (standUpPending || restartPending || !looking || !lookAt || !open()) return;
+  if (standUpPending || restartPending || modeSwitchPending || !looking || !lookAt || !open()) return;
   const point = lookAt;
   try {
     const result = await call("robot.look", point, true);
@@ -1107,6 +1124,71 @@ for (const name of Object.keys(features)) $(`${name}-switch`).onclick = () => se
 
 let standUpPending = false, sawStandUp = false, standUpTimer = null, standUpGeneration = 0;
 let restartPending = false;
+let modeSwitchPending = false, modeSwitchGeneration = 0;
+
+function finishModeSwitch(message, failed = false) {
+  modeSwitchPending = false;
+  modeSwitchGeneration++;
+  keys.clear();
+  sending = looking = false;
+  lookAt = null;
+  for (const axis of [twist, padTwist]) Object.assign(axis, { vx: 0, vy: 0, vyaw: 0 });
+  for (const button of document.querySelectorAll("button[data-drive-mode]")) button.disabled = !open() || restartPending;
+  $("drive-mode-status").textContent = message;
+  $("drive-mode-status").className = failed ? "bad" : "in";
+}
+
+async function setDriveMode(target) {
+  if (!open() || standUpPending || restartPending || modeSwitchPending) return;
+  const generation = ++modeSwitchGeneration;
+  const current = () => modeSwitchPending && generation === modeSwitchGeneration;
+  modeSwitchPending = true;
+  keys.clear();
+  sending = looking = false;
+  lookAt = null;
+  for (const axis of [twist, padTwist]) Object.assign(axis, { vx: 0, vy: 0, vyaw: 0 });
+  for (const button of document.querySelectorAll("button[data-drive-mode]")) button.disabled = true;
+  const label = target === "roller" ? "轮滑（rollers）" : "步行";
+  $("drive-mode-status").className = "";
+  $("drive-mode-status").textContent = `正在停止移动并请求${label}……`;
+  try {
+    const stopped = await call("robot.stop");
+    if (!current()) return;
+    if (stopped?.accepted !== true) throw new Error(stopped?.reason || "停止移动请求未被接受");
+    const result = await call("robot.setMode", { mode: target });
+    if (!current()) return;
+    if (result?.accepted !== true) throw new Error(result?.reason || "模式切换请求被拒绝");
+    $("drive-mode-status").textContent = `已请求${label}，等待模型加载……`;
+    const deadline = performance.now() + 20000;
+    while (current() && performance.now() < deadline) {
+      const mode = await call("robot.mode", {}, true);
+      if (!current()) return;
+      if (mode.switching === true) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        continue;
+      }
+      const health = await call("robot.health", {}, true);
+      if (!current()) return;
+      if (health.reason?.startsWith("policy unavailable:")) throw new Error(health.reason);
+      if (mode.mode === target) {
+        const models = await call("robot.subscribe", { hz: 2 }, true);
+        if (!current()) return;
+        if (models.unavailable) throw new Error(models.unavailable);
+        $("t-mode").textContent = mode.mode;
+        finishModeSwitch(`已切换到${label}，ONNX=${models.walk || "未上报"}。`);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    if (current()) throw new Error("未确认模式切换完成，请检查状态和日志；不会自动重试");
+  } catch (error) {
+    if (current()) finishModeSwitch(`模式切换失败或未确认：${error.message || JSON.stringify(error)}`, true);
+  }
+}
+
+for (const button of document.querySelectorAll("button[data-drive-mode]")) {
+  button.onclick = () => setDriveMode(button.dataset.driveMode);
+}
 
 async function restartRobot() {
   if (restartPending) return;
@@ -1163,7 +1245,7 @@ function finishStandUp(message, failed = false) {
 }
 
 async function standUp() {
-  if (standUpPending || restartPending) return;
+  if (standUpPending || restartPending || modeSwitchPending) return;
   const generation = ++standUpGeneration;
   const current = () => standUpPending && generation === standUpGeneration;
   standUpPending = true;
@@ -1210,7 +1292,9 @@ for (const button of document.querySelectorAll("button[data-call]")) {
   };
 }
 
-$("do").onclick = () => call("robot.do", { skill: $("skill").value }).catch(() => {});
+$("do").onclick = () => {
+  if (!modeSwitchPending) call("robot.do", { skill: $("skill").value }).catch(() => {});
+};
 
 // `wheee` is the held ride: `hold: true` keeps it going and the hold decays on its own if the trues
 // stop arriving, so a page that is closed mid-ride does not leave the robot going "wheee" forever.

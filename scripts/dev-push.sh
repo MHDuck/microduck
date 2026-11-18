@@ -91,6 +91,16 @@ if [ "$UNSIGNED" = yes ] && [ "$PACKAGE_ONLY" != yes ]; then
     exit 2
 fi
 
+# Factory/customer wrappers use a fresh scratch directory so packaging cannot erase a
+# factory kit already kept under dist. Direct developer pushes retain their old layout.
+PACKAGE_OUT=${DUCK_PACKAGE_OUT:-dist}
+if [ -n "${DUCK_PACKAGE_OUT:-}" ]; then
+    [ "$PACKAGE_ONLY" = yes ] || { echo 'DUCK_PACKAGE_OUT requires --package-only.' >&2; exit 2; }
+    [ ! -e "$PACKAGE_OUT" ] && [ ! -L "$PACKAGE_OUT" ] || {
+        echo "DUCK_PACKAGE_OUT must be a new directory: $PACKAGE_OUT" >&2; exit 2;
+    }
+fi
+
 if [ "$PACKAGE_ONLY" = yes ]; then
     BOARD=local
     REMOTE_DIR=unused
@@ -370,7 +380,8 @@ if [ -n "${DUCK_RELEASE_VERSION:-}" ]; then
     set -- "$@" --base-url "${ORIGIN%.git}/releases/download/daemon-v${VERSION}"
 fi
 
-rm -rf staged dist
+rm -rf staged
+if [ -z "${DUCK_PACKAGE_OUT:-}" ]; then rm -rf dist; fi
 
 # `DUCK_REVISION` and no `DUCK_BUILD_TIME`, unlike the release workflows, and it is worth a
 # measurement rather than a shrug. Both are read with `option_env!` in `duck-ipc-proto`, which
@@ -463,7 +474,7 @@ cargo run -p xtask -- package \
     --version "$VERSION" \
     --channel daemon \
     --bin-dir staged \
-    --out dist \
+    --out "$PACKAGE_OUT" \
     --revision "$SHA" \
     "$@" \
     --include "deploy/updater-source.toml=deploy/updater-source.toml" \
@@ -541,11 +552,11 @@ cargo run -p xtask -- package \
 
 if [ "$UNSIGNED" = no ]; then
     echo "==> signing with $KEY"
-    cargo run -p xtask -- sign --dir dist --key "$KEY"
+    cargo run -p xtask -- sign --dir "$PACKAGE_OUT" --key "$KEY"
 fi
 
 if [ "$PACKAGE_ONLY" = yes ]; then
-    echo "==> local release: $PWD/dist (unsigned=$UNSIGNED)"
+    echo "==> local release: $PACKAGE_OUT (unsigned=$UNSIGNED)"
     exit 0
 fi
 

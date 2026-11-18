@@ -23,6 +23,114 @@ SPEC.loader.exec_module(keyboard_control)
 
 
 class KeyboardControlTests(unittest.TestCase):
+    def diagnostics(self):
+        with patch.object(threading.Thread, "start"):
+            diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock")
+        diagnostics._state = ({"policy": "stand", "safety": {}}, time.monotonic())
+        return diagnostics
+
+    def test_loop_health_warning_clears_after_healthy_update(self):
+        diagnostics = self.diagnostics()
+        diagnostics._accept_health({"healthy": False, "reason": "control loop at 44.9 Hz (below 45 Hz)"})
+        self.assertEqual(diagnostics.brief_status(True), "控制循环异常")
+        self.assertEqual(diagnostics.last_error, "")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            diagnostics.display()
+        self.assertIn("44.9 Hz", output.getvalue())
+        diagnostics._accept_health({"healthy": True})
+        self.assertEqual(diagnostics.brief_status(True), "站立中")
+
+    def test_sustained_loop_health_warning_remains_visible(self):
+        diagnostics = self.diagnostics()
+        for reason in ("control loop at 44.9 Hz (below 45 Hz)", "control loop stalled: last tick 200 ms ago"):
+            diagnostics._accept_health({"healthy": False, "reason": reason})
+            self.assertEqual(diagnostics.brief_status(True), "控制循环异常")
+
+    def test_loop_health_updates_preserve_latched_hard_faults(self):
+        for fault in ("舵机 ID 22 通信异常", "倾倒保护了", "电机过流保护了", keyboard_control.STANDUP_FAILED):
+            with self.subTest(fault=fault):
+                diagnostics = self.diagnostics()
+                diagnostics.report("hardware fault", summary=fault)
+                diagnostics._accept_health({"healthy": False, "reason": "control loop at 44.9 Hz (below 45 Hz)"})
+                self.assertEqual(diagnostics.last_error, fault)
+                self.assertEqual(diagnostics.brief_status(True), fault)
+                diagnostics._accept_health({"healthy": True})
+                self.assertEqual(diagnostics.last_error, fault)
+                self.assertEqual(diagnostics.brief_status(True), fault)
+
+    def test_mode_switch_waits_for_loaded_mode_and_reports_model(self):
+        modes = iter(("walk", "walk", "roller"))
+        def reply(method, params):
+            if method == "robot.mode":
+                return {"mode": next(modes)}
+            if method == "robot.subscribe":
+                return {"walk": "rollerswalk_v1.0.onnx"}
+            return {"accepted": True, "healthy": True}
+        call, cancel = Mock(side_effect=reply), Mock()
+        output = io.StringIO()
+        with patch.object(keyboard_control.time, "sleep"), contextlib.redirect_stdout(output):
+            mode, models = keyboard_control.switch_drive_mode(call, cancel)
+        self.assertEqual(mode, "roller")
+        self.assertEqual(models["walk"], "rollerswalk_v1.0.onnx")
+        self.assertEqual(cancel.call_count, 2)
+        self.assertEqual([args.args for args in call.call_args_list if args.args[0] == "robot.setMode"],
+                         [("robot.setMode", {"mode": "roller"})])
+        self.assertIn("等待模型加载", output.getvalue())
+        self.assertIn("已切换到轮滑（rollers），ONNX=rollerswalk_v1.0.onnx", output.getvalue())
+
+    def test_mode_switch_rejection_and_model_failure_never_report_success(self):
+        for replies, reason in (
+            ([{"mode": "roller"}, {"accepted": False, "reason": "busy"}], "busy"),
+            ([{"mode": "walk"}, {"accepted": True},
+              {"mode": "walk", "switching": False},
+              {"healthy": False, "reason": "policy unavailable: rollerswalk_v1.0.onnx missing"}], "onnx missing"),
+        ):
+            with self.subTest(reason=reason):
+                output = io.StringIO()
+                call = Mock(side_effect=replies)
+                with contextlib.redirect_stdout(output), self.assertRaisesRegex(RuntimeError, reason):
+                    keyboard_control.switch_drive_mode(call, Mock())
+                self.assertNotIn("已切换到", output.getvalue())
+                self.assertEqual(sum(args.args[0] == "robot.setMode" for args in call.call_args_list), 1)
+
+    def test_mode_switch_ignores_stale_health_until_loading_completes(self):
+        modes = iter(({"mode": "walk"}, {"mode": "roller", "switching": True},
+                      {"mode": "roller", "switching": False}))
+        pending = True
+        def reply(method, params):
+            nonlocal pending
+            if method == "robot.mode":
+                result = next(modes)
+                pending = result.get("switching", True)
+                return result
+            if method == "robot.health":
+                return {"healthy": False, "reason": "policy unavailable: stale failure"} if pending else {"healthy": True}
+            if method == "robot.subscribe":
+                return {"walk": "rollerswalk_v1.0.onnx"}
+            return {"accepted": True}
+        call = Mock(side_effect=reply)
+        with patch.object(keyboard_control.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            mode, _ = keyboard_control.switch_drive_mode(call, Mock())
+        self.assertEqual(mode, "roller")
+        self.assertEqual(sum(args.args[0] == "robot.health" for args in call.call_args_list), 1)
+
+    def test_mode_switch_timeout_is_unconfirmed_without_retry(self):
+        call = Mock(side_effect=[{"mode": "walk"}, {"accepted": True}])
+        with patch.object(keyboard_control.time, "monotonic", side_effect=[0., 21.]):
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(TimeoutError, "未确认"):
+                keyboard_control.switch_drive_mode(call, Mock())
+        self.assertEqual(call.call_count, 2)
+
+    def test_roller_status_uses_mode_even_when_policy_slot_is_walk(self):
+        with patch.object(threading.Thread, "start"):
+            diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock")
+        diagnostics.drive_mode = "roller"
+        diagnostics._state = ({"policy": "walk", "move": {"applied": [.1, 0., 0.]}}, time.monotonic())
+        self.assertEqual(diagnostics.brief_status(True), "轮滑中")
+        diagnostics._state[0]["move"]["applied"] = [0., 0., 0.]
+        self.assertEqual(diagnostics.brief_status(True), "轮滑待命")
+
     def test_journal_byte_arrays_report_the_missing_servo(self):
         plain = "ERROR robotd: cannot open the bus; waiting error=bus transaction failed: servo 15 did not answer ping"
         colored = "\x1b[31m" + plain + "\x1b[0m"
@@ -122,18 +230,52 @@ class KeyboardControlTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "PTY keyboard integration requires Linux")
 class KeyboardTerminalTests(unittest.TestCase):
-    def test_turn_persists_without_repeats_and_space_stops_it(self):
+    def test_turn_persists_and_mode_switch_keeps_command_socket_responsive(self):
+        self.check_mode_switch_commands()
+
+    def test_failed_model_query_also_keeps_command_socket_responsive(self):
+        self.check_mode_switch_commands(model_unavailable=True)
+
+    def check_mode_switch_commands(self, model_unavailable=False):
         import pty
 
         commands = []
         stopped = threading.Event()
         connections = []
         workers = []
+        robot = {"mode": "walk", "policy": "held"}
 
         def serve(connection):
+            def reply(message):
+                connection.sendall((json.dumps(message) + "\n").encode())
+
             try:
-                with connection, connection.makefile("rb") as reader:
-                    for line in reader:
+                with connection:
+                    # Like robotd, a state write and command reads share this loop. Small buffers
+                    # expose an undrained subscription promptly, without a robot or a long soak.
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2048)
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+                    connection.settimeout(2.)
+                    buffer = b""
+                    subscribed = False
+                    next_state = 0.
+                    while not stopped.is_set():
+                        if subscribed and time.monotonic() >= next_state:
+                            reply({"jsonrpc": "2.0", "method": "robot.state", "params": {
+                                "policy": robot["policy"], "safety": {}, "move": {"applied": [0., 0., 0.]},
+                                "padding": " " * 16384,
+                            }})
+                            next_state = time.monotonic() + .02
+                        if b"\n" not in buffer:
+                            if not select.select([connection], [], [], .01)[0]:
+                                continue
+                            chunk = connection.recv(65536)
+                            if not chunk:
+                                return
+                            buffer += chunk
+                        if b"\n" not in buffer:
+                            continue
+                        line, buffer = buffer.split(b"\n", 1)
                         request = json.loads(line)
                         method = request["method"]
                         if method == "robot.move":
@@ -144,12 +286,20 @@ class KeyboardTerminalTests(unittest.TestCase):
                         if method == "robot.health":
                             result.update(healthy=True, imu={"ready": True})
                         if method == "robot.subscribe":
-                            result["stand"] = "test-stand.onnx"
-                        connection.sendall((json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}) + "\n").encode())
+                            subscribed = True
+                            result.update(stand="test-stand.onnx", walk="rollerswalk_v1.0.onnx" if robot["mode"] == "roller" else "walk.onnx")
+                            if model_unavailable and robot["mode"] == "roller":
+                                result["unavailable"] = "policy unavailable: model query failed"
+                        if method == "robot.setMode":
+                            robot.update(mode=request["params"]["mode"], policy="walk")
+                        if method == "robot.mode":
+                            result = {"mode": robot["mode"], "switching": False}
+                        reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
                         if method == "robot.enable":
                             for policy in ("standup", "stand"):
+                                robot["policy"] = policy
                                 state = {"policy": policy, "safety": {}, "move": {"applied": [0., 0., 0.]}}
-                                connection.sendall((json.dumps({"jsonrpc": "2.0", "method": "robot.state", "params": state}) + "\n").encode())
+                                reply({"jsonrpc": "2.0", "method": "robot.state", "params": state})
             except (OSError, ValueError):
                 pass
 
@@ -202,6 +352,25 @@ class KeyboardTerminalTests(unittest.TestCase):
                 commands.clear()
                 os.write(master, b" ")
                 wait_for(lambda: any(all(v == 0 for v in c.values()) for _, c in commands))
+                hold_started = time.monotonic()
+                while time.monotonic() - hold_started < 3.2:
+                    os.write(master, b"m")
+                    pause_until = time.monotonic() + .1
+                    wait_for(lambda: time.monotonic() >= pause_until)
+                outcome = "模式切换失败或未确认" if model_unavailable else "已切换到轮滑（rollers），ONNX=rollerswalk_v1.0.onnx"
+                wait_for(lambda: outcome.encode() in output)
+                # Remain idle long enough for an accidental state stream to fill its buffers.
+                pause_until = time.monotonic() + 2.5
+                wait_for(lambda: time.monotonic() >= pause_until)
+                for key, expected in ((b"w", (.1, 0., 0.)), (b"s", (0., 0., 0.)),
+                                      (b"a", (0., .1, 0.)), (b"d", (0., 0., 0.)),
+                                      (b"q", (0., 0., .1)), (b"e", (0., 0., 0.)),
+                                      (b"waq", (.1, .1, .1)), (b" ", (0., 0., 0.))):
+                    commands.clear()
+                    output.clear()
+                    os.write(master, key)
+                    wait_for(lambda: any(tuple(c[axis] for axis in ("vx", "vy", "vyaw")) == expected for _, c in commands))
+                    wait_for(lambda: keyboard_control.velocity_status(expected).encode() in output)
                 os.write(master, b"\x1b")
                 process.wait(timeout=5)
                 self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
