@@ -1,5 +1,4 @@
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,10 @@ CURRENT = Path('/opt/robot/daemon/current')
 CONFIG = Path('/etc/robot/robotd.toml')
 UPDATER = Path('/etc/robot/updater.toml')
 BACKUPS = Path('/var/backups')
+UNIT_DIR = Path('/etc/systemd/system')
+SYSUSERS_DIR = Path('/usr/lib/sysusers.d')
+SBIN_DIR = Path('/usr/local/sbin')
+LOG_FILE = None
 ROBOTD = 'robotd.service'
 CLIENTS = ('mediad.service', 'padd.service', 'vision-follow.service')
 SERVO_WEB = 'servo-web.service'
@@ -28,13 +31,19 @@ BINARIES = ('robotd', 'mediad', 'padd', 'updaterd', 'btd', 'configd', 'robotctl'
 
 
 def report(message):
+    line = f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] {message}'
     try:
-        print(message, flush=True)
+        print(line, flush=True)
     except BrokenPipeError:
         pass
+    if LOG_FILE is not None:
+        with LOG_FILE.open('a', encoding='utf-8') as stream:
+            stream.write(line + '\n')
 
 
 def systemctl(*args):
+    if args and args[0] != 'show':
+        report('systemctl ' + ' '.join(args))
     result = subprocess.run(['/usr/bin/systemctl', *args], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'systemctl ' + ' '.join(args))
@@ -128,13 +137,13 @@ def restore_files(targets, saved, previously_immutable, replacing):
 
 
 def payload_files(upload):
-    for name in [*(f'bin/{name}' for name in BINARIES), 'deploy/robotd.toml',
-                 'tools/servo-web/server.py', 'scripts/servo-web-launcher.py']:
-        if not (upload / name).is_file():
-            raise RuntimeError(f'Missing full-update file: {name}')
-    tomllib.loads((upload / 'deploy/robotd.toml').read_text(encoding='utf-8'))
+    config = upload / 'deploy/robotd.toml'
+    if config.is_file():
+        tomllib.loads(config.read_text(encoding='utf-8'))
     files = []
     for folder in PAYLOAD_DIRS:
+        if (upload / folder).is_symlink():
+            raise RuntimeError(f'Payload symlinks are not supported: {upload / folder}')
         for path in sorted((upload / folder).rglob('*')):
             if any(part in ('.venv', '__pycache__') for part in path.relative_to(upload).parts):
                 continue
@@ -142,29 +151,38 @@ def payload_files(upload):
                 raise RuntimeError(f'Payload symlinks are not supported: {path}')
             if path.is_file():
                 files.append(path)
+    if not files:
+        raise RuntimeError('No update files remain in the package.')
     return files
 
 
-def editable_model_or_config(path):
-    return path.suffix.lower() == '.onnx' or path.name == 'robotd.toml'
-
-
 def servo_targets(upload):
-    spec = importlib.util.spec_from_file_location('servo_ota', upload / 'scripts/setup-servo-web-ota.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    directory = module.check_install(upload)
-    if directory is None:
+    source_dir = upload / 'tools/servo-web'
+    if not source_dir.is_dir() or systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') == 'not-found':
         return {}
-    entry = directory / 'server.py'
+    directory = Path(systemctl('show', SERVO_WEB, '-p', 'WorkingDirectory', '--value'))
+    if not directory.is_absolute() or not (directory / 'server.py').is_file():
+        raise RuntimeError('servo-web WorkingDirectory must contain its installed server.py')
+    if str(directory / 'server.py') not in systemctl('show', SERVO_WEB, '-p', 'ExecStart', '--value'):
+        raise RuntimeError('servo-web has a custom ExecStart; cannot determine its file destinations')
+    directory = directory.resolve()
     targets = {}
-    if module.MARKER not in entry.read_bytes()[:160]:
-        targets[directory / '.server-before-ota.py'] = (entry, stat.S_IMODE(entry.stat().st_mode))
-    targets[entry] = (upload / 'scripts/servo-web-launcher.py', stat.S_IMODE(entry.stat().st_mode))
+    for source in source_dir.rglob('*'):
+        if not source.is_file() or any(part in ('.venv', '__pycache__') for part in source.relative_to(source_dir).parts):
+            continue
+        target = directory / source.relative_to(source_dir)
+        if not target.parent.resolve().is_relative_to(directory) or target.is_symlink():
+            raise RuntimeError(f'Unexpected servo-web destination: {target}')
+        # An installed OTA launcher already reads current/tools/servo-web.
+        if target.name == 'server.py' and target.is_file() and b'# microduck-ota-servo-web-launcher' in target.read_bytes()[:160]:
+            continue
+        targets[target] = (source, stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644)
     return targets
 
 
 def apply(upload, updater):
+    global LOG_FILE
+    LOG_FILE = None
     if not shutil.which('chattr') or not shutil.which('lsattr'):
         raise RuntimeError('Install e2fsprogs on the board to use chattr and lsattr.')
     release = CURRENT.resolve(strict=True)
@@ -188,16 +206,17 @@ def apply(upload, updater):
 
     for source in (upload / 'systemd').glob('*'):
         if source.suffix in ('.service', '.timer'):
-            targets[Path('/etc/systemd/system') / source.name] = (source, 0o644)
+            targets[UNIT_DIR / source.name] = (source, 0o644)
     for source in (upload / 'systemd/sysusers.d').glob('*.conf'):
-        targets[Path('/usr/lib/sysusers.d') / source.name] = (source, 0o644)
+        targets[SYSUSERS_DIR / source.name] = (source, 0o644)
     for name in ('robot-sync-config', 'robot-vision', 'robot-rescue', 'robot-boot-check'):
         if (upload / 'scripts' / name).is_file():
-            targets[Path('/usr/local/sbin') / name] = (upload / 'scripts' / name, 0o755)
+            targets[SBIN_DIR / name] = (upload / 'scripts' / name, 0o755)
 
-    if CONFIG.is_symlink():
-        raise RuntimeError(f'Unexpected configuration symlink: {CONFIG}')
-    targets[CONFIG] = targets[release / 'deploy/robotd.toml']
+    if (upload / 'deploy/robotd.toml').is_file():
+        if CONFIG.is_symlink():
+            raise RuntimeError(f'Unexpected configuration symlink: {CONFIG}')
+        targets[CONFIG] = targets[release / 'deploy/robotd.toml']
     units = list(dict.fromkeys((ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
                                'tofd.service', *CLIENTS, SERVO_WEB)))
     states = {unit: systemctl('show', '-p', 'ActiveState', '--value', unit) for unit in units}
@@ -207,17 +226,21 @@ def apply(upload, updater):
     clients_to_stop = [unit for unit in to_stop if unit != ROBOTD]
 
     backup = Path(tempfile.mkdtemp(prefix='microduck-direct-', dir=BACKUPS))
+    LOG_FILE = backup / 'update.log'
+    report(f'Backup: {backup}; log: {LOG_FILE}')
+    report(f'Package contains {len(files)} update files. Installed files absent from the package are preserved.')
     saved = {}
     previously_immutable = []
 
     replacing = False
     created_speech_link = None
     try:
+        report('[2/7] Stopping robot services')
         if clients_to_stop:
             systemctl('stop', *reversed(clients_to_stop))
         if ROBOTD in to_stop:
             if states[ROBOTD] != 'deactivating':
-                wait_until_safe_to_stop(updater['robot_socket'])
+                wait_until_safe_to_stop(updater.get('robot_socket', '/run/robotd.sock'))
             systemctl('stop', ROBOTD)
         targets.update(servo_targets(upload))
         for target in targets:
@@ -236,23 +259,30 @@ def apply(upload, updater):
             'previously_immutable': [str(path) for path in previously_immutable],
             'created_files': [str(path) for path in targets if path not in saved],
         }, indent=2) + '\n')
-        report(f'Backup: {backup}')
+        report(f'[3/7] Removing existing immutable protection from {len(previously_immutable)} targets')
         for target in previously_immutable:
+            report(f'chattr -i {target}')
             set_immutable(target, False)
         replacing = True
-        for target, (source, mode) in targets.items():
+        report(f'[4/7] Installing {len(targets)} target files')
+        for index, (target, (source, mode)) in enumerate(targets.items(), 1):
+            report(f'[{index}/{len(targets)}] {source.relative_to(upload)} -> {target}')
             copy_atomic(target, source, mode)
         speech_runtime = Path('/home/radxa/microduck-speech/current/.venv').resolve()
-        if not (release / 'speech/.venv').exists() and speech_runtime.is_dir():
+        if (upload / 'speech').is_dir() and not (release / 'speech/.venv').exists() and speech_runtime.is_dir():
             (release / 'speech/.venv').symlink_to(speech_runtime, target_is_directory=True)
             created_speech_link = release / 'speech/.venv'
-        subprocess.run(['systemd-sysusers'], check=True)
+        if any((upload / 'systemd/sysusers.d').glob('*.conf')):
+            subprocess.run(['systemd-sysusers'], check=True)
         systemctl('daemon-reload')
+        report(f'[5/7] Restoring immutable protection on {len(previously_immutable)} targets')
         for target in previously_immutable:
-            if not editable_model_or_config(target):
-                set_immutable(target, True)
+            report(f'chattr +i {target}')
+            set_immutable(target, True)
+        report('[6/7] Restarting services that were running before the update')
         restart_failures = resume_services(services)
     except Exception as error:
+        report(f'Update failed: {error}; restoring previous files, protection and service state')
         try:
             if replacing and services:
                 systemctl('stop', *reversed(services))
@@ -267,11 +297,10 @@ def apply(upload, updater):
             raise RuntimeError(f'{error}. Restore failed: {rollback_error}. Backup: {backup}') from rollback_error
         raise RuntimeError(f'{error}. Restored the previous files and service state. Backup: {backup}') from error
 
-    report(f'Replaced {len(targets)} files. ONNX and robotd.toml remain writable; other existing +i locks restored.')
-    report('Direct Update preserves the OTA version identity; use the Gitee OTA release for a version switch.')
     if restart_failures:
         raise RuntimeError('Files installed, but services could not restart. Backup: '
                            + str(backup) + '\n' + '\n'.join(restart_failures))
+    report(f'[7/7] Update complete: {len(targets)} files installed; original write protection and service state restored.')
 
 
 def interrupted(signum, _frame):

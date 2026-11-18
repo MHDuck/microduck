@@ -36,11 +36,14 @@ class FactoryTests(unittest.TestCase):
         self.current = self.root / 'daemon/current'
         self.current.symlink_to(self.release)
         self.config = self.root / 'etc/robotd.toml'
+        self.unit_dir = self.root / 'etc/systemd/system'
+        self.sysusers_dir = self.root / 'usr/lib/sysusers.d'
+        self.sbin_dir = self.root / 'usr/local/sbin'
         self.backups = self.root / 'backups'
         self.backups.mkdir()
         self.write(self.release / 'version.toml', 'version = "0.10.4"\n')
         self.write(self.config, 'value = "old"\n')
-        for name in installer.BINARIES:
+        for name in ('robotd', 'mediad', 'configd'):
             self.write(self.upload / 'bin' / name, 'new ' + name)
         self.write(self.upload / 'deploy/robotd.toml', 'value = "manually edited"\n')
         self.write(self.upload / 'policies/custom.onnx', 'manually changed ONNX')
@@ -49,13 +52,25 @@ class FactoryTests(unittest.TestCase):
         self.write(self.release / 'bin/robotd', 'old robotd')
         self.write(self.release / 'policies/custom.onnx', 'old ONNX')
         self.locks = {self.config, self.release / 'bin/robotd', self.release / 'policies/custom.onnx'}
-        for name, value in [('CURRENT', self.current), ('CONFIG', self.config), ('BACKUPS', self.backups)]:
+        self.events = []
+        self.states = {}
+        for name, value in [('CURRENT', self.current), ('CONFIG', self.config), ('BACKUPS', self.backups),
+                            ('UNIT_DIR', self.unit_dir), ('SYSUSERS_DIR', self.sysusers_dir),
+                            ('SBIN_DIR', self.sbin_dir)]:
             self.start_patch(patch.object(installer, name, value))
         self.start_patch(patch.object(installer, 'is_immutable', side_effect=lambda p: p in self.locks))
         self.start_patch(patch.object(installer, 'set_immutable', side_effect=self.set_lock))
         self.start_patch(patch.object(installer, 'servo_targets', return_value={}))
         self.services = self.start_patch(patch.object(installer, 'systemctl', side_effect=self.systemctl))
         self.start_patch(patch.object(installer.subprocess, 'run'))
+        original_copy = installer.copy_atomic
+
+        def copy_inside_fixture(path, source, mode):
+            self.assertTrue(path.resolve().is_relative_to(self.root), f'Unexpected write outside fixture: {path}')
+            self.events.append(('copy', path))
+            return original_copy(path, source, mode)
+
+        self.start_patch(patch.object(installer, 'copy_atomic', side_effect=copy_inside_fixture))
 
     def start_patch(self, context):
         mock = context.start()
@@ -68,31 +83,39 @@ class FactoryTests(unittest.TestCase):
         path.write_text(content)
 
     def set_lock(self, path, enabled):
+        self.events.append(('lock' if enabled else 'unlock', path))
         (self.locks.add if enabled else self.locks.discard)(path)
 
     def systemctl(self, *args):
+        self.events.append(('systemctl', *args))
         if 'ExecStart' in args:
             return f'path={self.current}/bin/robotd ;'
         if 'ActiveState' in args:
-            return 'inactive'
+            return self.states.get(args[-1], 'inactive')
         return ''
 
-    def test_success_accepts_edits_and_unlocks_only_models_and_config(self):
+    def test_success_accepts_edits_and_restores_all_original_locks(self):
+        original_locks = set(self.locks)
         installer.apply(self.upload, {})
         self.assertIn('manually edited', self.config.read_text())
         self.assertEqual((self.release / 'policies/custom.onnx').read_text(), 'manually changed ONNX')
-        self.assertEqual(self.locks, {self.release / 'bin/robotd'})
+        self.assertEqual(self.locks, original_locks)
         self.assertEqual((self.release / 'bin/mediad').read_text(), 'new mediad')
         self.assertIn('0.10.4', (self.release / 'version.toml').read_text())
         self.assertFalse(any(call.args[0] == 'start' for call in self.services.call_args_list))
+        log = installer.LOG_FILE.read_text()
+        self.assertIn('[2/7] Stopping robot services', log)
+        self.assertIn('policies/custom.onnx -> ', log)
+        self.assertIn('[7/7] Update complete', log)
 
     def test_copy_failure_restores_content_and_original_locks(self):
         original = installer.copy_atomic
         failed = False
+        self.states['configd.service'] = 'active'
 
         def fail_once(path, source, mode):
             nonlocal failed
-            if path.name == 'robotd' and not failed:
+            if path == self.config and not failed:
                 failed = True
                 raise OSError('simulated disk error')
             return original(path, source, mode)
@@ -105,15 +128,116 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), 'value = "old"\n')
         self.assertEqual(self.locks, {self.config, self.release / 'bin/robotd', self.release / 'policies/custom.onnx'})
         self.assertFalse((self.release / 'bin/mediad').exists())
+        self.assertIn('simulated disk error', installer.LOG_FILE.read_text())
+        starts = [call.args[-1] for call in self.services.call_args_list if call.args[0] == 'start']
+        self.assertEqual(starts, ['configd.service'])
 
-    def test_payload_requires_complete_binaries_and_rejects_links(self):
-        (self.upload / 'bin/mediad').unlink()
-        with self.assertRaisesRegex(RuntimeError, 'bin/mediad'):
-            installer.payload_files(self.upload)
-        self.write(self.upload / 'bin/mediad', 'current')
+    def test_configd_only_package_preserves_files_omitted_by_user(self):
+        partial = self.root / 'partial'
+        self.write(partial / 'bin/configd', 'new configd only')
+        old_configd = self.release / 'bin/configd'
+        self.write(old_configd, 'old configd')
+        self.locks.add(old_configd)
+        before_locks = set(self.locks)
+        self.states['configd.service'] = 'active'
+        installer.apply(partial, {})
+        self.assertEqual(old_configd.read_text(), 'new configd only')
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'old robotd')
+        self.assertEqual((self.release / 'policies/custom.onnx').read_text(), 'old ONNX')
+        self.assertEqual(self.config.read_text(), 'value = "old"\n')
+        self.assertFalse((self.release / 'bin/mediad').exists())
+        self.assertEqual(self.locks, before_locks)
+        self.assertEqual(installer.payload_files(partial), [partial / 'bin/configd'])
+        starts = [call.args[-1] for call in self.services.call_args_list if call.args[0] == 'start']
+        self.assertEqual(starts, ['configd.service'])
+
+    def test_optional_config_unit_sysusers_and_scripts_install_before_service_restart(self):
+        self.states.update({'configd.service': 'active', 'mediad.service': 'active'})
+        unit = self.unit_dir / 'configd.service'
+        self.write(unit, 'old configd unit')
+        self.locks.add(unit)
+        unit_text = '[Service]\nExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd,mediad\n'
+        self.write(self.upload / 'systemd/configd.service', unit_text)
+        self.write(self.upload / 'systemd/sysusers.d/robot.conf', 'g robot -\n')
+        self.write(self.upload / 'scripts/robot-sync-config', '#!/bin/sh\nexit 0\n')
+        before_locks = set(self.locks)
+        installer.apply(self.upload, {})
+        self.assertEqual(unit.read_text(), unit_text)
+        self.assertEqual((self.release / 'systemd/configd.service').read_text(), unit_text)
+        self.assertEqual((self.sysusers_dir / 'robot.conf').read_text(), 'g robot -\n')
+        self.assertEqual((self.sbin_dir / 'robot-sync-config').read_text(), '#!/bin/sh\nexit 0\n')
+        self.assertEqual(self.config.read_text(), 'value = "manually edited"\n')
+        self.assertEqual(self.locks, before_locks)
+        events = self.events
+        stop_at = next(i for i, event in enumerate(events) if event[:2] == ('systemctl', 'stop'))
+        copies = [i for i, event in enumerate(events) if event[0] == 'copy']
+        reload_at = events.index(('systemctl', 'daemon-reload'))
+        start_at = next(i for i, event in enumerate(events) if event[:2] == ('systemctl', 'start'))
+        self.assertLess(stop_at, min(copies))
+        self.assertLess(max(copies), reload_at)
+        self.assertLess(reload_at, start_at)
+        self.assertTrue(all(i < start_at for i, event in enumerate(events) if event[0] == 'lock'))
+        starts = [event[-1] for event in events if event[:2] == ('systemctl', 'start')]
+        self.assertEqual(set(starts), {'configd.service', 'mediad.service'})
+
+    def test_payload_rejects_empty_package_and_links(self):
+        empty = self.root / 'empty'
+        empty.mkdir()
+        with self.assertRaises(RuntimeError):
+            installer.payload_files(empty)
         (self.upload / 'policies/escape.onnx').symlink_to(self.config)
         with self.assertRaisesRegex(RuntimeError, 'symlink'):
             installer.payload_files(self.upload)
+
+    def test_destination_symlink_is_rejected_without_modifying_its_target(self):
+        external = self.root / 'keep-existing-data'
+        self.write(external, 'must not be overwritten')
+        (self.release / 'bin/configd').symlink_to(external)
+        with self.assertRaisesRegex(RuntimeError, 'destination'):
+            installer.apply(self.upload, {})
+        self.assertEqual(external.read_text(), 'must not be overwritten')
+        self.assertFalse(any(event[0] == 'copy' for event in self.events))
+
+
+class ServoTargetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.upload = self.root / 'upload'
+        self.source = self.upload / 'tools/servo-web'
+        self.installed = self.root / 'home/radxa/microduck/tools/servo-web'
+        self.source.mkdir(parents=True)
+        self.installed.mkdir(parents=True)
+        (self.source / 'server.py').write_text('# new server')
+        (self.source / 'index.html').write_text('new page')
+        (self.installed / 'server.py').write_text('# old server')
+        (self.installed / 'server.py').chmod(0o750)
+        (self.installed / 'calibration.json').write_text('{"keep":true}')
+        properties = {
+            'LoadState': 'loaded',
+            'WorkingDirectory': str(self.installed),
+            'ExecStart': f'path=/usr/bin/python3 ; argv[]=/usr/bin/python3 {self.installed}/server.py ;',
+        }
+        context = patch.object(installer, 'systemctl', side_effect=lambda *args: properties[args[-2]])
+        context.start()
+        self.addCleanup(context.stop)
+
+    def test_servo_files_map_without_setup_helper_and_preserve_omitted_files(self):
+        self.assertFalse((self.upload / 'scripts').exists())
+        targets = installer.servo_targets(self.upload)
+        self.assertEqual(targets, {
+            self.installed / 'server.py': (self.source / 'server.py', 0o750),
+            self.installed / 'index.html': (self.source / 'index.html', 0o644),
+        })
+        self.assertEqual((self.installed / 'calibration.json').read_text(), '{"keep":true}')
+
+    def test_installed_ota_launcher_is_preserved(self):
+        launcher = '#!/usr/bin/python3\n# microduck-ota-servo-web-launcher\n'
+        (self.installed / 'server.py').write_text(launcher)
+        targets = installer.servo_targets(self.upload)
+        self.assertEqual(targets, {self.installed / 'index.html': (self.source / 'index.html', 0o644)})
+        self.assertEqual((self.installed / 'server.py').read_text(), launcher)
 
 
 class PackageTests(unittest.TestCase):

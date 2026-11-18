@@ -124,7 +124,7 @@ bash scripts/provision-board.sh \
 
 若 `.local` 无法解析，直接把最后一项换为实际地址，例如 `radxa@192.168.1.198`。电脑端会安装 mDNS 支持，但 WSL / 路由器是否允许组播仍取决于网络。
 
-脚本完成本地构建、签名打包、板端环境初始化及重启等待、`servo-web` 安装、当前 `robotd` / `mediad` / `padd` / ONNX / 控制脚本 / 配置同步与校验，以及板端语音依赖、音频库和模型检查。已有安装会先备份二进制、模型、脚本和配置到板端 `~/microduck-deploy-backups/before-provision.*/runtime.tar.gz`，再更新；不再需要补跑下一节的命令。`--pause-btd-on-pair` 在手柄配对期间暂停 `btd`；`--name Ducky` 设置机器人名称。
+脚本完成本地构建、签名打包、板端环境初始化及重启等待、`servo-web` 安装、当前 `robotd` / `mediad` / `padd` / `configd` / ONNX / 控制脚本 / 配置同步与校验，以及板端语音依赖、音频库和模型检查。已有安装会先备份二进制、模型、脚本和配置到板端 `~/microduck-deploy-backups/before-provision.*/runtime.tar.gz`，再更新；不再需要补跑下一节的命令。`--pause-btd-on-pair` 在手柄配对期间暂停 `btd`；`--name Ducky` 设置机器人名称。
 
 首次安装同时准备 NPU 环境、视觉模块的独立 OpenCV 环境和相机追加 180° 修正（保留零拷贝）。`vision-follow.service` 随系统启动，部署完成后打开 `http://板子IP:8091/`，即可使用 ArUco 识别、注视和前后跟随；网页也可切换 MicroDuck 模型检测，新安装的配置默认开启鸭子检测，NPU 不可用时尝试 CPU 模型。机器人动作仍需人工起身、设置基准并启动，具体操作见[视觉部署与操作测试](docs/视觉功能_全新WSL与板端部署.md)。重跑部署会保留已有相机方向配置和视觉内参。
 视觉依赖按板端 Python 版本在电脑端下载、自动重试并缓存，随部署包上传后离线安装。中断后重新运行同一条部署命令即可，无需登录板子手动补装。
@@ -140,15 +140,17 @@ bash build.sh
 sh xh_push.sh radxa@192.168.2.90
 ```
 
-上传入口为仓库根目录的 [xh_push.sh](xh_push.sh)。`bash build.sh` 默认编译 `robotd`、`mediad`、`padd`，输出到 `target/native/aarch64-unknown-linux-gnu/release/`，并自动准备 ARM64 GStreamer / udev sysroot。已有这三个程序的最新编译产物时，可直接上传。
+上传入口为仓库根目录的 [xh_push.sh](xh_push.sh)。`bash build.sh` 默认编译 `robotd`、`mediad`、`padd`、`configd`，输出到 `target/native/aarch64-unknown-linux-gnu/release/`，并自动准备 ARM64 GStreamer / udev sysroot。已有这四个程序的最新编译产物时，可直接上传。
 
-上传脚本下发 `robotd`、`mediad`、`padd`、`policies/*.onnx`、控制 / 诊断脚本与 `deploy/robotd.toml`，校验三个二进制、键盘脚本和配置的 SHA-256。更新时先停止三个服务，再启动 `robotd` 并恢复原本运行中的 `mediad` / `padd`；原本停止的客户端保持停止。不带 `--build` 时不会自动编译；也可用 `sh xh_push.sh --build <用户@地址>` 一次编译并上传（Cargo 缓存需齐全）。此入口用于已有运行环境的板子，系统服务定义和运行库由完整部署入口安装。
+上传脚本下发四个程序、`configd.service`、`policies/*.onnx`、控制 / 诊断脚本与 `deploy/robotd.toml`，校验四个二进制、`configd.service`、键盘脚本和配置的 SHA-256。更新时先停止 `robotd` / `mediad` / `padd`，替换文件并重新加载 systemd，再重启 `configd`、启动 `robotd`，最后恢复原本运行中的 `mediad` / `padd`；原本停止的客户端保持停止。不带 `--build` 时不会自动编译；也可用 `sh xh_push.sh --build <用户@地址>` 一次编译并上传（Cargo 缓存需齐全）。此入口用于已有运行环境的板子，其他系统服务定义和运行库由完整部署入口安装。
+
+若 8080 网页的“初始化”提示“不支持 `system.restartRobot`”，旧版上传脚本曾遗漏 `configd` 及其服务配置，导致新网页仍连接旧版配置服务。使用当前仓库重跑 `./xh_push.sh --build <用户@地址>`，脚本会一起更新它们，授权 `mediad` 调用重启接口并重启 `configd`。完成后强制刷新网页，再重新 connect。
 
 **上传会覆盖板端 `/etc/robot/robotd.toml`。** 板端调试后的参数应先同步回本地配置。后续更新程序或模型也使用上述命令。
 
 上传前先托住机器人并退出旧 keycontrol；上传后重新运行键盘脚本。重启 robotd 不会让已经运行的 Python 进程加载新版界面。
 
-兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的三个程序、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。
+兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的四个程序、`configd.service`、音频目录配置、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。原有 `robotd.toml` 和 `configd.service` 会分别保留一份 `.xh-backup`。
 
 上传时也会安装 `mediad` 的 `60-duck-audio.conf` 并执行 `systemctl daemon-reload`。服务启动后由 systemd 创建并授权 `/var/lib/duck-audio`，使开启 `ProtectSystem=strict` 的媒体服务可以保存手机上传的音频。已有音频文件会保留；原本停止的 mediad 仍保持停止，下次启动时配置生效。
 

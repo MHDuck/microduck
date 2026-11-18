@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Build the editable factory kit. No board connection and no Gitee upload.
+# Explicit `sh script.sh` ignores the shebang; switch before using Bash syntax.
+if [ -z "${BASH_VERSION:-}" ]; then
+    exec bash "$0" "$@"
+fi
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 artifact=''

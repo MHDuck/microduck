@@ -1,20 +1,30 @@
 ﻿#Requires -Version 5.1
 param([string]$Board = 'radxa@192.168.3.182')
 $ErrorActionPreference = 'Stop'
+$transcriptStarted = $false
 
 try {
     Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+    try {
+        $logDirectory = Join-Path $PSScriptRoot 'logs'
+        [void][IO.Directory]::CreateDirectory($logDirectory)
+        $logFile = Join-Path $logDirectory ('update-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+        Start-Transcript -LiteralPath $logFile -NoClobber | Out-Null
+        $transcriptStarted = $true
+        Write-Host "过程日志：$logFile"
+    } catch { Write-Warning "本地日志无法保存：$($_.Exception.Message)；请保留窗口输出。" }
+    Write-Host '[1/3] 检查现有更新文件'
     $helper = Join-Path $PSScriptRoot 'MicroDuck.SshSession.exe'
     $installer = Join-Path $PSScriptRoot 'Install-Board.py'
     foreach ($file in @($helper, $installer)) {
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少 $file。请解压整个 ZIP。" }
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "缺少安装入口文件 $file。" }
     }
+    $packageVersion = '未标注'
+    $versionFile = Join-Path $PSScriptRoot 'version.toml'
+    if ((Test-Path -LiteralPath $versionFile -PathType Leaf) -and
+        ([IO.File]::ReadAllText($versionFile) -match '(?m)^version\s*=\s*"([^"]+)"')) { $packageVersion = $Matches[1] }
     $files = @(
         Get-Item -LiteralPath $installer
-        foreach ($name in @('bin/robotd', 'deploy/robotd.toml', 'tools/servo-web/server.py')) {
-            $path = Join-Path $PSScriptRoot $name
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 $name。" }
-        }
         foreach ($name in @('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow', 'tools', 'scripts', 'systemd', 'docs')) {
             $folder = Join-Path $PSScriptRoot $name
             if (Test-Path -LiteralPath $folder -PathType Container) {
@@ -23,9 +33,12 @@ try {
             }
         }
     )
+    if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
+    Write-Host "更新包 $packageVersion：目标 $Board，更新 $($files.Count - 1) 个现有文件。"
     $payload = @($files | ForEach-Object { $_.FullName })
     $receive = foreach ($file in $files) {
         $name = $file.FullName.Substring($PSScriptRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+        Write-Host "  $name ($($file.Length) bytes)"
         $encodedName = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name))
         "receive $encodedName $($file.Length)"
     }
@@ -41,18 +54,21 @@ IFS= read -r framing
 IFS= read -r update_password
 receive() {
     name=$(printf '%s' "$1" | base64 -d)
+    printf 'Receiving: %s (%s bytes)\n' "$name" "$2"
     mkdir -p "$(dirname "$upload_dir/$name")"
     head -c "$2" > "$upload_dir/$name"
     if [ "$(wc -c < "$upload_dir/$name")" -ne "$2" ]; then
         echo "Incomplete upload: $name" >&2
         exit 1
     fi
+    printf 'Received: %s\n' "$name"
 }
 __RECEIVE__
 if [ "$(head -c 1 | wc -c)" -ne 0 ]; then
     echo 'Upload changed while it was being sent.' >&2
     exit 1
 fi
+echo 'Upload complete; installing files and restoring permissions/services'
 printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I "$upload_dir/Install-Board.py" "$upload_dir"
 unset update_password
 rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_dir" >&2
@@ -62,15 +78,18 @@ rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_d
     Write-Host "目标 $Board。请输入 SSH 和 sudo 共用的主板密码。"
     $password = Read-Host '主板密码' -AsSecureString
     try {
+        Write-Host '[2/3] 建立 SSH 连接并上传文件；随后由主板停止相关服务、更新文件、恢复权限和服务'
         $status = [MicroDuck.SshSession]::Run($ssh.Source, $helper, $Board, $command, $payload, $password)
     } finally {
         $password.Dispose()
     }
     if ($status -ne 0) { throw "板端未确认完成（SSH 退出码 $status）。请保留上面的提示和备份路径。" }
 
-    Write-Host '全量替换完成。ONNX 和 robotd.toml 保持可写；备份路径已在窗口中显示。APK 请在安卓手机上单独安装。' -ForegroundColor Green
+    Write-Host '[3/3] 更新完成，已恢复原有文件保护和服务状态。请保留过程日志及板端备份路径。' -ForegroundColor Green
     exit 0
 } catch {
     Write-Host "更新未确认成功。$($_.Exception.Message)" -ForegroundColor Red
     exit 1
+} finally {
+    if ($transcriptStarted) { Stop-Transcript | Out-Null }
 }

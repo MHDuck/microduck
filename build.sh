@@ -8,7 +8,7 @@ if [ -f "$HOME/.local/share/duck-build/bin/activate" ]; then
   export CARGO_ZIGBUILD_PYTHON_PATH="$VIRTUAL_ENV/bin/python"
 fi
 
-packages=(-p robotd -p mediad -p padd)
+packages=(-p robotd -p mediad -p padd -p configd)
 for arg in "$@"; do
   case "$arg" in
     -p|--package|--package=*|-p?*|--workspace) packages=() ;;

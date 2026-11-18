@@ -17,13 +17,13 @@ while [ "$#" -gt 0 ]; do
             printf '%s\n' \
                 'Usage: sh xh_push.sh [--build] [user@host]' \
                 '       sh xh_push.sh --servo-web [--install] [[user@]host]' \
-                'Default: upload robotd, mediad, padd, policies/*.onnx, config and control/test scripts.' \
-                '--build: incrementally build all three daemons with Cargo offline before uploading.' \
+                'Default: upload robotd, mediad, padd, configd, policies/*.onnx, config and control/test scripts.' \
+                '--build: incrementally build all four daemons with Cargo offline before uploading.' \
                 '--servo-web: upload only servo-web. Default board: radxa@192.168.2.248.' \
                 '--install: with --servo-web, install or refresh its dependencies and service.' \
-                'Restarts robotd and previously running mediad/padd; stopped clients stay stopped.' \
+                'Restarts configd, robotd and previously running mediad/padd; stopped clients stay stopped.' \
                 'Temporarily unlocks immutable upload targets and restores their +i protection on exit.' \
-                'Installs the mediad audio-library StateDirectory drop-in and reloads systemd.' \
+                'Installs configd.service and the mediad audio-library StateDirectory drop-in; reloads systemd.' \
                 'XH_BIN_DIR overrides target/native/aarch64-unknown-linux-gnu/release.'
             exit 0
             ;;
@@ -52,13 +52,14 @@ if [ "$build" = yes ]; then
     bin_dir=target/native/aarch64-unknown-linux-gnu/release
 fi
 
-for daemon in robotd mediad padd; do
+for daemon in robotd mediad padd configd; do
     [ -f "$bin_dir/$daemon" ] || {
         printf 'Missing %s/%s; run sh xh_push.sh --build first.\n' "$bin_dir" "$daemon" >&2
         exit 1
     }
 done
 [ -f deploy/robotd.toml ] || { echo 'Missing deploy/robotd.toml' >&2; exit 1; }
+[ -f configd/systemd/configd.service ] || { echo 'Missing configd/systemd/configd.service' >&2; exit 1; }
 [ -f mediad/systemd/60-duck-audio.conf ] || { echo 'Missing mediad/systemd/60-duck-audio.conf' >&2; exit 1; }
 for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py capture-stand-calibration.py; do
     [ -f "scripts/$script" ] || { echo "Missing scripts/$script" >&2; exit 1; }
@@ -68,7 +69,9 @@ set -- policies/*.onnx
 
 config_sha=$(sha256sum deploy/robotd.toml)
 config_sha=${config_sha%% *}
-binary_hashes=$(cd "$bin_dir" && sha256sum robotd mediad padd)
+binary_hashes=$(cd "$bin_dir" && sha256sum robotd mediad padd configd)
+configd_unit_sha=$(sha256sum configd/systemd/configd.service)
+configd_unit_sha=${configd_unit_sha%% *}
 keyboard_sha=$(sha256sum scripts/keyboard-control.py)
 keyboard_sha=${keyboard_sha%% *}
 printf '==> source config: %s/deploy/robotd.toml\n' "$PWD"
@@ -79,13 +82,13 @@ case "${board#*@}" in
 esac
 incoming=".cache/xh-push/upload-$(date +%Y%m%d-%H%M%S)-$$"
 ssh "$board" "mkdir -p .cache/xh-push && mkdir '$incoming'"
-scp "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" deploy/robotd.toml \
-    mediad/systemd/60-duck-audio.conf \
+scp "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" "$bin_dir/configd" deploy/robotd.toml \
+    configd/systemd/configd.service mediad/systemd/60-duck-audio.conf \
     scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
     scripts/standup-test.py scripts/capture-stand-calibration.py \
     "$@" "$destination:$incoming/"
 
-echo '==> replacing robotd, mediad, padd, ONNX and config'
+echo '==> replacing robotd, mediad, padd, configd, ONNX and config'
 ssh -tt -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 "$board" "incoming='$incoming'
 "'
 set -eu
@@ -96,6 +99,7 @@ echo "==> sudo authentication required to install and restart services"
 sudo -v
 audio_dropin_dir=/etc/systemd/system/mediad.service.d
 audio_dropin="$audio_dropin_dir/60-duck-audio.conf"
+configd_unit=/etc/systemd/system/configd.service
 for directory in "$audio_dropin_dir" /var/lib/duck-audio; do
     if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
         echo "Refusing invalid audio-library deployment directory: $directory" >&2
@@ -103,8 +107,8 @@ for directory in "$audio_dropin_dir" /var/lib/duck-audio; do
     fi
 done
 # Direct Update protects individual files in the resolved release, not the boot config.
-set -- /etc/robot/robotd.toml "$audio_dropin"
-for daemon in robotd mediad padd; do
+set -- /etc/robot/robotd.toml "$audio_dropin" "$configd_unit"
+for daemon in robotd mediad padd configd; do
     set -- "$@" "$release/bin/$daemon"
 done
 for model in "$incoming"/*.onnx; do
@@ -156,7 +160,7 @@ while IFS= read -r target; do
 done <<EOF
 $protected_targets
 EOF
-for daemon in robotd mediad padd; do
+for daemon in robotd mediad padd configd; do
     sudo install -m 755 "$incoming/$daemon" "$release/bin/$daemon.xh-new"
 done
 for model in "$incoming"/*.onnx; do
@@ -164,6 +168,7 @@ for model in "$incoming"/*.onnx; do
     sudo install -m 644 "$model" "$release/policies/$name.xh-new"
 done
 sudo install -m 644 "$incoming/robotd.toml" /etc/robot/robotd.toml.xh-new
+sudo install -D -m 644 "$incoming/configd.service" "$configd_unit.xh-new"
 echo "==> installing mediad audio-library write permissions"
 sudo install -D -m 644 "$incoming/60-duck-audio.conf" "$audio_dropin.xh-new"
 sudo install -D -m 644 "$incoming/keyboard-control.py" "$release/scripts/keyboard-control.py.xh-new"
@@ -173,6 +178,9 @@ sudo install -D -m 755 "$incoming/standup-test.py" "$release/scripts/standup-tes
 sudo install -D -m 755 "$incoming/capture-stand-calibration.py" "$release/scripts/capture-stand-calibration.py.xh-new"
 if [ -f /etc/robot/robotd.toml ]; then
     sudo cp -p /etc/robot/robotd.toml /etc/robot/robotd.toml.xh-backup
+fi
+if [ -f "$configd_unit" ]; then
+    sudo cp -p "$configd_unit" "$configd_unit.xh-backup"
 fi
 
 # Stop intent clients before replacing robotd; preserve deliberate keyboard-only operation.
@@ -185,7 +193,7 @@ for daemon in mediad padd; do
     fi
 done
 sudo systemctl stop padd mediad robotd
-for daemon in robotd mediad padd; do
+for daemon in robotd mediad padd configd; do
     sudo mv -f "$release/bin/$daemon.xh-new" "$release/bin/$daemon"
 done
 for model in "$incoming"/*.onnx; do
@@ -193,6 +201,7 @@ for model in "$incoming"/*.onnx; do
     sudo mv -f "$release/policies/$name.xh-new" "$release/policies/$name"
 done
 sudo mv -f /etc/robot/robotd.toml.xh-new /etc/robot/robotd.toml
+sudo mv -f "$configd_unit.xh-new" "$configd_unit"
 sudo mv -f "$audio_dropin.xh-new" "$audio_dropin"
 sudo mv -f "$release/scripts/keyboard-control.py.xh-new" "$release/scripts/keyboard-control.py"
 sudo mv -f "$release/scripts/duck-voice.py.xh-new" "$release/scripts/duck-voice.py"
@@ -205,6 +214,9 @@ if systemctl is-active --quiet servo-web.service; then
 fi
 sudo systemctl daemon-reload
 echo "==> audio-library configuration loaded; mediad will manage /var/lib/duck-audio on startup"
+# Load the restart RPC and its mediad authorization before restoring control clients.
+sudo systemctl restart configd
+systemctl is-active --quiet configd
 sudo systemctl start robotd
 systemctl is-active --quiet robotd
 for daemon in $restart_clients; do
@@ -217,10 +229,15 @@ remote_config_sha=$(ssh "$board" 'sha256sum /etc/robot/robotd.toml')
     echo 'Config verification failed: /etc/robot/robotd.toml differs from local deploy/robotd.toml' >&2
     exit 1
 }
-remote_binary_hashes=$(ssh "$board" 'cd /opt/robot/daemon/current/bin && sha256sum robotd mediad padd')
+remote_binary_hashes=$(ssh "$board" 'cd /opt/robot/daemon/current/bin && sha256sum robotd mediad padd configd')
 [ "$remote_binary_hashes" = "$binary_hashes" ] || {
-    echo 'Binary verification failed: installed robotd/mediad/padd differ from the local build' >&2
+    echo 'Binary verification failed: installed robotd/mediad/padd/configd differ from the local build' >&2
     printf 'Expected:\n%s\nInstalled:\n%s\n' "$binary_hashes" "$remote_binary_hashes" >&2
+    exit 1
+}
+remote_configd_unit_sha=$(ssh "$board" 'sha256sum /etc/systemd/system/configd.service')
+[ "${remote_configd_unit_sha%% *}" = "$configd_unit_sha" ] || {
+    echo 'Service verification failed: installed configd.service differs from the local file' >&2
     exit 1
 }
 remote_keyboard_sha=$(ssh "$board" 'sha256sum /opt/robot/daemon/current/scripts/keyboard-control.py')
@@ -229,6 +246,6 @@ remote_keyboard_sha=$(ssh "$board" 'sha256sum /opt/robot/daemon/current/scripts/
     exit 1
 }
 ssh "$board" "rm -f -- '$incoming/'* && rmdir -- '$incoming'"
-echo '==> verified: board config, robotd, mediad, padd and keyboard script SHA-256 match local files'
-echo "==> uploaded robotd/mediad/padd on $board; restarted robotd and previously running clients"
+echo '==> verified: board config, robotd, mediad, padd, configd, configd.service and keyboard script SHA-256 match local files'
+echo "==> uploaded robotd/mediad/padd/configd on $board; restarted configd, robotd and previously running clients"
 echo '==> Exit the old keyboard control process, then run: sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py'

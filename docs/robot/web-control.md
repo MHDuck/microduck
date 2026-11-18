@@ -51,6 +51,8 @@
 
 此功能需要同时更新 `mediad`、`configd` 及 `configd.service`（允许 mediad 用户调用配置写接口），修改 unit 后执行 `systemctl daemon-reload`。无需为此修改 robotd 的控制逻辑。页面和 configd 版本不匹配时会显示不支持或调用失败。
 
+旧版 `xh_push.sh` 只更新 `robotd`、`mediad`、`padd`，会遗漏此次功能所需的 `configd`。如果上传后仍提示“不支持 `system.restartRobot`”，请使用当前仓库执行 `./xh_push.sh --build <用户@板子IP>`；现在会同时构建、上传、校验 `configd` 及服务配置，并在恢复 mediad 之前重启 configd。完成后按 Ctrl+F5 刷新网页并重新 connect。
+
 **enable · 起身** 检查 `robot.health` 和 `robot.subscribe` 返回的 StandUp 模型，清零旧运动指令，再发送一次显式起身请求。
 
 ```json

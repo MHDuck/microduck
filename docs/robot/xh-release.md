@@ -1,6 +1,8 @@
 # XH 用户发布与工厂打包
 
-在本仓库目录用 Linux/WSL 执行。用户 OTA 与工厂包用途不同：用户 OTA 保留签名和哈希；工厂包允许直接替换 ONNX 和 `deploy/robotd.toml`，不要求重算校验码。
+两个打包脚本在本仓库目录用 Linux/WSL 的 Bash 执行，例如 `bash xh_push_update.sh`。直接用 `sh` 会忽略首行解释器声明；当前版本会先自动转到 Bash，旧版会报 `Bad substitution` 或 `[[: not found`。生成的工厂包里的 `Update-MicroDuck.cmd` 则在 Windows 双击运行，用于安装到主板。
+
+用户 OTA 与工厂包用途不同：用户 OTA 保留签名和哈希；工厂包允许直接替换 ONNX 和 `deploy/robotd.toml`，不要求重算校验码。
 
 ## 发布用户更新到 Gitee
 
@@ -14,10 +16,10 @@
 bash xh_push_gitee.sh
 
 # 使用已经调试好的指定 APK，重建主板包后发布。
-bash xh_push_gitee.sh --apk APP/dist/MicroDuck-0.1.12.apk
+bash xh_push_gitee.sh --apk APP/dist/MicroDuck-0.1.15.apk
 
 # 先只制作并验签，不发布；无需连接机器人。
-bash xh_push_gitee.sh --package-only --apk APP/dist/MicroDuck-0.1.12.apk
+bash xh_push_gitee.sh --package-only --apk APP/dist/MicroDuck-0.1.15.apk
 
 # 检查已有 dist 后发布；网络失败可用相同命令续传预发布。
 bash xh_push_gitee.sh --publish-only
@@ -40,9 +42,9 @@ bash xh_push_gitee.sh --publish-only
 bash xh_push_update.sh
 
 # 复用刚生成的全量包和已调试 APK。
-bash xh_push_update.sh --artifact dist/daemon-0.10.6.tar.zst --apk APP/dist/MicroDuck-0.1.12.apk
+bash xh_push_update.sh --artifact dist/daemon-0.10.6.tar.zst --apk APP/dist/MicroDuck-0.1.15.apk
 ```
 
 默认在仓库上两级目录生成 `MicroDuck-<版本>-Direct-Update/` 和同名 ZIP；已有目录不会覆盖，重复制作同一版本时用 `--output /新的输出目录`，避免丢失工厂手动修改的文件。原 `MicroDuck-0.10.4-Direct-Update` 不变。
 
-工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换，不带更新包签名或哈希清单。安装后模型与配置保持可写，其它文件仅恢复已有的 `+i`。Windows 解压后双击 `Update-MicroDuck.cmd`；按包内说明设置主板地址，APK 单独安装到手机。
+工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换，不带更新包签名或哈希清单。也可删掉不需要更新的业务文件或目录：只上传仍保留的内容，板端其它文件保留。安装后所有目标均恢复原有 `+i` 状态，包括模型和配置；原本可写的文件保持可写。Windows 解压后双击 `Update-MicroDuck.cmd`，一次输入 SSH/sudo 共用密码，按包内说明设置主板地址，APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。

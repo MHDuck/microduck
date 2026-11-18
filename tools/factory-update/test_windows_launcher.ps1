@@ -9,6 +9,7 @@ try {
     # This executable receives the real helper's arguments and stdin; it has no network code.
     $code = @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -16,6 +17,8 @@ public static class FakeSsh {
     static void Check(bool ok, string message) { if (!ok) throw new Exception(message); }
     public static int Main(string[] args) {
         try {
+            var callLog = Environment.GetEnvironmentVariable("XH_TEST_SSH_LOG");
+            if (!String.IsNullOrEmpty(callLog)) File.AppendAllText(callLog, "called\n");
             Check(Environment.CommandLine.Length < 30000, "SSH command line approaches the Windows limit");
             var encoded = Regex.Match(String.Join(" ", args), @"echo ([A-Za-z0-9+/=]+) \| base64 -d");
             Check(encoded.Success, "Missing helper command encoding");
@@ -25,6 +28,7 @@ public static class FakeSsh {
             var receives = Regex.Matches(command, @"(?m)^receive ([A-Za-z0-9+/=]+) ([0-9]+)\r?$");
             Check(receives.Count > 1, "Missing payload receive commands");
             var root = Path.GetFullPath(Environment.GetEnvironmentVariable("XH_TEST_FIXTURE"));
+            var uploaded = new HashSet<string>();
             using (var input = Console.OpenStandardInput()) {
                 Check(input.ReadByte() == 10, "Missing framing newline");
                 int passwordLength = 0, value;
@@ -35,6 +39,7 @@ public static class FakeSsh {
                 for (int i = 0; i < receives.Count; ++i) {
                     var entry = receives[i];
                     var name = Encoding.UTF8.GetString(Convert.FromBase64String(entry.Groups[1].Value));
+                    Check(uploaded.Add(name), "Duplicate payload file: " + name);
                     if (i == 0) Check(name == "Install-Board.py", "Installer must be the first payload file");
                     var source = Path.GetFullPath(Path.Combine(root, name.Replace('/', Path.DirectorySeparatorChar)));
                     Check(source.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "Unexpected payload path");
@@ -51,6 +56,15 @@ public static class FakeSsh {
                     }
                 }
                 Check(input.ReadByte() == -1, "Unexpected trailing payload bytes");
+            }
+            foreach (var folder in new[] { "bin", "deploy", "models", "policies", "speech", "vision_follow", "tools", "scripts", "systemd", "docs" }) {
+                var directory = Path.Combine(root, folder);
+                if (!Directory.Exists(directory)) continue;
+                foreach (var path in Directory.GetFiles(directory, "*", SearchOption.AllDirectories)) {
+                    if (Regex.IsMatch(path, @"[\\/](__pycache__|\.venv)[\\/]")) continue;
+                    var name = path.Substring(root.Length + 1).Replace('\\', '/');
+                    Check(uploaded.Contains(name), "Existing payload was skipped: " + name);
+                }
             }
             Console.WriteLine("FAKE_SSH_PASS: {0} payload files, command line {1} characters", receives.Count, Environment.CommandLine.Length);
             return 0;
@@ -108,6 +122,35 @@ $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
     $output = $stdout.Result + $stderr.Result
     if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS:') { throw $output }
     Write-Output ($output -split "`r?`n" | Where-Object { $_ -match 'FAKE_SSH_PASS:' })
+    $minimalRoot = Join-Path $scratch 'minimal package'
+    [void][IO.Directory]::CreateDirectory((Join-Path $minimalRoot 'bin'))
+    Copy-Item -LiteralPath $helperPath -Destination (Join-Path $minimalRoot 'MicroDuck.SshSession.exe')
+    [IO.File]::WriteAllText((Join-Path $minimalRoot 'Install-Board.py'), '# fixture installer')
+    [IO.File]::WriteAllText((Join-Path $minimalRoot 'bin/configd'), 'fixture binary')
+    $sshLog = Join-Path $scratch 'ssh-called'
+    $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $minimalRoot
+    $start.EnvironmentVariables['XH_TEST_SSH_LOG'] = $sshLog
+    foreach ($empty in @($false, $true)) {
+        if ($empty) {
+            [IO.File]::Delete((Join-Path $minimalRoot 'bin/configd'))
+            [IO.File]::Delete($sshLog)
+        }
+        $process = [Diagnostics.Process]::Start($start)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Minimal package regression test timed out' }
+        $output = $stdout.Result + $stderr.Result
+        if ($empty) {
+            if ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) { throw "Empty package was not rejected before SSH: $output" }
+        } else {
+            if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 2 payload files') { throw $output }
+            $logs = @(Get-ChildItem -LiteralPath (Join-Path $minimalRoot 'logs') -Filter '*.log')
+            if ($logs.Count -ne 1) { throw 'Missing process transcript' }
+            $log = [IO.File]::ReadAllText($logs[0].FullName)
+            if ($log.Contains('factory-test-only') -or -not $log.Contains('bin/configd') -or -not $log.Contains('[3/3]')) { throw 'Transcript lacks progress or leaks the password' }
+        }
+    }
+    Write-Output 'MINIMAL_PACKAGE_PASS: one payload file accepted, empty package rejected before SSH, progress logged without password'
 } finally {
     # Only delete the explicitly created temporary test directory, never the supplied package.
     $resolved = [IO.Path]::GetFullPath($scratch)
