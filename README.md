@@ -19,7 +19,7 @@ master 已集成独立视觉功能，支持 ArUco 注视与停走跟随；部署
 | 项目 | 本分支内容 |
 | --- | --- |
 | 舵机 | 15 路飞特 HD1910，使用飞特总线驱动 |
-| IMU | BNO085，通过独立 I²C 总线读取姿态与角速度 |
+| IMU | BNO085，独立 I²C 线程读取三轴角速度与加速度，robotd 据此计算供策略使用的姿态 |
 | 运动控制 | Rust 控制循环与 ONNX 策略推理 |
 | 操作方式 | 蓝牙手柄、板端命令行、SSH 交互式键盘控制 |
 | 调试工具 | 舵机网页调试台、状态监控、电流记录 |
@@ -83,15 +83,15 @@ obs [1, 61] → ONNX policy → actions [1, 14]
 
 | 配置项 | 模型 / 设置 | 用途 |
 | --- | --- | --- |
-| `walk` | `walk_hd1910_flat_v5.onnx` | 行走 |
-| `sitstand` | `sitstand_hd1910.onnx` | 坐下 / 站起 |
-| `stand` | `"none"` | 未启用独立站立策略 |
-| `ground_pick`、`kick_left`、`kick_right`、`roulade` | `"none"` | 未启用对应动作策略 |
+| `walk` | `walk_v2.9.onnx` | 行走 |
+| `roller` | `rollerswalk_v1.0.onnx` | 轮滑 |
+| `sitstand` | `sitstand_v3.1.onnx` | 坐下 / 站起 |
+| `stand` | `standup_v2.11.onnx` | 倒地起身和站姿保持 |
+| `ground_pick` | `ground_pick_v3.1.onnx` | 拾取 |
+| `kick_left` / `kick_right` | `"none"` / `kick_right_v2.1.onnx` | 仅启用右踢 |
+| `roulade` | `roulade_v3.12.onnx` | 前翻滚 |
 
-> [!IMPORTANT]
-> 当前源码中的默认模型路径与随附文件尚未完全对齐：上述行走、坐站文件缺失，打包脚本还引用了缺失的 `policies/kp30.onnx`。部署前需要补齐对应文件，或同步调整策略路径与打包清单。仓库内其他 ONNX 文件不会自动替换这些模型。
-
-模型放在 [policies/](policies/)，板端路径通过 `/etc/robot/robotd.toml` 的 `[policy]` 配置。文件来源说明见 [policies/README.md](policies/README.md)；打包清单见 [scripts/dev-push.sh](scripts/dev-push.sh)。修改策略路径后需重启 `robotd`。
+模型放在 [policies/](policies/)，板端路径通过 `/etc/robot/robotd.toml` 的 `[policy]` 配置。修改策略路径后需重启 `robotd`。
 
 ## 4. 编译与部署
 
@@ -244,12 +244,11 @@ sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py
 ```
 
 Enter 每次都会执行 `systemctl restart robotd`，重连并等待模型、IMU 就绪，再调用
-`policy.stand` 指定的 StandUp 模型从倒地姿态起身；当前为 `standup_hd1910_v6.onnx`。
+`policy.stand` 指定的 StandUp 模型从倒地姿态起身。
 服务未启动、行走摔倒无法恢复，或倾倒 / 过流保护导致舵机失能时，排除故障并准备好起身空间后，均可按 Enter 重新走这套流程；已经站稳时也会重启。
-起身直接运行 StandUp，不经过 HOME 或 SitStand。起身期间速度归零，暂缓倾倒锁定和
-预测降力，过流保护仍按配置执行。完成判定为 IMU 就绪、读取成功且样本更新，重力 `z < -0.9`、角速度模长 `< 1 rad/s` 的有效样本累计达到 500 ms。
+起身直接运行 StandUp，不经过 HOME 或 SitStand。起身期间速度归零，暂停倾倒锁定、预测降力和软件过流检测，低电量自动关机延至起身结束后处理。完成判定为 IMU 就绪、读取成功且样本更新，重力 `z < -0.9`、角速度模长 `< 1 rad/s` 的有效样本累计达到 500 ms。
 重复样本暂停计时，新的不稳定样本或 IMU 未就绪会清零；不要求学习到的站姿与 HOME 关节角一致。键盘端收到 `standup` 转为 `stand` 后提示“起身完成，可继续行走”。
-12 秒未完成则锁定卸力，界面提示“起身失败，摆好姿势后按 Enter 重试”。服务未启动时也可先运行脚本，再按 Enter 恢复。
+超过 `[safety].auto_standup_timeout_s`（默认 5 秒）仍未完成则锁定卸力，界面提示“起身失败，摆好姿势后按 Enter 重试”。服务未启动时也可先运行脚本，再按 Enter 恢复。
 首次从旧版本升级到 Enter 起身和实时保护状态功能时，需同时部署配套 `robotd` 二进制与键盘脚本；后续仅调整界面文字时更新脚本即可。
 自定义 `--socket` 只请求 StandUp，不操作默认 systemd 服务。
 
@@ -269,7 +268,7 @@ robotd 未连接时也能按 C 查看错误；状态流断开或超过 1 秒未�
 C 与 L 分别开关；只看运行日志时关闭 C，关闭两者后恢复简洁界面。L 在头部/身体姿态模式仍用于侧倾调整，返回行走模式后再按 L 开关日志。原始日志以 robotd 当前日志级别实际输出的内容为准，不会因按 L 自动提高日志级别。
 日志跟随进程随键盘脚本退出；自定义 socket 同样订阅实时状态，但不读取默认服务日志。
 倾倒配置、超限计时、倒地确认、倾角恢复和预测降力过程的原始详情在 C/L 日志中显示。
-`fall_debounce_ms = 200` 表示超限累计达到 200 ms 才确认倒地；恢复到角度阈值内会清零计时。行走模式正常站立/行走或 SitStand 的 rising 过程中确认倒地后，自动调用 StandUp，最多尝试 5 秒；成功回到站立，失败锁定卸力。rising 倒地时直接中断坐站起立，不必等满 1.5 秒。L 可查看 `rise → standup`、剩余时间和结果。
+`fall_hold_s = 0.20` 表示超限累计达到 200 ms 才确认倒地，恢复到角度阈值内会清零计时。行走模式正常站立、行走或 SitStand 起立过程中确认倒地后，自动调用 StandUp，时限由 `auto_standup_timeout_s` 决定。L 可查看策略切换、剩余时间和结果。
 “确认倒地”与“保护锁定”分别提示，只有锁定触发才代表已请求全身卸力。
 左右踢腿（Z/V）与前翻滚（X）执行期间暂停倾倒判定、清空倾倒计时，动作结束后恢复；预测降力不打断这些动作。
 过流仍按配置处理，已经锁定的保护也不会被这些动作解除；修改此行为需要更新 robotd 二进制。
@@ -304,8 +303,10 @@ M/P 单次长按只触发一次。动作缺少模型时显示拒绝原因，保�
 轮滑使用独立的 `policy.roller`，当前为 `rollerswalk_v1.0.onnx`；切回步行使用原来的
 `policy.walk`（`walk_v2.9.onnx`）。网页与 APP 也提供步行 / 轮滑按钮，使用同一个
 `robot.setMode` 接口。部署与测试步骤见 [轮滑模式测试](docs/robot/web-control.md#轮滑模式测试)。
-T 使用 `policy.sitstand`（当前为 `sitstand_v3.onnx`），不重启 robotd，也不代替 Enter 的倒地自主起身。
-策略自动切换：普通 walk 的平滑速度指令幅值进入零速阈值（≤0.05）后，延时 1.5 秒切到 `policy.stand` 的 StandUp；期间重新移动会重置计时。sitstand 的 rising 运行 1.5 秒后结束，零速时直接切到 StandUp，不额外等待。坐下时继续由 sitstand 保持坐姿。常规站立/行走中发起的踢腿、翻滚结束后也交回自动策略选择；零速接 StandUp，有移动指令则接 walk。拾取结束后先接 walk，再按同样的 1.5 秒零速规则切到 StandUp。StandUp 持续推理控制姿态，不冻结最后一帧；Enter 的 12 秒恢复超时与这些切换计时是独立的。
+T 使用 `policy.sitstand` 在坐姿与站姿之间切换，无需重启 robotd。倒地自主起身使用 Enter。
+普通 walk 的平滑速度指令幅值进入零速阈值（≤0.05）后，延时 1 秒切到 `policy.stand` 的 StandUp，期间重新移动会重置计时。SitStand 的起立阶段持续 0.5 秒，结束时若为零速则直接切到 StandUp。坐下时继续由 SitStand 保持坐姿。常规站立或行走中发起的踢腿、翻滚结束后，零速时接 StandUp，有移动指令则接 walk。拾取结束后先接 walk，再按同样的 1 秒零速规则切到 StandUp。StandUp 持续推理控制姿态。Enter 的起身时限与这些切换计时独立。
+
+前翻滚的执行时长由 `[policy].roulade_duration` 决定，随仓库交付的配置为 1.0 秒。随附的 `roulade_v3.12.onnx` 声明 `elapsed_plane_v1`，使用 5 秒相位周期和翻滚平面方向。另行加载声明 `roll_state_v2` 的 ONNX 时，驱动会给模型提供翻滚进度、方向及历史状态。这两种编码的相位周期均独立于动作执行时长。策略仍为 61 维观测、14 维动作，嘴部由独立接口控制。
 先停 `padd` 是为了避免手柄与键盘争抢指令；恢复手柄控制时执行 `sudo systemctl start robotd padd`。
 
 `--walk-voice` 可在启动时开启行走发声，`--voice-sound-only` 关闭自动语音的嘴部动画，
@@ -323,29 +324,29 @@ sudo systemctl start robotd padd
 
 <a id="飞特分支倾倒保护与电流保护"></a>
 
-当前仓库的 [deploy/robotd.toml](deploy/robotd.toml) 中，`fall_protection = true`、`fall_gravity_z = -0.5`、`fall_debounce_ms = 200`；`overcurrent_protection = false`。板端以 `/etc/robot/robotd.toml` 为准，实际生效的倾倒开关与计时可在 C/L 日志中查看。
+当前仓库的 [deploy/robotd.toml](deploy/robotd.toml) 中，`fall_protection = true`、`fall_angle_deg = 60.0`、`fall_hold_s = 0.20`；`overcurrent_protection = false`。板端以 `/etc/robot/robotd.toml` 为准，实际生效的倾倒开关与计时可在 C/L 日志中查看。
 
 | 机制 | 判定和动作 |
 | --- | --- |
-| 倾倒起身与锁定 | 开启 `fall_protection` 后，IMU 就绪且有新样本时，机身重力 `z > fall_gravity_z` 累计达到 `fall_debounce_ms`，确认倒地。行走模式正常站立/行走或 SitStand 的 rising 过程中，自动归零速度并运行 StandUp，最多 5 秒；失败后锁定并请求全身卸力。缺少起身模型或不在可自动恢复的状态时直接锁定。扶正不会自动解除锁定 |
+| 倾倒起身与锁定 | 开启 `fall_protection` 后，IMU 就绪且有新样本时，机身倾角超过 `fall_angle_deg` 累计达到 `fall_hold_s`，确认倒地。行走模式正常站立/行走或 SitStand 的 rising 过程中，自动归零速度并按配置时限运行 StandUp；失败后锁定并请求全身卸力。缺少起身模型或不在可自动恢复的状态时直接锁定。扶正不会自动解除锁定 |
 | 预测倾倒降力 | 仅在 `fall_protection = false` 且 `limp_fall = true`、策略处于可触发状态时运行。使用 IMU 重力和角速度预测继续倾倒，先降低增益；落地稳定或降力超时后回 HOME，再交回策略，不是锁定卸力 |
 | 过流锁定 | 开启 `overcurrent_protection` 后，使用舵机供电电流估算和连续拍数确认，触发后锁定并请求卸力；当前阈值配置为 18 A、连续 2 拍，但开关关闭，不执行这项锁定 |
 
-倒地确认的 200 ms 按有效样本累计；新的正常角度样本或 IMU 未就绪会清零，重复样本暂停累计。确认倒地后，自动起身的 5 秒按实际经过时间计算，IMU 重复、读取失败或新的速度指令都不会延长它。完成判定与 Enter 相同：有效样本累计直立（`z < -0.9`）且角速度模长 `< 1 rad/s` 达到 500 ms。主界面依次显示“倾倒中”“起身中”，成功显示“站立中”，失败持续显示“起身失败，摆好姿势后按 Enter 重试”。
+倒地确认的 200 ms 按有效样本累计。新的正常角度样本或 IMU 未就绪会清零，重复样本暂停累计。确认倒地后，自动起身的时限按实际经过时间计算，IMU 重复、读取失败或新的速度指令都不会延长它。完成判定与 Enter 相同，有效样本累计直立（`z < -0.9`）且角速度模长 `< 1 rad/s` 达到 500 ms。主界面依次显示“倾倒中”“起身中”，成功显示“站立中”，失败持续显示“起身失败，摆好姿势后按 Enter 重试”。
 
-配置中的这项只控制倒地确认消抖，不是起身超时：
+在 `[safety]` 下设定倒地确认时长。
 
 ```toml
-fall_debounce_ms = 200  # 200 ms 有效样本后确认倒地，随后开始 5 秒起身尝试
+fall_hold_s = 0.20  # 有效超角样本累计 200 ms 后确认倒地
 ```
 
-自动起身时长由 `robotd/src/main.rs` 的 `AUTO_STAND_UP_TIMEOUT` 控制，当前 5 秒；keycontrol 还有独立的 `AUTO_STANDUP_TIMEOUT_S = 5.0`，持续处于 `standup` 超时会主动请求卸力。调整时长需要同步这两个值，重新编译并更新脚本。Enter 手动重启起身仍为最多 12 秒。
+手动和自动起身的时限都由 `[safety].auto_standup_timeout_s` 配置，默认 5 秒。robotd 负责计时并向控制端上报剩余时间。
 
-一次倒地只自动尝试一次：即使短暂满足完成判定，随后再次倒地，也会锁定卸力，不会自动重开 5 秒。成功后重新发出行走指令并在直立状态实际运行 walk，或重新操作 T 坐站，才允许下一次自动恢复。失败状态通过实时订阅上报，不依赖日志；失败后键盘停止发送运动指令，W/T 不会重新上力，摆好姿势后按 Enter 重启重试。起身期间过流保护仍按配置执行。
+起身成功或超时后，上一轮计时清零。成功后，即使原地站立，下一次确认倒地仍可获得一次完整的起身机会。开始一次新翻滚时，先清掉前一轮倾倒计时。起身超时仍锁定卸力，键盘会停止发送运动指令。摆好姿势后按 Enter 可手动重试。
 
-本次升级需同步 robotd 二进制、键盘脚本和配置，再重启服务；仅更新脚本不会启用自动起身。使用 `xh_push.sh` 更新时，应先修改本地 `deploy/robotd.toml`，避免上传覆盖板端调整。
+个人 Duck 在 WSL 中用 `sh xh_push.sh --build` 重新构建和部署。脚本会安装仓库里的配置、模型与键盘脚本并重启服务。请先将需要保留的板端调参同步到 `deploy/robotd.toml`，更新后重新启动键盘脚本。
 
-预测降力使用另外一组参数：默认已倾斜到 `z > -0.90`，且继续倾倒、预测 300 ms 后 `z > -0.5`，累计满足 60 ms 后触发。`limp_fall_debounce_ms` 是预测触发确认时间，`limp_fall_max_ms` 是降力最长时间（默认 1500 ms），都不等于 `fall_debounce_ms`。当前开启倾倒锁定，所以这条预测降力流程不运行。
+预测降力使用另外一组参数。默认已倾斜到 `z > -0.90`，且继续倾倒、预测 300 ms 后 `z > -0.5`，累计满足 60 ms 后触发。`limp_fall_debounce_ms` 是预测触发确认时间，`limp_fall_max_ms` 是降力最长时间（默认 1500 ms）。当前开启倾倒锁定，所以这条预测降力流程不运行。
 
 过流阈值需结合实际电源和负载标定。独立舵机调试工具不经过 robotd 的这套保护。
 

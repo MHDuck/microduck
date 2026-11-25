@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Adapted from imu_reader.py, Copyright 2026 Marc Duclusaud.
+mod gyro_clock;
+mod host_attitude;
+mod reports;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -11,11 +15,13 @@ use std::time::{Duration, Instant};
 use duck_control::imu::ImuData;
 use duck_control::io::{ImuIo, ImuStale, IoError};
 
+use host_attitude::{HostAttitude, HostUpdate};
+use reports::{ACCELEROMETER, GYROSCOPE, Report};
+
 const MAX_AGE: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 // Oversample the asynchronous 50 Hz consumer, keeping the nominal 0.5 s warmup.
 const REPORT_INTERVAL_US: u32 = 10_000;
-const WARMUP_SAMPLES: u64 = 50;
 const RATE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 type Sample = Option<(Instant, ImuData, u64)>;
 
@@ -24,6 +30,7 @@ pub struct Bno085 {
     worker: Option<JoinHandle<()>>,
     latest: Arc<Mutex<Sample>>,
     last_sequence: u64,
+    last_read_ok: bool,
     stale: ImuStale,
     started: Instant,
 }
@@ -70,6 +77,7 @@ impl Bno085 {
             worker: Some(worker),
             latest,
             last_sequence: 0,
+            last_read_ok: false,
             stale: ImuStale::default(),
             started: Instant::now(),
         })
@@ -92,9 +100,11 @@ impl ImuIo for Bno085 {
                     self.stale.run = 0;
                 }
                 self.last_sequence = sequence;
+                self.last_read_ok = true;
                 return Ok(data);
             }
         }
+        self.last_read_ok = false;
         self.stale.total += 1;
         self.stale.run += 1;
         if sample.is_none()
@@ -106,20 +116,22 @@ impl ImuIo for Bno085 {
                 .is_some_and(|worker| !worker.is_finished())
         {
             return Err(IoError::ImuInitializing(
-                "BNO085 reset/configuration; waiting for quaternion and gyro",
+                "BNO085 host attitude initializing; keep the robot still",
             ));
         }
         Err(IoError::Bus(
-            "BNO085 has no fresh quaternion and gyro sample".into(),
+            "BNO085 host attitude unavailable; waiting for fresh gyro and accelerometer".into(),
         ))
     }
 
     fn ready(&self) -> bool {
-        self.latest
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(when, _, count)| *count >= WARMUP_SAMPLES && when.elapsed() < MAX_AGE)
+        self.last_read_ok
+            && self
+                .latest
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(when, _, _)| when.elapsed() < MAX_AGE)
     }
 
     fn stale(&self) -> ImuStale {
@@ -166,6 +178,18 @@ impl Sensor {
         // The second I2C read repeats the SHTP header.
         let read = self.file.read(&mut buffer[..length])?;
         if read == length {
+            let continuation = [
+                header[0],
+                header[1] | 0x80,
+                header[2],
+                header[3].wrapping_add(1),
+            ];
+            if buffer[..4] != header && buffer[..4] != continuation {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "mismatched SHTP read header",
+                ));
+            }
             buffer.copy_within(4..length, 0);
         } else if read != length - 4 {
             return Ok(None);
@@ -187,16 +211,13 @@ impl Sensor {
             let _ = self.packet(&mut buffer);
             thread::sleep(Duration::from_millis(1));
         }
-        for report in [0x08, 0x02] {
+        for report in [ACCELEROMETER, GYROSCOPE] {
             self.send(2, &feature_request(report))?;
         }
-        let mut quat = None;
-        let mut gyro = None;
-        let mut quat_sequence = None;
-        let mut gyro_sequence = None;
+        let mut attitude = HostAttitude::new(mount);
+        let mut packet_sequence = 0;
         let mut sequence = 0;
-        let mut sent_quat = None;
-        let mut sent_gyro = None;
+        let clock_start = Instant::now();
         let mut last_error = Instant::now();
         let mut rate_start = Instant::now();
         let mut report_counts = [0_u64; 4];
@@ -214,70 +235,30 @@ impl Sensor {
                 }
                 Ok(Some((3 | 4, length))) => {
                     let now = Instant::now();
-                    let mut offset = 0;
-                    while offset < length {
-                        let id = buffer[offset];
-                        let size = match id {
-                            0xfb => 5,
-                            0x08 => 12,
-                            0x05 => 14,
-                            0x01 | 0x02 => 10,
-                            // Other SH-2 reports may share this packet. Resync one byte at
-                            // a time, matching the Pi reader, so they do not hide a later
-                            // gyro or rotation-vector report in the same payload.
-                            _ => {
-                                offset += 1;
-                                continue;
+                    let received_us = now.duration_since(clock_start).as_micros() as i64;
+                    packet_sequence += 1;
+                    reports::decode(packet_sequence, received_us, &buffer[..length], |report| {
+                        match report {
+                            Report::Accelerometer(accel) => {
+                                report_counts[0] += 1;
+                                attitude.observe_accel(accel);
                             }
-                        };
-                        if offset + size > length {
-                            offset += 1;
-                            continue;
-                        }
-                        let word = |i: usize| {
-                            f64::from(i16::from_le_bytes([
-                                buffer[offset + i],
-                                buffer[offset + i + 1],
-                            ]))
-                        };
-                        match id {
-                            0x08 | 0x05 if quat_sequence != Some(buffer[offset + 1]) => {
-                                if let Some(q) = normalize([
-                                    word(10) / 16384.0,
-                                    word(4) / 16384.0,
-                                    word(6) / 16384.0,
-                                    word(8) / 16384.0,
-                                ]) {
-                                    quat = Some((now, q));
-                                    quat_sequence = Some(buffer[offset + 1]);
-                                    report_counts[0] += 1;
+                            Report::Gyroscope(gyro) => {
+                                report_counts[1] += 1;
+                                match attitude.observe_gyro(gyro) {
+                                    HostUpdate::Ignore => {}
+                                    HostUpdate::Unavailable => *latest.lock().unwrap() = None,
+                                    HostUpdate::Ready(data, sample_time_us) => {
+                                        let age_us = (received_us - sample_time_us).max(0);
+                                        let when = now - Duration::from_micros(age_us as u64);
+                                        sequence += 1;
+                                        report_counts[2] += 1;
+                                        *latest.lock().unwrap() = Some((when, data, sequence));
+                                    }
                                 }
                             }
-                            0x02 if gyro_sequence != Some(buffer[offset + 1]) => {
-                                gyro = Some((
-                                    now,
-                                    [word(4) / 512.0, word(6) / 512.0, word(8) / 512.0],
-                                ));
-                                gyro_sequence = Some(buffer[offset + 1]);
-                                report_counts[1] += 1;
-                            }
-                            _ => {}
                         }
-                        offset += size;
-                    }
-                    if let (Some((qt, q)), Some((gt, g))) = (quat, gyro) {
-                        if now.duration_since(qt.min(gt)) < MAX_AGE
-                            && sent_quat != Some(qt)
-                            && sent_gyro != Some(gt)
-                        {
-                            let data = body_sample(q, g, mount);
-                            sequence += 1;
-                            report_counts[2] += 1;
-                            *latest.lock().unwrap() = Some((qt.min(gt), data, sequence));
-                            sent_quat = Some(qt);
-                            sent_gyro = Some(gt);
-                        }
-                    }
+                    });
                 }
                 Err(error) => {
                     report_counts[3] += 1;
@@ -293,9 +274,9 @@ impl Sensor {
             if elapsed >= RATE_LOG_INTERVAL {
                 let seconds = elapsed.as_secs_f64();
                 tracing::info!(
-                    quat_hz = report_counts[0] as f64 / seconds,
+                    accel_hz = report_counts[0] as f64 / seconds,
                     gyro_hz = report_counts[1] as f64 / seconds,
-                    paired_hz = report_counts[2] as f64 / seconds,
+                    host_hz = report_counts[2] as f64 / seconds,
                     i2c_errors = report_counts[3],
                     "BNO085 report rates"
                 );
@@ -340,6 +321,21 @@ fn normalize(q: [f64; 4]) -> Option<[f64; 4]> {
     (norm.is_finite() && norm > 1e-9).then(|| q.map(|v| v / norm))
 }
 
+fn dot<const N: usize>(a: [f64; N], b: [f64; N]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn propagate(q: [f64; 4], rate: [f64; 3], dt_us: i64) -> Option<[f64; 4]> {
+    let speed = dot(rate, rate).sqrt();
+    if speed == 0.0 || dt_us == 0 {
+        return Some(q);
+    }
+    let (sine, cosine) = (0.5 * speed * dt_us as f64 / 1e6).sin_cos();
+    let [x, y, z] = rate.map(|v| sine * v / speed);
+    // The increment uses sensor axes, so right-multiply the sensor-to-world rotation.
+    normalize(multiply(q, [cosine, x, y, z]))
+}
+
 fn multiply([w, x, y, z]: [f64; 4], [a, b, c, d]: [f64; 4]) -> [f64; 4] {
     [
         w * a - x * b - y * c - z * d,
@@ -375,6 +371,7 @@ mod tests {
             worker: Some(worker),
             latest: Arc::new(Mutex::new(sample)),
             last_sequence: 0,
+            last_read_ok: false,
             stale: ImuStale::default(),
             started: Instant::now(),
         }
@@ -396,26 +393,25 @@ mod tests {
 
     #[test]
     fn lost_stream_is_not_initialization_and_repeats_stay_stale() {
-        let mut imu = reader(Some((Instant::now(), ImuData::default(), WARMUP_SAMPLES)));
-        assert!(imu.ready());
+        let mut imu = reader(Some((Instant::now(), ImuData::default(), 1)));
+        assert!(!imu.ready());
         assert!(imu.read().is_ok());
-        assert_eq!(imu.sample_sequence(), Some(WARMUP_SAMPLES));
+        assert!(imu.ready());
+        assert_eq!(imu.sample_sequence(), Some(1));
         assert!(imu.read().is_ok());
         assert_eq!(imu.stale().run, 1);
-        *imu.latest.lock().unwrap() = Some((
-            Instant::now() - MAX_AGE,
-            ImuData::default(),
-            WARMUP_SAMPLES + 1,
-        ));
+        *imu.latest.lock().unwrap() = Some((Instant::now() - MAX_AGE, ImuData::default(), 2));
         assert!(!imu.ready());
         assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+        *imu.latest.lock().unwrap() = Some((Instant::now(), ImuData::default(), 3));
+        assert!(!imu.ready()); // A publication alone cannot validate the failed control tick.
         *imu.latest.lock().unwrap() = None;
         assert!(matches!(imu.read(), Err(IoError::Bus(_))));
     }
 
     #[test]
     fn report_configuration_uses_microseconds_and_reads_actual_interval() {
-        for report in [0x08, 0x02] {
+        for report in [ACCELEROMETER, GYROSCOPE] {
             let request = feature_request(report);
             assert_eq!(request[0..2], [0xfd, report]);
             assert_eq!(

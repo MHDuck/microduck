@@ -21,6 +21,7 @@ use ort::value::{Value, ValueType};
 
 use crate::model::{DEFAULT_POSITION, JOINT_NAMES, MOUTH_INDEX, NUM_JOINTS};
 use crate::obs::{ACTION_LEN, OBS_LEN, Observation};
+pub use crate::roulade::{RollGeometryState, RouladeEncoding};
 
 /// Below this velocity magnitude the standing policy takes over. The prototype's value.
 pub const DEFAULT_STANDING_THRESHOLD: f64 = 0.05;
@@ -52,6 +53,8 @@ pub enum PolicyError {
     },
     #[error("{path}: invalid policy HOME metadata: {detail}")]
     Metadata { path: PathBuf, detail: String },
+    #[error("{path}: incompatible roulade metadata: {detail}")]
+    RouladeMetadata { path: PathBuf, detail: String },
     #[error("{path}: invalid standing calibration: {detail}")]
     Calibration { path: PathBuf, detail: String },
     #[error("inference failed: {0}")]
@@ -338,6 +341,7 @@ pub struct Policy {
     kick_left: Option<Network>,
     kick_right: Option<Network>,
     roulade: Option<Network>,
+    roulade_encoding: RouladeEncoding,
     standing_threshold: f64,
     /// Roller mode and fall-recovery mode reserve the standing network (roller has none;
     /// fall recovery keeps it for getting up), so command magnitude must never select it.
@@ -405,6 +409,10 @@ impl Policy {
                     detail,
                 })?;
             }
+            let roulade = open_opt(&paths.roulade, &zero, &paths.joint_offset)?;
+            let session = roulade.as_ref().map(|network| &network.session);
+            let encoding =
+                crate::roulade::read_roulade_encoding(session, paths.roulade.as_deref())?;
             Ok(Self {
                 walk: open_warm(&paths.walk, &zero, &paths.joint_offset)?,
                 stand,
@@ -412,7 +420,8 @@ impl Policy {
                 ground_pick: open_opt(&paths.ground_pick, &zero, &paths.joint_offset)?,
                 kick_left: open_opt(&paths.kick_left, &zero, &paths.joint_offset)?,
                 kick_right: open_opt(&paths.kick_right, &zero, &paths.joint_offset)?,
-                roulade: open_opt(&paths.roulade, &zero, &paths.joint_offset)?,
+                roulade,
+                roulade_encoding: encoding,
                 standing_threshold,
                 standing_disabled: false,
             })
@@ -449,6 +458,10 @@ impl Policy {
 
     pub fn has_roulade(&self) -> bool {
         self.roulade.is_some()
+    }
+
+    pub fn roulade_encoding(&self) -> RouladeEncoding {
+        self.roulade_encoding
     }
 
     pub fn has_kick(&self, left: bool) -> bool {

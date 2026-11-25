@@ -967,6 +967,36 @@ mod tests {
     }
 
     #[test]
+    fn policy_joint_goals_span_one_turn_and_mouth_keeps_its_limits() {
+        for (joint, name) in JOINT_NAMES.iter().enumerate() {
+            if joint == MOUTH_INDEX {
+                continue;
+            }
+            for angle in [
+                -2.0 * PI,
+                -170_f64.to_radians(),
+                0.0,
+                170_f64.to_radians(),
+                2.0 * PI,
+            ] {
+                assert_eq!(
+                    joint_goal_position(joint, angle).unwrap(),
+                    rad_to_position_count(angle),
+                    "{name} at {angle} rad"
+                );
+            }
+        }
+        let closed = joint_goal_position(MOUTH_INDEX, -2.0 * PI).unwrap();
+        let open = joint_goal_position(MOUTH_INDEX, 2.0 * PI).unwrap();
+        assert_eq!(
+            closed,
+            joint_goal_position(MOUTH_INDEX, MOUTH_CLOSED).unwrap()
+        );
+        assert_eq!(open, joint_goal_position(MOUTH_INDEX, MOUTH_OPEN).unwrap());
+        assert!(0 < open && open < closed && closed < MAX_POSITION_COUNT);
+    }
+
+    #[test]
     fn position_goal_round_trips() {
         for count in [0u16, 1, 1024, 2048, 3072, 4095] {
             let rad = position_to_rad(count).unwrap();

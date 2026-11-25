@@ -294,15 +294,18 @@ mod tests {
         assert!(!gaze.clamped);
     }
 
-    /// Straight behind needs a 180° yaw; the MJCF allows ±170°. The answer is
-    /// the closest gaze the limits allow, said out loud via `clamped`.
+    /// A model restricted to ±170° must not claim a lock straight behind.
     #[test]
     fn a_target_behind_the_robot_clamps_at_the_yaw_limit() {
-        let fk = HeadFk::alpha();
+        let mut model = Model::parse(crate::ALPHA_MJCF).expect("valid fixture");
+        let yaw_index = model.joint_index("head_yaw").expect("exists");
+        model.joint_ranges[yaw_index] = Some((-170_f64.to_radians(), 170_f64.to_radians()));
+        let fk = HeadFk::new(Box::leak(Box::new(model)));
         let gaze = fk.look_at([-1.0, 0.0, 0.0], 0.0);
         assert!(gaze.clamped, "a 180° target must not claim a lock");
-        let yaw_limit = Model::alpha()
-            .joint_range(Model::alpha().joint_index("head_yaw").expect("exists"))
+        let yaw_limit = fk
+            .model
+            .joint_range(yaw_index)
             .expect("head_yaw has a range")
             .1;
         assert!(

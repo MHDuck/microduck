@@ -246,7 +246,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.roulade_duration",
         Kind::Float,
-        "One forward roll, seconds",
+        "Roulade execution window in seconds",
     ),
     entry(
         "policy.roulade_action_scale",
@@ -290,14 +290,29 @@ pub const REGISTRY: &[Entry] = &[
         "Consecutive fresh overcurrent samples before torque off (2 at 50 Hz = about 40 ms)",
     ),
     entry(
+        "safety.fall_angle_deg",
+        Kind::Float,
+        "Tilt from upright in degrees above which the fall timer starts",
+    ),
+    entry(
+        "safety.fall_hold_s",
+        Kind::Float,
+        "Seconds continuously above the tilt threshold to confirm a fall",
+    ),
+    entry(
         "safety.fall_gravity_z",
         Kind::Float,
-        "Projected-gravity z above which the robot counts as fallen",
+        "Legacy gravity threshold used when fall_angle_deg is unset",
     ),
     entry(
         "safety.fall_debounce_ms",
         Kind::Integer,
-        "How long past the threshold before the fall verdict holds",
+        "Legacy hold time in milliseconds used when fall_hold_s is unset",
+    ),
+    entry(
+        "safety.auto_standup_timeout_s",
+        Kind::Float,
+        "Maximum manual and automatic StandUp time in seconds",
     ),
     entry(
         "safety.deadman_ms",

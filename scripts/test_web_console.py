@@ -159,6 +159,19 @@ class StandUpButtons(unittest.IsolatedAsyncioTestCase):
         command = await self.page.evaluate("window.calls.filter(c => c.method === 'robot.enable').at(-1)")
         self.assertEqual(command["params"], {"on": True, "toggle": False, "stand_up": True, "ignore_protection": True})
         self.assertNotIn("robot.init", await self.page.evaluate("window.calls.map(c => c.method)"))
+        delay = await self.page.evaluate("""() => {
+          const original = window.setTimeout;
+          let delay;
+          window.setTimeout = (callback, ms) => { delay = ms; return original(callback, ms); };
+          try {
+            onState({policy: 'held', safety: {fall: {recovery_active: true, recovery_remaining_s: 18.5}}});
+          } finally {
+            window.setTimeout = original;
+          }
+          return delay;
+        }""")
+        self.assertEqual(delay, 20500)
+        self.assertIn("剩余 18.5 秒", await self.page.locator("#standup-status").text_content())
         await self.complete()
         self.assertIn("起身完成", await self.page.locator("#standup-status").text_content())
 

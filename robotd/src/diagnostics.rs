@@ -491,7 +491,7 @@ mod tests {
         tracker.observe(start, Some(true), true, Some(1), Some(&DEFAULT_POSITION));
         assert!(!has(&tracker.snapshot(start, &[]), "servo_out_of_range"));
         let mut positions = DEFAULT_POSITION;
-        positions[6] = 100.0_f64.to_radians();
+        positions[6] = 181.0_f64.to_radians();
         tracker.observe(start, Some(true), true, Some(2), Some(&positions));
         tracker.observe(
             start + RANGE_DEBOUNCE,

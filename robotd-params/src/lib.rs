@@ -743,11 +743,16 @@ pub struct SafetyParams {
     pub overcurrent_protection: bool,
     pub overcurrent_cutoff_a: f64,
     pub overcurrent_debounce_ticks: u32,
-    /// Projected-gravity z above which the robot counts as going down. Upright is about
-    /// -1.0; on its side is near 0.
+    /// Tilt from upright at which the fall timer starts, in degrees.
+    pub fall_angle_deg: Option<f64>,
+    /// How long tilt must stay over the threshold, in seconds.
+    pub fall_hold_s: Option<f64>,
+    /// Legacy projected-gravity threshold, used when fall_angle_deg is unset.
     pub fall_gravity_z: f64,
-    /// How long that has to hold. Debounced so a firm footfall is not a fall.
+    /// Legacy hold time in milliseconds, used when fall_hold_s is unset.
     pub fall_debounce_ms: u64,
+    /// Time allowed for manual and automatic StandUp, in seconds.
+    pub auto_standup_timeout_s: f64,
     /// Intent age past which the velocity is zeroed. Stop, not limp.
     pub deadman_ms: u64,
     /// The gain limp-fall yields at — low enough to give way rather than fight the floor.
@@ -836,6 +841,20 @@ impl Default for PolicyParams {
     }
 }
 
+impl SafetyParams {
+    pub fn fall_gravity_z_threshold(&self) -> f64 {
+        self.fall_angle_deg
+            .map_or(self.fall_gravity_z, |degrees| -degrees.to_radians().cos())
+    }
+
+    pub fn fall_debounce(&self) -> std::time::Duration {
+        self.fall_hold_s.map_or_else(
+            || std::time::Duration::from_millis(self.fall_debounce_ms),
+            std::time::Duration::from_secs_f64,
+        )
+    }
+}
+
 impl Default for SafetyParams {
     fn default() -> Self {
         Self {
@@ -843,8 +862,11 @@ impl Default for SafetyParams {
             overcurrent_protection: true,
             overcurrent_cutoff_a: 18.0,
             overcurrent_debounce_ticks: 2,
+            fall_angle_deg: None,
+            fall_hold_s: None,
             fall_gravity_z: -0.5,
             fall_debounce_ms: 200,
+            auto_standup_timeout_s: 5.0,
             deadman_ms: 500,
             gain_limp: None,
             battery_empty_shutdown: true,
@@ -1126,6 +1148,8 @@ pub enum ParamsError {
     Safety { path: String, reason: &'static str },
     #[error("{path}: policy ground-pick mouth times must be finite, with 0 <= ground_pick_mouth_open_s < ground_pick_mouth_close_s")]
     GroundPickMouth { path: String },
+    #[error("{path}: policy.roulade_duration must be a finite positive duration in seconds")]
+    RouladeDuration { path: String },
     #[error(
         "{path}: ToF obstacle range must satisfy 0 < tof.obstacle_min_mm <= tof.obstacle_max_mm"
     )]
@@ -1245,16 +1269,40 @@ impl Params {
                 path: path.display().to_string(),
             });
         }
+        if !std::time::Duration::try_from_secs_f64(self.policy.roulade_duration)
+            .is_ok_and(|duration| !duration.is_zero())
+        {
+            return Err(ParamsError::RouladeDuration {
+                path: path.display().to_string(),
+            });
+        }
         let safety_error = if !self.safety.overcurrent_cutoff_a.is_finite()
             || self.safety.overcurrent_cutoff_a <= 0.0
         {
             Some("overcurrent_cutoff_a must be finite and greater than zero")
         } else if self.safety.overcurrent_debounce_ticks == 0 {
             Some("overcurrent_debounce_ticks must be at least 1")
-        } else if !self.safety.fall_gravity_z.is_finite()
-            || !(-1.0..1.0).contains(&self.safety.fall_gravity_z)
+        } else if self
+            .safety
+            .fall_angle_deg
+            .is_some_and(|degrees| !(0.0..180.0).contains(&degrees))
+        {
+            Some("fall_angle_deg must be finite and in [0, 180)")
+        } else if self.safety.fall_angle_deg.is_none()
+            && !(-1.0..1.0).contains(&self.safety.fall_gravity_z)
         {
             Some("fall_gravity_z must be finite and in [-1, 1)")
+        } else if self.safety.fall_hold_s.is_some_and(|seconds| {
+            !std::time::Duration::try_from_secs_f64(seconds)
+                .is_ok_and(|duration| duration.as_millis() <= u128::from(u64::MAX))
+        }) {
+            Some("fall_hold_s must be a finite non-negative duration in seconds")
+        } else if !std::time::Duration::try_from_secs_f64(self.safety.auto_standup_timeout_s)
+            .is_ok_and(|duration| {
+                !duration.is_zero() && std::time::Instant::now().checked_add(duration).is_some()
+            })
+        {
+            Some("auto_standup_timeout_s must be a finite positive duration in seconds")
         } else {
             None
         };
@@ -1431,6 +1479,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Params::load(&dir.path().join("absent.toml"), false).unwrap();
         assert_eq!(p.control.hz, 50);
+    }
+
+    #[test]
+    fn fall_angle_and_seconds_override_their_legacy_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "[safety]\nfall_gravity_z = -0.25\nfall_debounce_ms = 350\n",
+        );
+        let old = Params::load(&path, true).unwrap().safety;
+        assert_eq!(old.fall_gravity_z_threshold(), -0.25);
+        assert_eq!(old.fall_debounce().as_millis(), 350);
+
+        let path = write(
+            dir.path(),
+            "[safety]\nfall_angle_deg = 60.0\nfall_hold_s = 0.20\nfall_gravity_z = -0.25\nfall_debounce_ms = 350\nauto_standup_timeout_s = 7.5\n",
+        );
+        let new = Params::load(&path, true).unwrap().safety;
+        assert!((new.fall_gravity_z_threshold() + 0.5).abs() < 1e-12);
+        assert_eq!(new.fall_debounce().as_millis(), 200);
+        assert_eq!(old.auto_standup_timeout_s, 5.0);
+        assert_eq!(new.auto_standup_timeout_s, 7.5);
+    }
+
+    #[test]
+    fn invalid_fall_and_roll_timing_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (section, key, value) in [
+            ("safety", "fall_angle_deg", "180.0"),
+            ("safety", "fall_angle_deg", "nan"),
+            ("safety", "fall_hold_s", "-0.2"),
+            ("safety", "fall_hold_s", "inf"),
+            ("safety", "auto_standup_timeout_s", "0.0"),
+            ("safety", "auto_standup_timeout_s", "nan"),
+            ("policy", "roulade_duration", "0.0"),
+            ("policy", "roulade_duration", "inf"),
+        ] {
+            let path = write(dir.path(), &format!("[{section}]\n{key} = {value}\n"));
+            let err = Params::load(&path, true).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]

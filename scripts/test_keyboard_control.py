@@ -131,6 +131,29 @@ class KeyboardControlTests(unittest.TestCase):
         diagnostics._state[0]["move"]["applied"] = [0., 0., 0.]
         self.assertEqual(diagnostics.brief_status(True), "轮滑待命")
 
+    def test_fall_status_displays_tilt_and_ms_without_rounding_the_timer(self):
+        with patch.object(threading.Thread, "start"):
+            diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock")
+        diagnostics._accept_state({
+            "policy": "stand",
+            "safety": {
+                "gravity": [1.0, 0.0, 0.0],
+                "fall": {
+                    "protection_enabled": True,
+                    "gravity_z_threshold": -0.5,
+                    "debounce_ms": 200,
+                    "elapsed_ms": 20,
+                },
+            },
+        })
+        self.assertIn("倾角90.0°", diagnostics.state_status())
+        self.assertIn("计时 20/200 ms", diagnostics.state_status())
+        messages = [entry[0] for entry in list(diagnostics.messages.queue)]
+        self.assertTrue(any("倾角超过 60.0° 开始计时" in entry for entry in messages))
+        fall = diagnostics._state[0]["safety"]["fall"]
+        fall.update(recovery_active=True, recovery_remaining_s=7.48)
+        self.assertIn("起身剩余 7.48s", diagnostics.state_status())
+
     def test_journal_byte_arrays_report_the_missing_servo(self):
         plain = "ERROR robotd: cannot open the bus; waiting error=bus transaction failed: servo 15 did not answer ping"
         colored = "\x1b[31m" + plain + "\x1b[0m"

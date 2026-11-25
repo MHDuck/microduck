@@ -217,11 +217,9 @@ ground_pick_mouth_close_s = 2.5
 # How long a kick window stays on the kick network, seconds.
 # kick_duration = 0.5
 
-# One roulade — one forward roll, seconds (the prototype's measured single-roll time).
-# Holding X chains rolls of this length; the roll in flight always completes. The scale
-# and gain multiplier apply while a roll runs — 1.0 means full walking values, which is
-# what the roll is trained against.
-roulade_duration = 5.0
+# 前翻滚策略每次运行的秒数，以此值为准。到时松开 X 会交还给常规策略，
+# 到时仍按住 X 则续开一个窗口。运行时长不会改变模型的相位输入周期。
+roulade_duration = 1.0
 # roulade_action_scale = 1.0
 # roulade_gain_ratio = 1.0
 
@@ -234,20 +232,20 @@ roulade_duration = 5.0
 # nominal_voltage = 7.4
 
 [safety]
-# 行走或坐站起立过程中倒地，先尝试 StandUp 5 秒，失败才锁定卸力；过流仍按配置立即保护。
+# 行走或坐站起立过程中倒地，先尝试 StandUp，失败才锁定卸力。常规运行按下列设置保护。
 fall_protection = true
 overcurrent_protection = false
 overcurrent_cutoff_a = 18.0
 overcurrent_debounce_ticks = 2
 
-# The fall verdict: is the robot down? On projected gravity in the trunk frame — upright
-# reads about -1.0 on z, a robot on its side reads near 0. Debounced, because the impulse
-# from a firm footfall would otherwise read as a fall.
+# 机身相对直立的总倾角，直立为 0°，侧躺为 90°，倒扣为 180°。
+# 超过阈值开始计时，连续超角达到时长后确认倾倒，回到阈值以内立即清零。
+# 60° / 0.20 秒等价于旧配置的 fall_gravity_z = -0.5 / fall_debounce_ms = 200。
 #
-# With fall_protection=true, standing/walking or SitStand rising in walk mode first attempts StandUp for 5 s.
-# Failed recovery or a fall outside that mode latches torque off.
-fall_gravity_z = -0.5
-fall_debounce_ms = 200
+fall_angle_deg = 60.0
+fall_hold_s = 0.20
+# 自动和手动 StandUp 的最长秒数。站稳可提前结束，超时会锁定并卸力。
+auto_standup_timeout_s = 5.0
 
 # How long the robot goes without a velocity intent before it stops.
 #
@@ -283,7 +281,7 @@ fall_debounce_ms = 200
 # every false positive is a fall the robot *caused*, strictly worse than a stiff landing —
 # and too late and it lands stiff anyway and the mode bought nothing.
 #
-# The test is not a position, because by the time gravity reaches the `fall_gravity_z`
+# The test is not a position, because by the time tilt reaches the `fall_angle_deg`
 # above, the robot is on the floor. It is a projection: projected gravity rotates with the
 # trunk, so its rate is exactly `-(w x g)` from the gyro in the same 12-byte IMU block, and
 # extrapolating that says where gravity will be `limp_fall_lookahead_ms` from now. Trigger

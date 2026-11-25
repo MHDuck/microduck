@@ -28,12 +28,12 @@
             
             <body name="leg" pos="0.022 0.0357771 -0.004" quat="0 0.707107 0.707107 -0">
               
-              <joint axis="0 0 1" name="left_knee" type="hinge" range="-3.141592653589802 3.1415926535897842" />
+              <joint axis="0 0 1" name="left_knee" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
               <inertial pos="-1.52e-10 0.0318937 -0.00953505" mass="0.0215844" fullinertia="5.25054e-06 2.15507e-06 4.33924e-06 -1e-12 0 7.64996e-07" />
               
               <body name="ankle_left" pos="-0 0.042 -0.026" quat="0 1 0 -0">
                 
-                <joint axis="0 0 1" name="left_ankle" type="hinge" range="-3.1415926535898038 3.1415926535897824" />
+                <joint axis="0 0 1" name="left_ankle" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
                 <inertial pos="-0.0064761 -0.0135798 -0.0156785" mass="0.0264653" fullinertia="5.54455e-06 1.04088e-05 7.28364e-06 -1.94121e-07 8.6681e-08 5.8663e-08" />
                 
                 <site group="3" name="left_foot" pos="-0 -0.0237879 -0.0140852" quat="0 -0 0.707107 0.707107" />
@@ -45,22 +45,22 @@
       
       <body name="neck" pos="0.026 0.0145011 0.0324424" quat="0 -0 -0.707107 0.707107">
         
-        <joint axis="0 0 1" name="neck_pitch" type="hinge" range="-5.9341194567807208 2.0943951023931952" />
+        <joint axis="0 0 1" name="neck_pitch" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
         <inertial pos="0 -0.025 0.0141665" mass="0.0368414" fullinertia="1.72925e-05 3.12694e-06 1.63707e-05 0 0 0" />
         
         <body name="neck_pitch" pos="0 -0.05 0" quat="0 1 0 0">
           
-          <joint axis="0 0 1" name="head_pitch" type="hinge" range="-5.9341194567807208 3.1415926535897932" />
+          <joint axis="0 0 1" name="head_pitch" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
           <inertial pos="-6.533e-09 0.0116641 -0.0145" mass="0.00572" fullinertia="1.09186e-06 9.66855e-07 5.12111e-07 0 0 0" />
           
           <body name="yaw_roll_motion" pos="-0 0.0186931 -0.0145" quat="0 -0 -0.707107 -0.707107">
             
-            <joint axis="0 0 1" name="head_yaw" type="hinge" range="-5.934119456780728 5.934119456780714" />
+            <joint axis="0 0 1" name="head_yaw" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
             <inertial pos="-0.00140611 -0.00599577 0.0155412" mass="0.02492" fullinertia="3.73979e-06 3.14478e-06 4.07916e-06 1.87232e-07 4.603e-09 3.1883e-08" />
             
             <body name="bottom_head_shell" pos="-0.0179 0 0.0145" quat="0.707107 -0 -0.707107 0">
               
-              <joint axis="0 0 1" name="head_roll" type="hinge" range="-0.8726646259972074 0.87266462599712214" />
+              <joint axis="0 0 1" name="head_roll" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
               <inertial pos="0.00368889 0.00145319 -0.0329861" mass="0.172649" fullinertia="0.000292186 0.000223546 0.000142648 -1.11987e-06 3.85879e-06 3.78829e-06" />
               
               <site group="3" name="head_camera" pos="0.01175 0 -0.0735" quat="0.707107 0 0.707107 -0" />
@@ -91,12 +91,12 @@
             
             <body name="leg_2" pos="-0.022 0.0357771 -0.004" quat="0 1 -0 -0">
               
-              <joint axis="0 0 1" name="right_knee" type="hinge" range="-3.141592653589802 3.1415926535897842" />
+              <joint axis="0 0 1" name="right_knee" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
               <inertial pos="-0.0318937 -1.52e-10 -0.00953505" mass="0.0215844" fullinertia="2.15507e-06 5.25054e-06 4.33924e-06 1e-12 -7.64996e-07 0" />
               
               <body name="ankle_right" pos="-0.042 -0 -0.026" quat="0 -0.707107 0.707107 0">
                 
-                <joint axis="0 0 1" name="right_ankle" type="hinge" range="-3.1415926535898056 3.1415926535897806" />
+                <joint axis="0 0 1" name="right_ankle" type="hinge" limited="false" range="-3.141592653589793 3.141592653589793" />
                 <inertial pos="-0.00647683 0.0135791 -0.0156784" mass="0.0264654" fullinertia="5.54401e-06 1.04095e-05 7.28472e-06 1.94071e-07 8.5523e-08 -5.871e-08" />
                 
                 <site group="3" name="right_foot" pos="-0 0.0237879 -0.0140852" quat="0 -0 0.707107 -0.707107" />

@@ -34,7 +34,8 @@
 
 use duck_control::model::NUM_JOINTS;
 use duck_control::obs::{ACTION_LEN, Command, Observation};
-use duck_control::policy::{Net, Policy, PolicyError};
+use duck_control::policy::{Net, Policy, PolicyError, RouladeEncoding};
+use std::time::Duration;
 
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
@@ -103,8 +104,8 @@ pub struct SkillTuning {
     pub ground_pick_gain_ratio: f64,
     /// How long a kick window stays on the kick network, seconds.
     pub kick_duration: f64,
-    /// One roulade — one forward roll, seconds. The prototype's measured single-roll time.
-    pub roulade_duration: f64,
+    /// How long each requested roulade runs.
+    pub roulade_duration: Duration,
     /// Action scale while a roulade runs.
     pub roulade_action_scale: f64,
     /// Gain multiplier while a roulade runs.
@@ -118,7 +119,7 @@ impl Default for SkillTuning {
             ground_pick_action_scale: 1.0,
             ground_pick_gain_ratio: 1.0,
             kick_duration: 0.5,
-            roulade_duration: 1.0,
+            roulade_duration: Duration::from_secs(1),
             roulade_action_scale: 1.0,
             roulade_gain_ratio: 1.0,
         }
@@ -167,16 +168,54 @@ pub struct Controller {
     ground_pick: Option<f64>,
     /// An active kick window: which leg, and seconds remaining.
     kick: Option<(bool, f64)>,
-    /// An active roulade: seconds remaining in the current roll.
-    roulade: Option<f64>,
+    /// Time remaining in the current roll.
+    roulade: Option<Duration>,
     /// Seconds since a roulade request would still count as "the button is held" — counts
     /// down every tick, refreshed by each request that arrives while a roll runs. At the
     /// end of a roll, positive means chain another.
     roulade_chain: f64,
+    roulade_reference: Option<[f64; 2]>,
+    roulade_geometry: Option<duck_control::policy::RollGeometryState>,
     sit: Sit,
     stand_delay_remaining: f64,
     // Enter can request StandUp even when automatic standing is disabled.
     force_stand: bool,
+}
+
+fn roulade_skill_command(
+    encoding: duck_control::policy::RouladeEncoding,
+    elapsed_s: f64,
+    quat: [f64; 4],
+    reference: &mut Option<[f64; 2]>,
+) -> Command {
+    let twist = if matches!(encoding, duck_control::policy::RouladeEncoding::Zero) {
+        [0.0; 3]
+    } else {
+        let axis = *reference
+            .get_or_insert_with(|| duck_control::policy::RouladeEncoding::plane_reference(quat));
+        encoding.twist(elapsed_s, quat, axis)
+    };
+    Command {
+        twist,
+        ..Command::default()
+    }
+}
+
+fn roulade_state_command(
+    elapsed_s: f64,
+    quat: [f64; 4],
+    geometry: &mut Option<duck_control::policy::RollGeometryState>,
+) -> (Command, [f64; 2]) {
+    let state = geometry.get_or_insert_with(|| duck_control::policy::RollGeometryState::new(quat));
+    state.update(quat);
+    let features = state.features(elapsed_s);
+    (
+        Command {
+            twist: [features[0], features[1], features[2]],
+            ..Command::default()
+        },
+        [features[3], features[4]],
+    )
 }
 
 impl Controller {
@@ -191,6 +230,8 @@ impl Controller {
             kick: None,
             roulade: None,
             roulade_chain: 0.0,
+            roulade_reference: None,
+            roulade_geometry: None,
             sit: Sit::Up,
             stand_delay_remaining: 0.0,
             force_stand: false,
@@ -203,12 +244,16 @@ impl Controller {
     /// not resume with a stale action in its observation and a filter anchored to wherever
     /// it was before.
     pub fn reset(&mut self) {
+        self.roulade_reference = None;
+        self.roulade_geometry = None;
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
         self.stand_delay_remaining = 0.0;
     }
 
     pub fn enable(&mut self) {
+        self.roulade_reference = None;
+        self.roulade_geometry = None;
         self.ground_pick = None;
         self.kick = None;
         self.roulade = None;
@@ -306,6 +351,8 @@ impl Controller {
             return Err("a ground pick is running");
         }
         self.roulade = Some(self.skills.roulade_duration);
+        self.roulade_reference = None;
+        self.roulade_geometry = None;
         self.roulade_chain = 0.0;
         Ok(true)
     }
@@ -372,9 +419,9 @@ impl Controller {
         // The end of a roll is a fork, as the prototype forks it: the button still held
         // (a request landed within the chain window) restarts the window — the policy
         // re-initiates a roll from wherever it landed — and released hands back.
-        if let Some(remaining) = self.roulade
-            && remaining <= 0.0
-        {
+        if self.roulade == Some(Duration::ZERO) {
+            self.roulade_reference = None;
+            self.roulade_geometry = None;
             self.roulade = if self.roulade_chain > 0.0 {
                 Some(self.skills.roulade_duration)
             } else {
@@ -389,10 +436,24 @@ impl Controller {
 
         // Re-encode the command for the active skill and pick the network. The priority
         // chain is the prototype's: roulade > kick > ground pick > sit/rise > stand > walk.
-        let (net, effective, label) = if self.roulade.is_some() {
-            // Trained with every command slot at zero; it rolls as soon as it is switched
-            // in, so being selected IS the trigger.
-            (Net::Roulade, Command::default(), "roulade")
+        let mut roulade_tail = None;
+        let (net, effective, label) = if let Some(remaining) = self.roulade {
+            let elapsed_s = (self.skills.roulade_duration - remaining).as_secs_f64();
+            let encoding = self.policy.roulade_encoding();
+            let command = if matches!(encoding, RouladeEncoding::RollState { .. }) {
+                let (command, tail) =
+                    roulade_state_command(elapsed_s, sensors.imu.quat, &mut self.roulade_geometry);
+                roulade_tail = Some(tail);
+                command
+            } else {
+                roulade_skill_command(
+                    encoding,
+                    elapsed_s,
+                    sensors.imu.quat,
+                    &mut self.roulade_reference,
+                )
+            };
+            (Net::Roulade, command, "roulade")
         } else if let Some((left, _)) = self.kick {
             // The kick networks are trained with every command slot at zero — head and
             // body included, whatever the client is holding.
@@ -440,7 +501,7 @@ impl Controller {
 
         let alignment = self.policy.joint_alignment(net);
         let policy_positions = alignment.policy_positions(&sensors.positions);
-        let observation = Observation::build(
+        let mut observation = Observation::build(
             &sensors.imu,
             &policy_positions,
             &sensors.velocities,
@@ -448,6 +509,9 @@ impl Controller {
             &self.last_action,
             &effective,
         );
+        if let Some(tail) = roulade_tail {
+            observation = observation.with_roulade_state_tail(tail);
+        }
 
         let action = self.policy.infer(&observation, net)?;
         self.last_action = action;
@@ -523,7 +587,7 @@ impl Controller {
             *remaining -= dt;
         }
         if let Some(remaining) = self.roulade.as_mut() {
-            *remaining -= dt;
+            *remaining = remaining.saturating_sub(Duration::from_secs_f64(dt));
             self.roulade_chain = (self.roulade_chain - dt).max(0.0);
         }
         if let Sit::Rising { remaining } = &mut self.sit {
@@ -542,19 +606,161 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use duck_control::model::DEFAULT_POSITION;
 
     #[test]
-    fn ground_pick_waits_for_one_and_a_half_idle_seconds_before_standing() {
+    fn roulade_model_uses_the_roll_clock_and_raw_action_history() {
+        let Some(model) = std::env::var_os("MICRODUCK_ROULADE_VERIFY_MODEL") else {
+            return;
+        };
+        let paths = duck_control::policy::PolicyPaths {
+            walk: model.clone().into(),
+            roulade: Some(model.into()),
+            ..Default::default()
+        };
+        let policy = Policy::load(&paths, 0.05).unwrap();
+        let stateful = match policy.roulade_encoding() {
+            RouladeEncoding::RollState { period_s: 5.0 } => true,
+            RouladeEncoding::ElapsedPlane { period_s: 5.0 } => false,
+            encoding => panic!("expected a five-second phase, got {encoding:?}"),
+        };
+        let mut c = Controller::new(policy, Tuning::default(), SkillTuning::default());
+        let mut sensors = duck_control::Sensors {
+            positions: DEFAULT_POSITION,
+            ..Default::default()
+        };
+        let command = Command::default();
+        c.step(&sensors, &command, false, 0.02, 1.).unwrap();
+        let mut previous = c.last_action;
+        assert!(c.request_roulade().unwrap());
+        for i in 0..50 {
+            let degrees = i.min(12) as f64 * 32.;
+            let angle = degrees.to_radians();
+            sensors.imu.quat = [(angle / 2.).cos(), 0., (angle / 2.).sin(), 0.];
+            sensors.imu.gravity = [angle.sin(), 0., -angle.cos()];
+            if i == 3 {
+                assert!(!c.request_roulade().unwrap());
+            }
+            let alignment = c.policy.joint_alignment(Net::Roulade);
+            let progress = if stateful { degrees / 360. } else { 0. };
+            let turn = if stateful && degrees >= 330. { 1. } else { 0. };
+            let expected_obs = Observation::build(
+                &sensors.imu,
+                &alignment.policy_positions(&sensors.positions),
+                &sensors.velocities,
+                &alignment.home,
+                &previous,
+                &Command {
+                    twist: [i as f64 * 0.02 / 5., progress, 0.],
+                    ..Default::default()
+                },
+            )
+            .with_roulade_state_tail([0., turn]);
+            let expected = c.policy.infer(&expected_obs, Net::Roulade).unwrap();
+            let step = c.step(&sensors, &command, false, 0.02, 1.).unwrap();
+            assert_eq!(step.label, "roulade");
+            for (actual, expected) in c.last_action.iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5, "roll tick {i}");
+            }
+            previous = c.last_action;
+        }
+        let next = c.step(&sensors, &command, false, 0.02, 1.).unwrap();
+        assert_ne!(next.label, "roulade");
+        assert!(c.request_roulade().unwrap());
+        assert_eq!(c.roulade, Some(Duration::from_secs(1)));
+        assert!(c.roulade_reference.is_none() && c.roulade_geometry.is_none());
+    }
+
+    #[test]
+    fn stateful_roll_packs_all_five_features_and_restarts_only_on_new_geometry() {
+        let mut geometry = None;
+        let identity = [1.0, 0.0, 0.0, 0.0];
+        let (start, tail) = roulade_state_command(0.0, identity, &mut geometry);
+        assert_eq!(start, Command::default());
+        assert_eq!(tail, [0.0, 0.0]);
+        let mut current = start;
+        let mut current_tail = tail;
+        for degrees in (30..=360).step_by(30) {
+            let half = (degrees as f64).to_radians() / 2.0;
+            (current, current_tail) =
+                roulade_state_command(2.0, [half.cos(), 0.0, half.sin(), 0.0], &mut geometry);
+        }
+        assert!((current.twist[1] - 1.0).abs() < 1e-12);
+        assert_eq!(current_tail[1], 1.0);
+        assert_eq!(current.head, [0.0; 4]);
+        assert_eq!(current.body, Default::default());
+        let imu = duck_control::imu::ImuData {
+            quat: identity,
+            gyro: [0.0; 3],
+            gravity: [0.0, 0.0, -1.0],
+        };
+        let obs = Observation::build(
+            &imu,
+            &DEFAULT_POSITION,
+            &[0.0; NUM_JOINTS],
+            &DEFAULT_POSITION,
+            &[0.0; ACTION_LEN],
+            &current,
+        )
+        .with_roulade_state_tail(current_tail);
+        let o = obs.as_slice();
+        assert_eq!(o[48], 0.4);
+        assert_eq!(o[49], 1.0);
+        assert_eq!(o[50], 0.0);
+        assert_eq!(&o[51..55], &[0.0; 4]);
+        assert_eq!(o[55], 0.0);
+        assert_eq!(o[56], 1.0);
+        assert_eq!(&o[57..61], &[0.0; 4]);
+        geometry = None;
+        let (restart, tail) = roulade_state_command(0.0, identity, &mut geometry);
+        assert_eq!(restart, Command::default());
+        assert_eq!(tail, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn encoded_roll_keeps_first_heading_and_legacy_keeps_zero_commands() {
+        use duck_control::policy::RouladeEncoding;
+        let encoding = RouladeEncoding::ElapsedPlane { period_s: 5.0 };
+        let mut reference = None;
+        let identity = [1.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            roulade_skill_command(encoding, 0.0, identity, &mut reference).twist,
+            [0.0; 3]
+        );
+        let angle = -std::f64::consts::FRAC_PI_4;
+        let yaw = [(angle / 2.0).cos(), 0.0, 0.0, (angle / 2.0).sin()];
+        let c = roulade_skill_command(encoding, 2.5, yaw, &mut reference);
+        assert_eq!(c.twist[0], 0.5);
+        assert!((c.twist[1] - angle.sin()).abs() < 1e-12);
+        assert!((c.twist[2] - (angle.cos() - 1.0)).abs() < 1e-12);
+        assert_eq!(reference, Some([0.0, 1.0]));
+        reference = None;
+        assert!(
+            roulade_skill_command(encoding, 0.0, yaw, &mut reference)
+                .twist
+                .iter()
+                .all(|v| v.abs() < 1e-12)
+        );
+        reference = None;
+        assert_eq!(
+            roulade_skill_command(RouladeEncoding::Zero, 1.0, yaw, &mut reference).twist,
+            [0.0; 3]
+        );
+        assert!(reference.is_none());
+    }
+
+    #[test]
+    fn ground_pick_waits_for_one_idle_second_before_standing() {
         let dt = 0.02;
         let mut remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
         assert_eq!(remaining, STAND_DELAY_SECS);
 
-        for _ in 0..74 {
+        for _ in 0..49 {
             remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
-            assert!(remaining > 0.0, "must keep walking until 1.5 seconds pass");
+            assert!(remaining > 0.0, "must keep walking until 1 second passes");
         }
         remaining = advance_stand_delay(Net::Walk, true, remaining, dt);
-        assert_eq!(remaining, 0.0, "standing is allowed after 1.5 idle seconds");
+        assert_eq!(remaining, 0.0, "standing is allowed after 1 idle second");
     }
 
     #[test]
@@ -562,7 +768,7 @@ mod tests {
         let dt = 0.04;
         let remaining = advance_stand_delay(Net::GroundPick, false, 0.0, dt);
         let remaining = advance_stand_delay(Net::Walk, true, remaining, 1.0);
-        assert_eq!(advance_stand_delay(Net::Walk, false, remaining, dt), 1.5);
+        assert_eq!(advance_stand_delay(Net::Walk, false, remaining, dt), 1.0);
         for net in [
             Net::SitStand,
             Net::Stand,
@@ -592,7 +798,7 @@ mod tests {
         assert_eq!(s.ground_pick_action_scale, 1.0);
         assert_eq!(s.ground_pick_gain_ratio, 1.0);
         assert_eq!(s.kick_duration, 0.5);
-        assert_eq!(s.roulade_duration, 1.0, "one roll, the measured time");
+        assert_eq!(s.roulade_duration, Duration::from_secs(1));
         assert_eq!(s.roulade_action_scale, 1.0);
         assert_eq!(
             s.roulade_gain_ratio, 1.0,
@@ -610,15 +816,14 @@ mod tests {
         assert_eq!(standing_gain, t.gain);
     }
 
-    /// The ground pick ends at 70% of its cycle — ending at 100% replays the reach on the
-    /// way out, which is the prototype bug the 0.7 cutoff fixed there.
+    /// Keep the inherited master timings; the Roulade adapter must not retune them.
     #[test]
     fn the_ground_pick_cutoff_is_the_prototypes() {
-        assert_eq!(GROUND_PICK_END_PHASE, 0.7);
+        assert_eq!(GROUND_PICK_END_PHASE, 0.9);
     }
 
     #[test]
-    fn sitstand_rises_for_one_and_a_half_seconds() {
-        assert_eq!(RISE_SECS, 1.5);
+    fn sitstand_rises_for_half_a_second() {
+        assert_eq!(RISE_SECS, 0.5);
     }
 }

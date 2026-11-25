@@ -42,7 +42,6 @@ CHECKSUM_ERROR_UNIDENTIFIED = "电机回包校验失败（回包 ID 无法确认
 
 DEFAULT_WALK_EMOTIONS = "laughing"
 DEFAULT_VOICE_GAP_S = 0.0
-AUTO_STANDUP_TIMEOUT_S = 5.0
 STANDUP_FAILED = "起身失败，摆好姿势后按 Enter 重试"
 
 
@@ -378,8 +377,10 @@ class RobotdDiagnostics:
             self._fall_config = config
             if fall:
                 self.report(
-                    f"实时倾倒配置：锁定={'开' if config[0] else '关'}，阈值 z>{config[1]}，"
-                    f"持续 {config[2]} ms，预测降力={'开' if config[3] else '关'}", fault=False,
+                    f"实时倾倒配置：锁定={'开' if config[0] else '关'}，"
+                    f"倾角超过 {self._tilt_label(config[1])} 开始计时，"
+                    f"连续 {config[2]} ms 确认倾倒，预测降力={'开' if config[3] else '关'}",
+                    fault=False,
                 )
             else:
                 self.report("robotd 未上报倾倒计时和配置，请更新二进制；重力与倒地状态仍可查看", fault=False)
@@ -391,7 +392,7 @@ class RobotdDiagnostics:
         elif "fall_protection" in limits:
             phase, fault = "倾倒保护已锁定", True
         elif fall.get("recovery_active"):
-            phase = "StandUp 起身中，暂缓倾倒锁定"
+            phase = "StandUp 起身中"
         elif fall.get("imu_ready") is False:
             phase = "IMU 未就绪，倾倒判定暂停"
         elif safety.get("limp") or state.get("policy") == "limp_fall":
@@ -408,6 +409,13 @@ class RobotdDiagnostics:
             self._phase = phase
             self.report(f"{phase}；{self.state_status()}", fault=fault)
 
+    @staticmethod
+    def _tilt_label(gravity_z):
+        if not isinstance(gravity_z, (int, float)) or not math.isfinite(gravity_z):
+            return "未知"
+        degrees = math.degrees(math.acos(max(-1.0, min(1.0, -gravity_z))))
+        return f"{degrees:.1f}°"
+
     def state_status(self):
         state, received = self._state
         if state is None:
@@ -418,19 +426,19 @@ class RobotdDiagnostics:
         safety = state.get("safety", {})
         fall = safety.get("fall") or {}
         gravity = safety.get("gravity") or []
-        gz = f"{gravity[2]:+.2f}" if (
-            len(gravity) == 3 and isinstance(gravity[2], (int, float)) and math.isfinite(gravity[2])
-        ) else "无效"
+        tilt = self._tilt_label(gravity[2] if len(gravity) == 3 else None)
         ready = fall.get("imu_ready", (self._health.get("imu") or {}).get("ready"))
         imu = "未就绪" if ready is False else "未知" if ready is None else (
             "新" if fall.get("imu_fresh") else "重复" if fall else "就绪"
         )
-        result = f"实时{state.get('policy', '?')} IMU{imu} z={gz} 倒地{'是' if safety.get('fallen') else '否'}"
+        result = f"实时{state.get('policy', '?')} IMU{imu} 倾角{tilt} 倒地{'是' if safety.get('fallen') else '否'}"
         if fall:
             result += (f" 锁{'开' if fall['protection_enabled'] else '关'}"
-                       f" {fall['elapsed_ms'] / 1000:.1f}/{fall['debounce_ms'] / 1000:.1f}s")
+                       f" 计时 {fall['elapsed_ms']}/{fall['debounce_ms']} ms")
             if fall.get("recovery_active"):
-                result += " 起身暂缓"
+                result += " 起身中"
+                if (remaining := fall.get("recovery_remaining_s")) is not None:
+                    result += f" 起身剩余 {remaining:.2f}s"
         else:
             result += " 锁定/计时未知(旧robotd)"
         limits = state.get("move", {}).get("limited_by", [])
@@ -860,7 +868,6 @@ def main():
             missing_ticks = 0
             next_display = 0.0
             next_runtime = 0.0
-            recovery_started = None
 
             def recovery_keys():
                 if select.select([terminal], [], [], 0)[0]:
@@ -916,7 +923,6 @@ def main():
                                 return 0
                             if key == "\n" and pressed:
                                 enabled = False
-                                recovery_started = None
                                 walking_voice.set_moving(False)
                                 velocity = (0.0, 0.0, 0.0)
                                 roll_until = rt_until = lt_until = 0.0
@@ -968,7 +974,7 @@ def main():
                                     send("robot.pose", {"active": False})
                                     call("robot.enable", {"on": True, "toggle": False, "stand_up": True})
                                     print("\r\033[K起身中……", flush=True)
-                                    diagnostics.report(f"StandUp 模型：{identity['stand']}，最长 12 秒", fault=False)
+                                    diagnostics.report(f"StandUp 模型：{identity['stand']}", fault=False)
                                     requested_at = time.monotonic()
                                     deadline = time.monotonic() + 14.0
                                     saw_standup = False
@@ -976,14 +982,20 @@ def main():
                                     while time.monotonic() < deadline:
                                         diagnostics.display()
                                         recovery_keys()
-                                        read_message()
+                                        response = read_message()
                                         policy = (latest_state or {}).get("policy")
+                                        fall = ((latest_state or {}).get("safety", {}).get("fall") or {})
+                                        active = policy == "standup" or fall.get("recovery_active")
+                                        if response.get("method") == "robot.state" and active:
+                                            remaining = fall.get("recovery_remaining_s")
+                                            if isinstance(remaining, (int, float)) and 0 <= remaining < math.inf:
+                                                deadline = time.monotonic() + remaining + 2.0
                                         if policy == "protection" and (saw_standup or time.monotonic() - requested_at > 1.0):
-                                            if ((latest_state or {}).get("safety", {}).get("fall") or {}).get("recovery_failed"):
+                                            if fall.get("recovery_failed"):
                                                 raise RuntimeError(STANDUP_FAILED)
                                             raise RuntimeError("保护再次触发，请排除故障后按 Enter 重试")
-                                        saw_standup |= policy == "standup"
-                                        if saw_standup and policy == "stand":
+                                        saw_standup |= bool(active)
+                                        if saw_standup and not active and policy == "stand":
                                             break
                                         if (diagnostics.verbose or diagnostics.runtime_verbose) and time.monotonic() >= next_progress:
                                             gravity = (latest_state or {}).get("safety", {}).get("gravity")
@@ -998,15 +1010,13 @@ def main():
                                         raise RuntimeError(
                                             f"未收到 StandUp 完成状态：策略={(latest_state or {}).get('policy')}，"
                                             f"重力={safety.get('gravity')}，倒地={safety.get('fallen')}；"
-                                            "将请求卸力，具体未满足条件见 robotd 超时日志"
+                                            "请查看 robotd 起身结果"
                                         )
                                     connect()
                                     enabled = True
                                     diagnostics.clear()
                                     print("\r\033[K起身完成，可继续行走。", flush=True)
                                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-                                    with suppress(OSError, ValueError, RuntimeError):
-                                        call("robot.relax", {})
                                     connected = False
                                     detail = f"恢复失败：{error} {getattr(error, 'stderr', '') or ''}"
                                     diagnostics.report(detail, summary=diagnostics.brief_error(detail) or STANDUP_FAILED)
@@ -1248,21 +1258,6 @@ def main():
                     live_safety = live_state.get("safety", {})
                     live_fall = live_safety.get("fall") or {}
                     recovering = live_fall.get("recovery_active") or live_state.get("policy") == "standup"
-                    if enabled and recovering:
-                        if recovery_started is None:
-                            recovery_started = time.monotonic()
-                        if time.monotonic() - recovery_started >= AUTO_STANDUP_TIMEOUT_S and not diagnostics.recovery_failed:
-                            diagnostics.report(f"自动 StandUp 超过 {AUTO_STANDUP_TIMEOUT_S:g} 秒，已请求卸力", summary=STANDUP_FAILED)
-                            try:
-                                call("robot.relax", {})
-                            except (OSError, ValueError, RuntimeError) as error:
-                                diagnostics.report(f"起身失败，卸力请求失败：{error}", summary="起身失败，卸力请求失败")
-                    elif not live_safety.get("fallen") and (
-                        live_state.get("policy") == "rise"
-                        or (live_state.get("policy") == "walk"
-                            and math.hypot(*live_state.get("move", {}).get("applied", [])) > 0.05)
-                    ):
-                        recovery_started = None
                     if live_fall.get("recovery_failed"):
                         diagnostics.recovery_failed = True
                     if diagnostics.recovery_failed:

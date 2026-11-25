@@ -765,9 +765,15 @@ async function poll() {
 function onState(state) {
   if (!state) return;
   if (standUpPending) {
-    if (state.policy === "standup") {
+    if (state.policy === "standup" || state.safety?.fall?.recovery_active) {
       sawStandUp = true;
-      $("standup-status").textContent = "起身中……临时忽略倒地和软件过流保护，请保持支撑。";
+      const remaining = state.safety?.fall?.recovery_remaining_s;
+      if (Number.isFinite(remaining) && remaining >= 0) {
+        $("standup-status").textContent = `起身中，剩余 ${remaining.toFixed(1)} 秒`;
+        waitForStandUpResult(remaining);
+      } else {
+        $("standup-status").textContent = "起身中……";
+      }
     } else if (sawStandUp && state.policy === "stand") {
       finishStandUp("起身完成，可以行走。");
     } else if (sawStandUp && state.policy === "protection") {
@@ -1233,6 +1239,7 @@ $("restart-robot").onclick = restartRobot;
 
 function finishStandUp(message, failed = false) {
   clearTimeout(standUpTimer);
+  standUpTimer = null;
   standUpGeneration++;
   standUpPending = false;
   keys.clear();
@@ -1242,6 +1249,13 @@ function finishStandUp(message, failed = false) {
   for (const button of document.querySelectorAll("button[data-stand-up]")) button.disabled = restartPending;
   $("standup-status").textContent = message;
   $("standup-status").className = failed ? "bad" : "in";
+}
+
+function waitForStandUpResult(remaining) {
+  clearTimeout(standUpTimer);
+  const delay = remaining === undefined ? 14000 : Math.min(remaining * 1000 + 2000, 2147483647);
+  standUpTimer = setTimeout(() => finishStandUp(
+    "未收到起身完成状态；请查看 POLICY / SAFETY 和 robotd 日志后再重试。", true), delay);
 }
 
 async function standUp() {
@@ -1270,9 +1284,8 @@ async function standUp() {
     const result = await call("robot.enable", { on: true, toggle: false, stand_up: true, ignore_protection: true });
     if (!current()) return;
     if (!result.accepted) throw new Error(result.reason || "起身请求被拒绝。");
-    $("standup-status").textContent = "已请求起身，等待 StandUp 状态……";
-    standUpTimer = setTimeout(() => finishStandUp(
-      "未收到起身完成状态；请查看 POLICY / SAFETY 和 robotd 日志后再重试。", true), 14000);
+    if (!sawStandUp) $("standup-status").textContent = "已请求起身，等待 StandUp 状态……";
+    if (!standUpTimer) waitForStandUpResult();
   } catch (error) {
     if (current()) finishStandUp(`起身失败：${error.message || JSON.stringify(error)}`, true);
   }

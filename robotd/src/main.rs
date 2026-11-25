@@ -108,7 +108,6 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// whether the button did anything, slow enough that a robot going from limp to standing does not
 /// snap. Not a parameter yet — one number with no evidence that anyone wants a different one.
 const HOME_RAMP: Duration = Duration::from_secs(2);
-const AUTO_STAND_UP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Smoothing on the reported battery voltage. At one sample per [`RATE_WINDOW`] this is a
 /// ~10 s time constant, which is what makes the number readable: the raw voltage sags
@@ -1501,7 +1500,7 @@ fn build_controller(
             ground_pick_action_scale: policy_cfg.ground_pick_action_scale,
             ground_pick_gain_ratio: policy_cfg.ground_pick_gain_ratio,
             kick_duration: policy_cfg.kick_duration,
-            roulade_duration: policy_cfg.roulade_duration,
+            roulade_duration: Duration::from_secs_f64(policy_cfg.roulade_duration),
             roulade_action_scale: policy_cfg.roulade_action_scale,
             roulade_gain_ratio: policy_cfg.roulade_gain_ratio,
         };
@@ -1556,6 +1555,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     // `mut` because a mode switch replaces it: the resolved policy *is* the mode, once the
     // per-mode defaults have been applied.
     let mut policy_cfg = params.resolved_policy();
+    let fall_gravity_z = params.safety.fall_gravity_z_threshold();
+    let fall_debounce = params.safety.fall_debounce();
+    let fall_debounce_ms = fall_debounce.as_millis() as u64;
+    let standup_timeout = Duration::from_secs_f64(params.safety.auto_standup_timeout_s);
     let mut safety = Safety::new(
         torque::ReportedIo::new(io, Arc::clone(&state.torque_off)),
         imu,
@@ -1564,8 +1567,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             overcurrent_protection: params.safety.overcurrent_protection,
             overcurrent_cutoff_a: params.safety.overcurrent_cutoff_a,
             overcurrent_debounce_ticks: params.safety.overcurrent_debounce_ticks,
-            fall_gravity_z: params.safety.fall_gravity_z,
-            fall_debounce: Duration::from_millis(params.safety.fall_debounce_ms),
+            fall_gravity_z,
+            fall_debounce,
             deadman: Duration::from_millis(params.safety.deadman_ms),
             gain_running: policy_cfg.gain,
             gain_limp: params.gain_limp(),
@@ -1574,8 +1577,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
     tracing::warn!(
         fall_protection = params.safety.fall_protection,
-        fall_gravity_z = params.safety.fall_gravity_z,
-        fall_debounce_ms = params.safety.fall_debounce_ms,
+        fall_gravity_z,
+        fall_debounce_ms,
         limp_fall_active = params.safety.limp_fall && !params.safety.fall_protection,
         overcurrent_protection = params.safety.overcurrent_protection,
         "fall protection settings"
@@ -2021,7 +2024,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         }
 
         let mut power_request = intents.take_power_request();
-        if let Some(intents::PowerRequest::StandUp { ignore_protection }) = power_request {
+        if power_request == Some(intents::PowerRequest::StandUp) {
             power_request = None;
             let result = if stand_up_until.is_some() {
                 Err("stand-up recovery already in progress")
@@ -2034,13 +2037,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     .as_mut()
                     .ok_or("no policy loaded")
                     .and_then(|c| c.stand_up())
-                    .and_then(|_| safety.begin_fall_recovery(ignore_protection))
             };
             match result {
                 Ok(()) => {
+                    safety.begin_standup();
                     intents.stop();
                     intents.set_enabled(true);
-                    stand_up_until = Some(tick_start + Duration::from_secs(12));
+                    stand_up_until = Some(tick_start + standup_timeout);
                     stand_up_upright = Duration::ZERO;
                     stand_up_automatic = false;
                     stand_up_log_at = tick_start;
@@ -2053,15 +2056,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     twist_ema = [0.0; 3];
                     head_ema = [0.0; 4];
                     body_ema = [0.0; 3];
-                    tracing::warn!(
-                        ignore_protection,
-                        "stand-up recovery started; protection override ends with this recovery"
-                    );
+                    tracing::warn!("stand-up recovery started");
                 }
                 Err(reason) => tracing::warn!(reason, "stand-up refused"),
             }
         }
 
+        let mut stand_up_finished = false;
         if let Some(deadline) = stand_up_until {
             if !was_driving || !safety.imu_ready() {
                 stand_up_upright = Duration::ZERO;
@@ -2113,7 +2114,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
             if complete || cancelled || tick_start >= deadline {
                 stand_up_until = None;
-                safety.end_fall_recovery();
+                stand_up_upright = Duration::ZERO;
+                safety.end_standup();
+                if !cancelled {
+                    auto_recovery_attempted = false;
+                    stand_up_finished = true;
+                }
                 tracing::warn!(
                     automatic = stand_up_automatic,
                     complete,
@@ -2132,8 +2138,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && shutdown_sit.is_none()
             && mode_change.is_none()
             && !powered_off;
-        if kicking_or_rolling {
-            // Deliberate kicks and rolls must not count toward the next fall debounce.
+        // Skill motion and the final recovery sample belong to the previous fall window.
+        let reset_fall_detection = kicking_or_rolling || stand_up_finished;
+        if reset_fall_detection {
             safety.reset_fall_detection();
         }
         let auto_recovery_allowed = params.safety.fall_protection
@@ -2155,7 +2162,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 .as_ref()
                 .is_some_and(Controller::allows_fall_recovery);
         if let Some(fresh) = fresh.as_ref() {
-            if imu_read_errors == 0 && !kicking_or_rolling {
+            if imu_read_errors == 0 && !reset_fall_detection {
                 safety.observe_with_recovery(fresh, period, auto_recovery_allowed);
             }
             // Only once the orientation filter has converged: seeding the anchor from a
@@ -2175,13 +2182,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     .as_mut()
                     .expect("recovery requires a controller")
                     .stand_up()
-                    .and_then(|_| safety.begin_fall_recovery(false))
             };
             match result {
                 Ok(()) => {
+                    safety.begin_standup();
                     intents.stop();
                     intents.set_pose(intents::PoseIntent::default());
-                    stand_up_until = Some(tick_start + AUTO_STAND_UP_TIMEOUT);
+                    stand_up_until = Some(tick_start + standup_timeout);
                     stand_up_upright = Duration::ZERO;
                     stand_up_automatic = true;
                     stand_up_log_at = tick_start;
@@ -2191,8 +2198,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     head_ema = [0.0; 4];
                     body_ema = [0.0; 3];
                     tracing::warn!(
-                        timeout_ms = AUTO_STAND_UP_TIMEOUT.as_millis(),
-                        "automatic stand-up recovery started after fall; overcurrent protection remains active"
+                        timeout_ms = standup_timeout.as_millis(),
+                        "automatic stand-up recovery started after fall"
                     );
                 }
                 Err(reason) => {
@@ -2371,7 +2378,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     }
                 }
             }
-            Some(intents::PowerRequest::StandUp { .. }) | None => {}
+            Some(intents::PowerRequest::StandUp) | None => {}
         }
 
         // One-shot skill requests, taken once per tick like the power request. They need a
@@ -2408,7 +2415,11 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         // A held button lands here every tick; only the start of a roll is
                         // journal-worthy. `Ok(false)` is a chain refresh, and stays quiet.
                         match controller.request_roulade() {
-                            Ok(true) => tracing::warn!(skill = "roulade", "skill started"),
+                            Ok(true) => {
+                                auto_recovery_attempted = false;
+                                safety.reset_fall_detection();
+                                tracing::warn!(skill = "roulade", "skill started");
+                            }
                             Ok(false) => {}
                             Err(reason) => {
                                 tracing::debug!(skill = "roulade", reason, "skill refused");
@@ -2563,7 +2574,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         let battery_empty = params.safety.battery_empty_shutdown
             && battery_v > 0.0
             && battery_v <= duck_control::model::BATTERY_EMPTY_V;
-        if !powered_off && shutdown_sit.is_none() && (intents.take_shutdown() || battery_empty) {
+        if !powered_off
+            && shutdown_sit.is_none()
+            && (intents.take_shutdown() || (battery_empty && stand_up_until.is_none()))
+        {
             let queued_mode = intents.take_mode_switch();
             if mode_change.take().is_some() || queued_mode.is_some() {
                 state.mode_switching.store(false, Ordering::Release);
@@ -3336,10 +3350,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     gain: safety.gain(),
                     fall: Some(proto::FallStatus {
                         protection_enabled: params.safety.fall_protection,
-                        gravity_z_threshold: params.safety.fall_gravity_z,
-                        debounce_ms: params.safety.fall_debounce_ms,
+                        gravity_z_threshold: fall_gravity_z,
+                        debounce_ms: fall_debounce_ms,
                         elapsed_ms: safety.fall_elapsed().as_millis() as u64,
                         recovery_active: stand_up_until.is_some(),
+                        recovery_remaining_s: stand_up_until
+                            .map(|end| end.saturating_duration_since(tick_start).as_secs_f64()),
                         recovery_failed: stand_up_failed,
                         limp_enabled: params.safety.limp_fall && !params.safety.fall_protection,
                         imu_ready: safety.imu_ready(),
@@ -4295,7 +4311,7 @@ fn dispatch(
                 {
                     proto::IntentResult::refused("no stand-up policy loaded")
                 } else {
-                    intents.request_stand_up(true);
+                    intents.request_stand_up();
                     proto::IntentResult::accepted()
                 };
                 return proto::Response::ok(Some(id), &result);
@@ -4694,7 +4710,7 @@ mod tests {
     }
 
     #[test]
-    fn standup_dispatch_always_ignores_protection_for_any_client() {
+    fn standup_dispatch_accepts_legacy_protection_fields() {
         let s = state();
         s.policies.store(Arc::new(PolicyNames {
             stand: Some("standup.onnx".into()),
@@ -4723,12 +4739,167 @@ mod tests {
             );
             assert_eq!(
                 intents.take_power_request(),
-                Some(intents::PowerRequest::StandUp {
-                    ignore_protection: true
-                }),
-                "stand_up must override protection regardless of client parameters: {json}"
+                Some(intents::PowerRequest::StandUp),
+                "legacy fields must not change the StandUp request: {json}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn standup_keeps_torque_until_the_configured_deadline() {
+        let Some(model) = std::env::var_os("MICRODUCK_STANDUP_VERIFY_MODEL") else {
+            return;
+        };
+        let mut params = Params::default();
+        params.policy.walk = Some(model.clone().into());
+        params.policy.stand = Some(model.into());
+        params.policy.sitstand = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some("none".into());
+        params.safety.auto_standup_timeout_s = 0.16;
+        params.safety.fall_debounce_ms = 20;
+        params.safety.overcurrent_cutoff_a = 0.0;
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut frames = state.state_tx.subscribe();
+        let mut imu = FakeImu::new();
+        imu.set_imu(ImuData {
+            gravity: [0.0, 1.0, 0.0],
+            ..ImuData::default()
+        });
+        let intents = Arc::new(Intents::new());
+        intents.request_stand_up();
+        let period = params.period();
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            imu,
+            state.clone(),
+            intents,
+            params,
+            period,
+            noop_poweroff(),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut active_frames = 0;
+            loop {
+                let frame = frames.recv().await.unwrap();
+                let fall = frame.safety.fall.unwrap();
+                if frame.policy == "standup" {
+                    let remaining = fall.recovery_remaining_s.unwrap();
+                    assert!((0.0..=0.16).contains(&remaining));
+                    assert!(!state.torque_off.load(Ordering::Relaxed));
+                    assert!(frame.safety.fallen);
+                    active_frames += 1;
+                } else if frame.policy == "protection" && fall.recovery_failed {
+                    assert!(state.torque_off.load(Ordering::Relaxed));
+                    assert!(!fall.recovery_active);
+                    assert_eq!(fall.recovery_remaining_s, None);
+                    assert_eq!(fall.elapsed_ms, 0);
+                    assert!(active_frames >= 2);
+                    break;
+                }
+            }
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.expect("StandUp must end at the configured deadline");
+    }
+
+    #[tokio::test]
+    async fn standup_starts_fresh_after_recovery_and_roulade() {
+        let Some(model) = std::env::var_os("MICRODUCK_STANDUP_VERIFY_MODEL") else {
+            return;
+        };
+        struct SwitchableImu(Arc<AtomicBool>);
+        impl ImuIo for SwitchableImu {
+            fn read(&mut self) -> duck_control::io::Result<ImuData> {
+                let mut sample = ImuData::default();
+                if self.0.load(Ordering::Relaxed) {
+                    sample.gravity = [0.0, 1.0, 0.0];
+                }
+                Ok(sample)
+            }
+
+            fn ready(&self) -> bool {
+                true
+            }
+
+            fn stale(&self) -> duck_control::io::ImuStale {
+                Default::default()
+            }
+        }
+
+        async fn wait_for_policy(
+            frames: &mut tokio::sync::broadcast::Receiver<proto::RobotState>,
+            policy: &str,
+        ) -> proto::FallStatus {
+            loop {
+                let frame = frames.recv().await.unwrap();
+                assert_ne!(frame.policy, "protection", "waiting for {policy}");
+                if frame.policy == policy {
+                    return frame.safety.fall.unwrap();
+                }
+            }
+        }
+
+        let mut params = Params::default();
+        params.policy.walk = Some(model.clone().into());
+        params.policy.stand = Some(model.clone().into());
+        params.policy.sitstand = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some(model.into());
+        params.policy.roulade_duration = 0.12;
+        params.safety.fall_protection = true;
+        params.safety.fall_debounce_ms = 200;
+        params.safety.auto_standup_timeout_s = 1.5;
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut frames = state.state_tx.subscribe();
+        let tilted = Arc::new(AtomicBool::new(false));
+        let intents = Arc::new(Intents::new());
+        intents.request_stand_up();
+        let period = params.period();
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            SwitchableImu(tilted.clone()),
+            state.clone(),
+            intents.clone(),
+            params,
+            period,
+            noop_poweroff(),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            wait_for_policy(&mut frames, "stand").await;
+            for _ in 0..2 {
+                tilted.store(true, Ordering::Relaxed);
+                let fall = wait_for_policy(&mut frames, "standup").await;
+                assert_eq!(fall.recovery_remaining_s, Some(1.5));
+
+                tilted.store(false, Ordering::Relaxed);
+                let recovered = wait_for_policy(&mut frames, "stand").await;
+                assert_eq!(recovered.recovery_remaining_s, None);
+                assert_eq!(recovered.elapsed_ms, 0);
+            }
+
+            // Begin a roll with the debounce already running. Its first frame clears it.
+            tilted.store(true, Ordering::Relaxed);
+            while wait_for_policy(&mut frames, "stand").await.elapsed_ms == 0 {}
+            intents.request_skill(proto::Skill::Roulade);
+            let rolling = wait_for_policy(&mut frames, "roulade").await;
+            assert_eq!(rolling.elapsed_ms, 0);
+            assert_eq!(rolling.recovery_remaining_s, None);
+
+            let fall = wait_for_policy(&mut frames, "standup").await;
+            assert_eq!(fall.elapsed_ms, 200);
+            assert_eq!(fall.recovery_remaining_s, Some(1.5));
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.expect("each new fall should get a fresh StandUp attempt");
     }
 
     /// A poweroff that powers nothing off — the loop under test must never reach the real

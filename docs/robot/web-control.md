@@ -64,20 +64,18 @@
 本次请求的规则：
 
 - 直接调用配置的 `policy.stand` 模型；不先经过 HOME 或 SitStand，不需要重启 robotd。
-- 清除已有的倒地／软件过流锁定，在本次恢复过程中暂缓倒地锁定和软件过流检测。
-- **最长 12 秒**。有效 IMU 样本满足重力 `z < -0.9`、角速度模长 `< 1 rad/s`，累计稳定达到 500 ms 后判定完成。
-- 完成、取消或超时后恢复原有保护配置。原来关闭的保护仍关闭，原来开启的保护重新执行；没有写入永久配置。
-- 超时未完成会结束豁免、锁定保护并请求卸力。**relax** 会取消起身并请求卸力。
+- 起身时清除已有的倒地／软件过流锁定，由起身计时决定自动卸力。低电量自动关机在起身结束后处理。
+- 手动和自动起身的最长时间均由 `[safety].auto_standup_timeout_s` 设置。新鲜 IMU 样本满足重力 `z < -0.9`、角速度模长 `< 1 rad/s` 累计达到 500 ms 后判定完成。重复样本暂停累计，新鲜的不稳定样本或 IMU 未就绪会清零。
+- 完成、取消或超时后恢复常规保护。未站稳到期会锁定并请求卸力，人工 **relax** 可以中途取消并请求卸力。
 - 起身期间速度归零，网页暂不发送摇杆、方向键和视线拖动指令；连续重复点击不会延长恢复时间。
-- 页面关闭、断网或浏览器计时器暂停不会让豁免永久保留，12 秒期限由 robotd 控制。断网不等于立即取消；重连后检查状态。
-- 起身完成后即使仍由同一 StandUp 模型保持站姿，豁免也已结束。普通零速切换到该模型不会重新开启豁免。
+- 起身计时由 robotd 管理，页面关闭或断网后计时继续。起身完成后，即使仍由同一个模型保持站姿，常规保护也已恢复。
 
-仅忽略本次恢复的**倒地和软件过流保护**。模型是否已加载、传感器读取、IMU 就绪、目标值有限性及关节范围检查仍生效；舵机自身的硬件保护和 EEPROM 设置没有改变。
+起身期间暂缓倒地锁定和软件过流检测。模型加载、传感器读取、IMU 就绪以及舵机目标的有限性和编码范围检查仍然生效。舵机继续执行自身的硬件保护。
 
 `robotd` 统一处理显式起身请求：`on=true`、`toggle=false`（可省略）、`stand_up=true` 时，
 始终按 `ignore_protection=true` 执行，与使用网页或其他客户端无关。省略 `ignore_protection`
 或显式填写 `false` 都不会保留本次恢复中的倒地／软件过流保护；该字段仅为旧客户端兼容保留。
-没有 `stand_up=true` 的普通使能，以及自动倒地恢复，不会获得这一豁免。
+自动倒地恢复使用同一个起身窗口，普通使能继续使用常规保护。
 键盘 Enter 原有的重启服务流程与网页请求不同，但使用同一个 StandUp 起身模型。
 
 协议原有的 `robot.init` 仍是原有初始化动作；网页的“初始化”按钮现用于重启服务，不调用 `robot.init`。
@@ -152,7 +150,7 @@
 
 每次发送一行，并使用不同的 id。`robot.subscribe` 的响应包含模型名称，后续 `robot.state` 通知包含策略、运动和保护状态。
 `accepted=true` 代表请求已受理，不代表机器人已经站起来；应观察 `standup → stand` 和完成提示。
-页面 14 秒没有收到完成状态会提示检查日志，不会自动重新发起起身。
+页面收到起身状态后，按 robotd 上报的剩余时间等待结果。缺少此字段时，页面最多等待 14 秒后显示提示。
 
 通过 SSH 排查：
 
@@ -169,9 +167,9 @@ readlink -f /opt/robot/daemon/current
 
 | 日志或提示 | 检查内容 |
 |---|---|
-| `stand-up recovery started`，`ignore_protection=true` | 本次请求已进入临时豁免起身 |
+| `stand-up recovery started`，`timeout_ms` | 本次手动起身开始，日志给出最长时间 |
 | `stand-up recovery ended` | 起身阶段结束，保护豁免已关闭；看 complete / cancelled 字段 |
-| `stand-up timed out; cutting torque` | 12 秒内未满足站稳条件，已经请求卸力 |
+| `stand-up timed out; cutting torque` | 起身到期仍未满足站稳条件，已经请求卸力 |
 | `stand-up refused` | 看 reason；请求受理后仍可能被控制循环拒绝 |
 | `stand-up requires fresh sensors and a ready IMU` | 先解决 IMU 或舵机读取问题 |
 | `no stand-up policy loaded` | 检查当前模式、policy.stand 路径和 ONNX 加载日志 |
@@ -214,8 +212,8 @@ sudo journalctl -u robotd -n 40 --no-pager -o cat
 | `mediad/src/web.rs` | HTTP 页面服务 |
 | `mediad/src/route.rs` | WebRTC 可调用的方法 |
 | `duck-ipc-proto/src/lib.rs` | JSON-RPC 参数和响应定义 |
-| `robotd/src/intents.rs` | 单次起身请求及其豁免标志 |
-| `robotd/src/main.rs` | 动作调度、12 秒期限、完成／取消／超时处理 |
+| `robotd/src/intents.rs` | 单次起身请求的传递 |
+| `robotd/src/main.rs` | 动作调度、TOML 超时、完成／取消处理 |
 | `duck-control/src/safety.rs` | 临时过流豁免及结束后的恢复 |
 
 更多传输细节见 [WebRTC 协议设计](../design/remote-webrtc.md)。

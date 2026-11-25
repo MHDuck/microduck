@@ -150,6 +150,15 @@ impl Observation {
         }
     }
 
+    /// Only tagged roll_state_v2 models repurpose the otherwise-unbound body x/y
+    /// slots for heading cosine and one-turn history. Ordinary Command encoding
+    /// stays unchanged for every other task, including legacy roulade models.
+    pub fn with_roulade_state_tail(mut self, tail: [f64; 2]) -> Self {
+        self.data[55] = tail[0] as f32;
+        self.data[56] = tail[1] as f32;
+        self
+    }
+
     /// Assemble the observation.
     ///
     /// `joint_positions` are absolute; the policy sees them relative to the home pose,
@@ -307,6 +316,21 @@ mod tests {
         assert_eq!(d[55], 0.0, "body x");
         assert_eq!(d[56], 0.0, "body y");
         assert_eq!(d[60], 0.0, "body yaw");
+    }
+
+    #[test]
+    fn roll_state_tail_changes_only_the_two_explicitly_repurposed_slots() {
+        let ordinary = build_with(DEFAULT_POSITION, [0.0; ACTION_LEN]);
+        let tagged = ordinary.with_roulade_state_tail([-0.25, 1.0]);
+        for index in 0..OBS_LEN {
+            match index {
+                55 => assert_eq!(tagged.as_slice()[index], -0.25),
+                56 => assert_eq!(tagged.as_slice()[index], 1.0),
+                _ => assert_eq!(tagged.as_slice()[index], ordinary.as_slice()[index]),
+            }
+        }
+        // The original ordinary command remains unchanged and still pads x/y.
+        assert_eq!(&ordinary.as_slice()[55..57], &[0.0, 0.0]);
     }
 
     /// The body block is ordered z, roll, pitch — *not* z, pitch, roll. The prototype maps

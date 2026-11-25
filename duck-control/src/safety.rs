@@ -19,8 +19,7 @@
 //! is the safe state for a biped; losing balance is a different event, and it is not this
 //! layer's to answer.
 //!
-//! Explicit bounded stand-up may release a fall latch; an opt-in recovery can also suspend
-//! software overcurrent protection until the control loop ends that recovery.
+//! During a StandUp attempt, the control loop owns the deadline for automatic torque-off.
 //! Both `apply` and `set_torque` enforce any remaining latch.
 //! With fall protection disabled, `fallen` remains a report for the optional limp-fall mode.
 
@@ -113,8 +112,7 @@ pub struct Safety<T: RobotIo, U: ImuIo> {
     /// How long gravity has been past the threshold. Reset by any upright sample.
     falling_for: Duration,
     fallen: bool,
-    fall_recovery: bool,
-    recovery_ignores_overcurrent: bool,
+    standup_active: bool,
     overcurrent_ticks: u32,
     protection: Option<Limit>,
     protection_torque_off: bool,
@@ -131,8 +129,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             config,
             falling_for: Duration::ZERO,
             fallen: false,
-            fall_recovery: false,
-            recovery_ignores_overcurrent: false,
+            standup_active: false,
             overcurrent_ticks: 0,
             protection: None,
             protection_torque_off: false,
@@ -149,10 +146,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                 return Err(e);
             }
         };
-        if self.config.overcurrent_protection
-            && !self.recovery_ignores_overcurrent
-            && self.protection.is_none()
-        {
+        if self.config.overcurrent_protection && !self.standup_active && self.protection.is_none() {
             let total_a = sensors.input_current_a.unwrap_or_else(|| {
                 sensors.currents_ma.iter().map(|v| v.abs()).sum::<f64>() / 1000.0
             });
@@ -174,26 +168,16 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         self.protection
     }
 
-    pub fn begin_fall_recovery(&mut self, ignore_protection: bool) -> Result<(), &'static str> {
-        if self.protection == Some(Limit::Overcurrent) && !ignore_protection {
-            return Err("overcurrent protection latched; clear the fault and restart robotd");
-        }
+    pub fn begin_standup(&mut self) {
         self.protection = None;
         self.protection_torque_off = false;
-        self.fall_recovery = true;
-        self.recovery_ignores_overcurrent = ignore_protection;
-        if ignore_protection {
-            self.overcurrent_ticks = 0;
-        }
-        Ok(())
+        self.standup_active = true;
+        self.overcurrent_ticks = 0;
     }
 
-    pub fn end_fall_recovery(&mut self) {
-        self.fall_recovery = false;
-        if self.recovery_ignores_overcurrent {
-            self.overcurrent_ticks = 0;
-        }
-        self.recovery_ignores_overcurrent = false;
+    pub fn end_standup(&mut self) {
+        self.standup_active = false;
+        self.overcurrent_ticks = 0;
         self.falling_for = Duration::ZERO;
     }
 
@@ -352,7 +336,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                         gravity_z = sensors.imu.gravity[2],
                         elapsed_ms = self.falling_for.as_millis(),
                         fall_protection = self.config.fall_protection,
-                        standup_recovery = self.fall_recovery,
+                        standup_recovery = self.standup_active,
                         "fall detected"
                     );
                 }
@@ -364,7 +348,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                     elapsed_ms = self.falling_for.as_millis(),
                     required_ms = self.config.fall_debounce.as_millis(),
                     fall_protection = self.config.fall_protection,
-                    standup_recovery = self.fall_recovery,
+                    standup_recovery = self.standup_active,
                     "fall pending"
                 );
             }
@@ -381,7 +365,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             self.fallen = false;
         }
         if self.config.fall_protection
-            && !self.fall_recovery
+            && !self.standup_active
             && !allow_recovery
             && self.fallen
             && self.protection.is_none()
@@ -511,26 +495,14 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_recovery_keeps_overcurrent_protection() {
-        let mut s = current_limited();
-        s.begin_fall_recovery(false).unwrap();
-        s.read().unwrap();
-        s.read().unwrap();
-        assert_eq!(s.protection(), Some(Limit::Overcurrent));
-        s.end_fall_recovery();
-        assert!(s.begin_fall_recovery(false).is_err());
-        assert!(s.set_torque(true).is_err());
-    }
-
-    #[test]
-    fn explicit_recovery_suppresses_current_only_until_it_ends() {
+    fn standup_restores_overcurrent_protection_when_it_ends() {
         let mut s = current_limited();
         s.read().unwrap();
         s.read().unwrap();
         s.enforce_protection().unwrap();
         assert_eq!(s.io().torque, Some(false));
 
-        s.begin_fall_recovery(true).unwrap();
+        s.begin_standup();
         s.set_torque(true).unwrap();
         for _ in 0..20 {
             s.read().unwrap();
@@ -539,7 +511,7 @@ mod tests {
         assert!(s.fallen(), "still report the angle while recovering");
         assert_eq!(s.protection(), None);
 
-        s.end_fall_recovery();
+        s.end_standup();
         s.read().unwrap();
         assert_eq!(s.protection(), None, "restart the current debounce");
         s.read().unwrap();
@@ -550,37 +522,34 @@ mod tests {
             Some(false),
             "cut torque again after recovery"
         );
-        assert!(
-            s.begin_fall_recovery(false).is_err(),
-            "no inherited override"
-        );
+        assert!(s.set_torque(true).is_err());
     }
 
     #[test]
-    fn explicit_recovery_restores_fall_protection_and_preserves_timeout_latch() {
+    fn standup_restores_fall_protection_and_preserves_timeout_latch() {
         let mut s = safety();
         s.config.fall_protection = true;
         s.observe(&on_its_side(), Duration::from_secs(1));
         assert_eq!(s.protection(), Some(Limit::FallProtection));
-        s.begin_fall_recovery(true).unwrap();
+        s.begin_standup();
         s.observe(&on_its_side(), Duration::from_secs(1));
         assert_eq!(s.protection(), None);
-        s.end_fall_recovery();
+        s.end_standup();
         s.observe(&on_its_side(), Duration::from_secs(1));
         assert_eq!(s.protection(), Some(Limit::FallProtection));
 
-        s.begin_fall_recovery(true).unwrap();
+        s.begin_standup();
         // The loop latches a failed recovery before ending its exemption.
         s.latch_fall_protection();
-        s.end_fall_recovery();
+        s.end_standup();
         assert_eq!(s.protection(), Some(Limit::FallProtection));
         assert!(s.set_torque(true).is_err());
     }
 
     #[test]
-    fn recovery_override_keeps_target_checks_and_does_not_change_config() {
+    fn standup_keeps_target_checks_and_does_not_change_config() {
         let mut s = safety();
-        s.begin_fall_recovery(true).unwrap();
+        s.begin_standup();
         let mut target = DEFAULT_POSITION;
         target[0] = f64::NAN;
         assert!(
@@ -594,7 +563,7 @@ mod tests {
                 .unwrap()
                 .limited_by(Limit::Range)
         );
-        s.end_fall_recovery();
+        s.end_standup();
         assert!(!s.config.fall_protection);
         assert!(!s.config.overcurrent_protection);
     }
