@@ -70,26 +70,29 @@ fn includes(workflow: &str) -> Vec<(String, String)> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(src, dest)| (src.to_owned(), dest.to_owned()))
         .collect();
-    assert!(workflow.contains("python3 tools/servo-web/package.py --ota-includes"));
-    let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
-        .current_dir(root())
-        .args(["tools/servo-web/package.py", "--ota-includes"])
-        .output()
-        .expect("servo-web packaging file list");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    files.extend(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| {
-                let (src, dest) = line.split_once('=').unwrap();
-                (src.to_owned(), dest.to_owned())
-            }),
-    );
+    for script in ["tools/servo-web/package.py", "speech/package.py"] {
+        assert!(workflow.contains(&format!("python3 {script} --ota-includes")));
+        let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .current_dir(root())
+            .args([script, "--ota-includes"])
+            .output()
+            .expect("packaging file list");
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            script,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        files.extend(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let (src, dest) = line.split_once('=').unwrap();
+                    (src.to_owned(), dest.to_owned())
+                }),
+        );
+    }
     assert!(
         workflow.contains("for policy in policies/*.onnx;"),
         "release recipe must include policies"
@@ -291,6 +294,11 @@ fn the_artifact_carries_what_install_sh_reads() {
         for file in ["manifest.json", "keywords.txt", "keywords_raw.txt"] {
             assert!(entries.contains_key(&format!("speech/models/{model}/{file}")));
         }
+        assert_eq!(
+            entries["speech/keywords_raw.txt"].1,
+            entries[&format!("speech/models/{model}/keywords_raw.txt")].1,
+            "preinstall must see the exact keywords used to prepare the model"
+        );
         assert!(!entries.keys().any(|path| path.contains("/.venv/")));
         assert!(
             !entries.contains_key("systemd/servo-web.service"),

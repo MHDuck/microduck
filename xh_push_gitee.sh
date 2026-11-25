@@ -48,6 +48,9 @@ export DUCK_DEV_SECRET_KEY=${DUCK_DEV_SECRET_KEY:-$HOME/.duck-keys/local.dev.key
 public_key=${DUCK_RELEASE_PUBLIC_KEY:-${DUCK_DEV_SECRET_KEY%.key}.pub}
 command -v minisign >/dev/null || { echo 'Install minisign first (sudo apt install minisign).' >&2; exit 1; }
 
+if [ "$mode" = publish-only ]; then
+    python3 speech/package.py --check-artifact "dist/daemon-${version}.tar.zst"
+fi
 if [ "$mode" != package-only ]; then
     python3 scripts/publish-gitee.py --preflight --version "$version" --dist dist --notes "$notes"
 fi

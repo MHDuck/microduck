@@ -101,6 +101,8 @@ if [ -n "${DUCK_PACKAGE_OUT:-}" ]; then
     }
 fi
 
+speech_includes=$(python3 speech/package.py --ota-includes)
+
 if [ "$PACKAGE_ONLY" = yes ]; then
     BOARD=local
     REMOTE_DIR=unused
@@ -464,11 +466,14 @@ for policy in policies/*.onnx; do
 done
 
 # Share servo-web's runtime allowlist with its standalone package; never ship board data.
-mkdir -p target
-python3 tools/servo-web/package.py --ota-includes > target/servo-web-ota.includes
+servo_web_includes=$(python3 tools/servo-web/package.py --ota-includes)
 while IFS= read -r include; do
+    [ -n "$include" ] || continue
     set -- "$@" --include "$include"
-done < target/servo-web-ota.includes
+done <<EOF
+$speech_includes
+$servo_web_includes
+EOF
 
 cargo run -p xtask -- package \
     --version "$VERSION" \
@@ -496,7 +501,6 @@ cargo run -p xtask -- package \
     --include "speech/keyboard_input.py=speech/keyboard_input.py" \
     --include "speech/remote_input.py=speech/remote_input.py" \
     --include "speech/catalog.json=speech/catalog.json" \
-    --include "speech/keywords_raw.txt=speech/keywords_raw.txt" \
     --include "speech/requirements.txt=speech/requirements.txt" \
     --include "speech/README.md=speech/README.md" \
     --include "vision_follow/serve.py=vision_follow/serve.py" \
@@ -510,14 +514,6 @@ cargo run -p xtask -- package \
     --include "vision_follow/chessboard_9x6_20mm.svg=vision_follow/chessboard_9x6_20mm.svg" \
     --include "vision_follow/requirements.txt=vision_follow/requirements.txt" \
     --include "vision_follow/README.md=vision_follow/README.md" \
-    --include "speech/models/zh-en-kws-3m-20251220/decoder-epoch-13-avg-2-chunk-8-left-64.onnx=speech/models/zh-en-kws-3m-20251220/decoder-epoch-13-avg-2-chunk-8-left-64.onnx" \
-    --include "speech/models/zh-en-kws-3m-20251220/en.phone=speech/models/zh-en-kws-3m-20251220/en.phone" \
-    --include "speech/models/zh-en-kws-3m-20251220/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx=speech/models/zh-en-kws-3m-20251220/encoder-epoch-13-avg-2-chunk-8-left-64.int8.onnx" \
-    --include "speech/models/zh-en-kws-3m-20251220/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx=speech/models/zh-en-kws-3m-20251220/joiner-epoch-13-avg-2-chunk-8-left-64.int8.onnx" \
-    --include "speech/models/zh-en-kws-3m-20251220/keywords.txt=speech/models/zh-en-kws-3m-20251220/keywords.txt" \
-    --include "speech/models/zh-en-kws-3m-20251220/keywords_raw.txt=speech/models/zh-en-kws-3m-20251220/keywords_raw.txt" \
-    --include "speech/models/zh-en-kws-3m-20251220/manifest.json=speech/models/zh-en-kws-3m-20251220/manifest.json" \
-    --include "speech/models/zh-en-kws-3m-20251220/tokens.txt=speech/models/zh-en-kws-3m-20251220/tokens.txt" \
     --include "vision_follow/systemd/vision-follow.service=systemd/vision-follow.service" \
     --include "scripts/setup-gstreamer.sh=scripts/setup-gstreamer.sh" \
     --include "duck-detect/models/duck_detect.rknn=models/duck_detect.rknn" \
@@ -547,9 +543,9 @@ cargo run -p xtask -- package \
     --include "deploy/journald.conf.d/10-robot.conf=deploy/journald.conf.d/10-robot.conf" \
     --include "docs/design/architecture.md=docs/architecture.md" \
     --include "docs/design/updater-design.md=docs/updater-design.md" \
-    --include "deploy/README.md=docs/deploy.md" 
+    --include "deploy/README.md=docs/deploy.md"
 
-
+python3 speech/package.py --check-artifact "$PACKAGE_OUT/daemon-$VERSION.tar.zst"
 if [ "$UNSIGNED" = no ]; then
     echo "==> signing with $KEY"
     cargo run -p xtask -- sign --dir "$PACKAGE_OUT" --key "$KEY"

@@ -23,6 +23,9 @@ class FactoryEntrypointTests(unittest.TestCase):
         self.repo = Path(temporary.name) / '机器鸭 工厂 fixture'
         self.repo.mkdir()
         shutil.copyfile(ROOT / 'xh_push_factory.sh', self.repo / 'xh_push_factory.sh')
+        (self.repo / 'speech').mkdir()
+        for name in ('package.py', 'prepare.py'):
+            shutil.copyfile(ROOT / 'speech' / name, self.repo / 'speech' / name)
         template = self.repo / 'tools/factory-update'
         template.mkdir(parents=True)
         for name in ('package.py', 'Install-Board.py', 'Update-MicroDuck.ps1',
@@ -40,14 +43,11 @@ class FactoryEntrypointTests(unittest.TestCase):
             'systemd/robotd.service': b'[Service]\nExecStart=/opt/robot/daemon/current/bin/robotd\n',
             'scripts/keyboard-control.py': b'# fixture keyboard\n',
             'speech/prepare.py': b'# replaced by the factory helper\n',
+            'speech/catalog.json': b'{"default":"factory-test"}',
+            'speech/keywords_raw.txt': b'word @word\r\n',
+            'speech/models/factory-test/keywords_raw.txt': b'word @word\r\n',
         }
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode='w') as archive:
-            for name, data in self.payload.items():
-                entry = tarfile.TarInfo(name)
-                entry.size = len(data)
-                archive.addfile(entry, io.BytesIO(data))
-        self.artifact.write_bytes(subprocess.check_output(['zstd', '-q', '-c'], input=buffer.getvalue()))
+        self.write_artifact()
         self.customer = self.write('dist/manifest.json', b'keep customer manifest unchanged')
         self.output = self.repo / 'dist/MicroDuck-Factory'
         self.archive = self.output.with_suffix('.zip')
@@ -85,6 +85,15 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode('utf-8'))
         return path
+
+    def write_artifact(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for name, data in self.payload.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        self.artifact.write_bytes(subprocess.check_output(['zstd', '-q', '-c'], input=buffer.getvalue()))
 
     def run_entrypoint(self, *args, fail_build=False, shell='bash'):
         return subprocess.run([shell, str(self.repo / 'xh_push_factory.sh'), *map(str, args)],
@@ -127,6 +136,15 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         self.assertFalse(self.builder_log.exists())
         self.assert_inputs_preserved()
         self.assertTrue(self.archive.is_file())
+
+    def test_old_artifact_with_mixed_keyword_files_is_rejected_before_factory_build(self):
+        self.payload['speech/keywords_raw.txt'] = b'word @word\n'
+        self.write_artifact()
+        result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('packaged speech keywords differ', result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.builder_log.exists())
 
     def test_refresh_preserves_edits_in_backup_and_reads_inputs_inside_old_kit(self):
         self.assert_ok(self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk))

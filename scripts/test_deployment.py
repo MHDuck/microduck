@@ -75,6 +75,8 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("only allowed with --package-only", result.stderr)
         self.assertEqual(self.calls(), [])
 
+        speech, model = self.speech_model_fixture(keywords="前进 @前进\r\n".encode())
+        (speech / "keywords_raw.txt").write_bytes("前进 @前进\n".encode())
         self.write(self.root / "scripts/fetch-board-deps.sh", "exit 0\n")
         self.write(self.root / "scripts/cross-sysroot.sh", "echo 'export DUCK_TEST_SYSROOT=1'\n")
         self.write(self.root / "tools/servo-web/package.py", "")
@@ -89,7 +91,20 @@ elif sys.argv[1] == 'board':
     for name in ('updaterd', 'robotctl', 'robotd', 'configd', 'btd', 'padd', 'mediad',
                  'sounds', 'pet-detect', 'pet-features', 'tofd'):
         (target / name).write_bytes(b'stub binary')
-elif 'package' not in sys.argv:
+elif 'package' in sys.argv:
+    import io, tarfile
+    body = io.BytesIO()
+    with tarfile.open(fileobj=body, mode='w') as archive:
+        for i, flag in enumerate(sys.argv):
+            if flag == '--include':
+                source, destination = sys.argv[i + 1].split('=', 1)
+                if destination.startswith('speech/'):
+                    archive.add(source, arcname=destination)
+    out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])
+    out.mkdir()
+    compressed = subprocess.check_output(['zstd', '-q', '-c'], input=body.getvalue())
+    (out / 'daemon-0.10.6.tar.zst').write_bytes(compressed)
+else:
     sys.exit('unsigned package must not generate keys or sign')
 """)
         factory_marker = self.write(self.root / "dist/MicroDuck-Factory/factory-edit.txt", "keep factory")
@@ -99,9 +114,14 @@ elif 'package' not in sys.argv:
         self.run_script(script, "--unsigned", "--package-only")
         package_call = next(call for call in self.calls() if call[0] == "cargo" and "package" in call)
         self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
+        raw = (model / "keywords_raw.txt").relative_to(self.root).as_posix()
+        self.assertIn(f"{raw}=speech/keywords_raw.txt", package_call)
+        self.assertIn(f"{raw}={raw}", package_call)
+        self.assertNotIn("speech/keywords_raw.txt=speech/keywords_raw.txt", package_call)
         self.assertEqual(factory_marker.read_text(), "keep factory")
         self.assertFalse(any(call[0] in ("ssh", "scp") for call in self.calls()))
         self.assertFalse((self.home / ".duck-keys").exists())
+        self.env["DUCK_PACKAGE_OUT"] = str(self.root / "signed artifacts")
         result = self.run_script(script, "--package-only", success=False)
         self.assertIn("set DUCK_DEV_SECRET_KEY", result.stderr)
 
@@ -118,7 +138,7 @@ elif 'package' not in sys.argv:
         self.assertEqual(marker.read_text(), "existing kit")
         self.assertEqual(self.calls(), [])
 
-    def speech_fixture(self):
+    def speech_model_fixture(self, *, keywords=None):
         speech = self.root / "speech"
         speech.mkdir()
         for path in (ROOT / "speech").iterdir():
@@ -132,11 +152,30 @@ elif 'package' not in sys.argv:
         names += ["keywords.txt", "keywords_raw.txt"]
         for name in names:
             self.write(model / name, "fixture")
+        if keywords is not None:
+            (speech / "keywords_raw.txt").write_bytes(keywords)
         shutil.copyfile(speech / "keywords_raw.txt", model / "keywords_raw.txt")
         self.write(model / "manifest.json", json.dumps({
             "model_id": model_id, "source_url": spec["url"],
             "files": {name: hashlib.sha256((model / name).read_bytes()).hexdigest() for name in names},
         }))
+        return speech, model
+
+    def test_packaging_rejects_stale_keywords_and_damaged_model_before_build(self):
+        script = self.write(self.root / "scripts/dev-push.sh", (ROOT / "scripts/dev-push.sh").read_text())
+        speech, model = self.speech_model_fixture()
+        self.write(speech / "keywords_raw.txt", "changed")
+        result = self.run_script(script, "--package-only", "--unsigned", success=False)
+        self.assertIn("speech/prepare.py", result.stderr)
+        shutil.copyfile(model / "keywords_raw.txt", speech / "keywords_raw.txt")
+        self.write(model / "keywords.txt", "damaged tokens")
+        result = self.run_script(script, "--package-only", "--unsigned", success=False)
+        self.assertIn("SHA256 mismatch: keywords.txt", result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / "dist").exists())
+
+    def speech_fixture(self):
+        speech, _ = self.speech_model_fixture()
         self.write(speech / "setup.sh", '#!/bin/sh\nexit "${SETUP_EXIT:-0}"\n')
         self.fake("ssh", """
 env = dict(os.environ, HOME=os.environ['REMOTE'])

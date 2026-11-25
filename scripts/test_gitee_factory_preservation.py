@@ -1,5 +1,6 @@
 """Exercise the customer packaging wrapper with no signing, network or board access."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,22 @@ printf '%s\n' "$2" >> "$VERIFY_LOG"
         self.assertIn("fixture build failed", result.stderr)
         self.assertEqual(self.snapshot(), self.original)
         self.assertFalse((self.root / "verify-log").exists())
+
+    def test_publish_only_rejects_old_keyword_pair_before_contacting_gitee(self):
+        (self.root / "speech").mkdir()
+        for name in ("package.py", "prepare.py"):
+            shutil.copyfile(ROOT / "speech" / name, self.root / "speech" / name)
+        self.write("fixture/speech/catalog.json", '{"default":"old-model"}')
+        self.write("fixture/speech/keywords_raw.txt", "word @word\n")
+        self.write("fixture/speech/models/old-model/keywords_raw.txt", "word @word\r\n")
+        artifact = self.dist / f"daemon-{VERSION}.tar.zst"
+        subprocess.run(["tar", "--zstd", "-cf", artifact, "-C", self.root / "fixture", "speech"], check=True)
+        before = self.snapshot()
+        result = subprocess.run(["bash", self.root / "xh_push_gitee.sh", "--publish-only"],
+                                cwd=self.root / "home", env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("packaged speech keywords differ", result.stderr)
+        self.assertEqual(self.snapshot(), before)
 
     def test_success_replaces_customer_artifacts_and_keeps_factory_and_selected_apk(self):
         result = self.run_wrapper()

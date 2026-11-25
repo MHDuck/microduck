@@ -39,6 +39,9 @@ for command in python3 zstd; do
 done
 [[ -z "$artifact" || -s "$artifact" ]] || { echo "Artifact not found or empty: $artifact" >&2; exit 1; }
 [[ -z "$apk" || -s "$apk" ]] || { echo "APK not found or empty: $apk" >&2; exit 1; }
+if [[ -n "$artifact" ]]; then
+    python3 speech/package.py --check-artifact "$artifact"
+fi
 if [[ -z "$apk" ]]; then
     command -v powershell.exe >/dev/null && command -v wslpath >/dev/null || {
         echo 'Run in WSL with Windows PowerShell, or supply --apk /path/to/tested.apk.' >&2

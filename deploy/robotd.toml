@@ -153,14 +153,14 @@ enabled = true
 
 gain = 5
 mode = "walk"
-walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
+walk = "/opt/robot/daemon/current/policies/walk_v2.11.onnx"
 roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
-stand = "/opt/robot/daemon/current/policies/standup_v2.11.onnx"
+stand = "/opt/robot/daemon/current/policies/standup_v2.25.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
 ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
 kick_left = "none"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
-roulade = "/opt/robot/daemon/current/policies/roulade_v3.12.onnx"
+roulade = "/opt/robot/daemon/current/policies/roulade_v3.22.onnx"
 # Policy files. Unset means the mode's default inside the release directory, so an ordinary
 # update carries the policies alongside the binaries that were trained against them. Point
 # one at your own .onnx to try a build without cutting a release — the loop anyone
@@ -219,7 +219,7 @@ ground_pick_mouth_close_s = 2.5
 
 # 前翻滚策略每次运行的秒数，以此值为准。到时松开 X 会交还给常规策略，
 # 到时仍按住 X 则续开一个窗口。运行时长不会改变模型的相位输入周期。
-roulade_duration = 1.0
+roulade_duration = 5.0
 # roulade_action_scale = 1.0
 # roulade_gain_ratio = 1.0
 

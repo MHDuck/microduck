@@ -60,6 +60,8 @@ daemon 包包含打包列表中的守护程序、编译进程序的网页、服�
 
 本版本面向已部署语音和视觉环境的 radxa 主板：复用 `/home/radxa/microduck-speech/current/.venv` 与 `/home/radxa/microduck-vision/.venv` 的 Python 库，安装前加载新包语音模型并检查 OpenCV ArUco，失败则保留当前版本。安装钩子不会自动联网安装 Python 库；全新主板须先按语音和视觉部署文档准备运行环境。视觉服务通过固定启动脚本选择当前发行版；回退到尚未包含视觉模块的旧发行版时，恢复使用原来的独立部署目录。
 
+若 APP 在「准备依赖与配置备份」显示 `Keywords changed; run prepare.py again`，表示新包中的两份语音词表逐字节不同。部分旧包的五条指令相同，仅 Windows 和 Linux 换行不同。此时主板仍运行原版本，客户可继续使用，待修复版发布后再在 APP 中检查更新。维护者可在 WSL 运行 `python3 speech/package.py --check-artifact <daemon包路径>` 检查留存包。新包会先核对模型哈希和词表内容，再把生成关键词识别文件时使用的词表原样装入两个位置。
+
 系统库仍由已有安装钩子处理。第三方 ONNX Runtime / GStreamer 的安装脚本及其上游地址不属于 daemon 更新源，本次没有改写；已有本地依赖缓存可继续使用，缺失依赖仍可能需要外网或系统软件源。`apt` 等系统级变更不会随 daemon 目录回退而完全撤销。发布前应在相同板卡上验证依赖升级与回退，并检查发行包大小符合仓库的附件限制。
 
 ### servo-web 调试台
