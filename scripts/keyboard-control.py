@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from collections import deque
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, nullcontext, suppress
 import csv
 from datetime import datetime
 import importlib.util
@@ -250,7 +250,8 @@ class WalkingVoice:
 
 
 class RobotdDiagnostics:
-    def __init__(self, socket_path):
+    def __init__(self, socket_path, *, on_checksum=None):
+        self._on_checksum = on_checksum
         self.messages = queue.Queue(maxsize=100)
         self.history = deque(maxlen=100)
         self.verbose = False
@@ -593,6 +594,8 @@ class RobotdDiagnostics:
             plain = re.sub(r"\x1b\[[0-9;]*m", "", message)
             if plain.startswith("read crc:"):
                 context_left = 0
+                if self._on_checksum is not None:
+                    self._on_checksum(plain, entry.get("__REALTIME_TIMESTAMP"))
                 summary = self.brief_error(plain)
                 self.report(f"{summary}；{plain}", summary=summary)
                 continue
@@ -681,11 +684,141 @@ class RobotdDiagnostics:
         self.display()
 
 
+class WalkTestLog:
+    def __init__(self, socket_path):
+        self.socket_path = socket_path
+        self.connection = ExitStack()
+        self.peer = self.thread = None
+        self.error = None
+        self.file_lock = threading.Lock()
+        self.now = datetime.now().astimezone()
+        # The normal keyboard command uses sudo. Open the file as the invoking user so scp can read it.
+        uid = os.geteuid()
+        owner = int(os.environ.get("SUDO_UID", uid)) if uid == 0 else uid
+        if owner != uid:
+            import pwd
+            home = Path(pwd.getpwuid(owner).pw_dir)
+            os.seteuid(owner)
+        else:
+            home = Path.home()
+        try:
+            directory = home / "log"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            self.path = directory / self.now.strftime("walk-testlog-%Y%m%d-%H%M%S-%f.jsonl")
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        finally:
+            if owner != uid:
+                os.seteuid(uid)
+        self.file = os.fdopen(fd, "wb")
+        self.record(type="session", started_at=self.now.isoformat(), socket=socket_path)
+
+    def record(self, **record):
+        with self.file_lock:
+            self.file.write((json.dumps(record) + "\n").encode())
+            self.file.flush()
+
+    def note(self, **record):
+        try:
+            self.record(**record)
+        except OSError as error:
+            self.error = f"诊断日志写入失败：{error}（{self.path}）"
+
+    def standup(self, phase, **fields):
+        self.note(type="standup_client", at=datetime.now().astimezone().isoformat(), phase=phase, **fields)
+
+    def servo_checksum(self, message, timestamp):
+        ident = checksum_servo_id(message)
+        if ident is not None:
+            stamp = str(timestamp)
+            self.note(type="servo_error", unix_us=int(stamp) if stamp.isascii() and stamp.isdecimal() else time.time_ns() // 1000,
+                      tick=None, operation="checksum_response", error=message,
+                      servos=[{"id": ident, "joint": SERVO_NAMES[ident],
+                               "evidence": "checksum_header", "detail": message}])
+
+    def connect(self):
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.disconnect()
+        with ExitStack() as pending:
+            peer = pending.enter_context(socket.socket(socket.AF_UNIX))
+            peer.settimeout(3.0)
+            peer.connect(self.socket_path)
+            reader = pending.enter_context(peer.makefile("rb"))
+            peer.sendall(b'{"jsonrpc":"2.0","method":"robot.testlog.subscribe","id":1}\n')
+            line = reader.readline()
+            if not line:
+                raise ConnectionError("robotd 在确认 --testlog 前断开")
+            response = json.loads(line)
+            if response.get("id") != 1 or response.get("result", {}).get("schema") != 1:
+                self.record(type="subscribe_error", response=response)
+                raise ConnectionError("当前 robotd 不支持诊断日志。安装诊断版后按 Enter 重启。")
+            header = response["result"]
+            self.record(**header)
+            if "roulade" not in header.get("streams", ()):
+                print("[日志] 当前 robotd 只支持旧版采集，X 前翻滚不会写入这份日志。请部署 master 诊断版后按 Enter 重启。", file=sys.stderr)
+            peer.settimeout(None)
+            self.connection = pending.pop_all()
+            self.peer = peer
+            self.thread = threading.Thread(target=self.read, args=(reader,), daemon=True)
+            self.thread.start()
+
+    def read(self, reader):
+        ended = False
+        last_roll_sync = None
+        try:
+            for line in reader:
+                if not line.endswith(b"\n"):
+                    break
+                with self.file_lock:
+                    self.file.write(line)
+                    diagnostic = line.startswith((b'{"type":"standup_status",', b'{"type":"servo_error",',
+                                                  b'{"type":"imu_diagnostic",'))
+                    # Retain the seconds before a sudden power loss without syncing every control tick.
+                    if line.startswith(b'{"type":"roulade",') or (last_roll_sync is not None and diagnostic):
+                        now = time.monotonic()
+                        if last_roll_sync is None or now - last_roll_sync >= 0.5:
+                            self.file.flush()
+                            os.fdatasync(self.file.fileno())
+                            last_roll_sync = now
+                    if diagnostic:
+                        self.file.flush()
+                ended = line == b'{"type":"stream_end"}\n'
+            if not ended:
+                self.record(type="stream_disconnect", at=datetime.now().astimezone().isoformat())
+            with self.file_lock:
+                self.file.flush()
+        except OSError as error:
+            self.error = f"诊断日志写入或读取失败：{error}（{self.path}）"
+            with suppress(OSError):
+                self.peer.shutdown(socket.SHUT_RDWR)
+
+    def disconnect(self):
+        if self.peer is None:
+            return
+        with suppress(OSError):
+            self.peer.shutdown(socket.SHUT_WR)
+        self.thread.join(timeout=3)
+        if self.thread.is_alive():
+            with suppress(OSError):
+                self.peer.shutdown(socket.SHUT_RDWR)
+            self.thread.join()
+        self.connection.close()
+        self.peer = self.thread = None
+
+    def close(self):
+        self.disconnect()
+        try:
+            self.record(type="session_end", ended_at=datetime.now().astimezone().isoformat())
+        finally:
+            self.file.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="通过本地 robotd 接口控制机器人（Linux/SSH 终端）。")
     parser.add_argument("--socket", default="/run/robotd.sock",
                         help="默认 socket 的 Enter/退出会重启/停止 robotd；自定义 socket 只请求起身/卸力。")
     parser.add_argument("--log-dir", default="logs", help="电流 CSV 日志目录，默认当前目录下的 logs。")
+    parser.add_argument("--testlog", action="store_true", help="将起身、Walk、前翻滚和舵机/IMU 诊断写入登录用户的 ~/log。")
     parser.add_argument("--walk-voice", action="store_true",
                         help="启动时开启行走连续发声；运行中按 H 可随时切换。")
     parser.add_argument("--voice-emotions", default=DEFAULT_WALK_EMOTIONS,
@@ -735,12 +868,22 @@ def main():
         "i": ("pitch", 0.02, -0.2618, 0.2618), "k": ("pitch", -0.02, -0.2618, 0.2618),
         "j": ("roll", -0.02, -0.2618, 0.2618), "l": ("roll", 0.02, -0.2618, 0.2618),
     }
-    with closing(RobotdDiagnostics(args.socket)) as diagnostics, ExitStack() as connection_scope:
+    log_scope = closing(WalkTestLog(args.socket)) if args.testlog else nullcontext()
+    with (
+        log_scope as testlog,
+        closing(RobotdDiagnostics(args.socket, on_checksum=testlog.servo_checksum if testlog else None)) as diagnostics,
+        ExitStack() as connection_scope,
+    ):
         with ExitStack() as reader_scope:
             connection = reader = None
             connected = False
             latest_state = None
             request_id = 0
+            standup_attempt = 0
+
+            def log_standup(phase, **fields):
+                if testlog is not None:
+                    testlog.standup(phase, attempt=standup_attempt, **fields)
 
             def disconnected(error):
                 nonlocal connected, enabled, velocity, roll_until, rt_until, lt_until
@@ -817,6 +960,8 @@ def main():
                 reader = reader_scope.enter_context(connection.makefile("rb"))
                 latest_state = None
                 call("hello", {"api_version": 18})
+                if testlog is not None:
+                    testlog.connect()
                 connected = True
 
             try:
@@ -824,6 +969,7 @@ def main():
                 call("robot.stop", {})
             except OSError as error:
                 connected = False
+                log_standup("initial_connection_failed", detail=str(error))
                 diagnostics.report(f"robotd 未连接：{error}")
                 print("robotd 未连接，按 Enter 重启并起身。")
             print("Enter：重启 robotd，等待 IMU 就绪，调用 StandUp 从地上起身；每次按下都重启。")
@@ -939,6 +1085,9 @@ def main():
                                     current_log = None
                                     current_status = ""
                                     print(f"\r\033[K电流记录已保存：{log_path}", flush=True)
+                                standup_attempt += 1
+                                phase = "restart"
+                                log_standup("requested", restart=args.socket == "/run/robotd.sock")
                                 try:
                                     reader_scope.close()
                                     connection_scope.close()
@@ -947,18 +1096,31 @@ def main():
                                         print("\r\033[K正在重启 robotd……", flush=True)
                                         subprocess.run(["systemctl", "restart", "robotd"], check=True, timeout=30,
                                                        capture_output=True, text=True)
+                                        if testlog is not None:
+                                            testlog.disconnect()
+                                    phase = "wait_for_ready"
                                     deadline = time.monotonic() + 20.0
                                     health = {}
+                                    previous_health = last_connect_error = None
                                     while time.monotonic() < deadline:
                                         diagnostics.display()
                                         recovery_keys()
                                         if not connected:
                                             try:
                                                 connect()
-                                            except OSError:
+                                            except OSError as error:
+                                                detail = str(error)
+                                                if detail != last_connect_error:
+                                                    log_standup("connecting", detail=detail)
+                                                    last_connect_error = detail
                                                 time.sleep(0.1)
                                                 continue
                                         health = call("robot.health", {})
+                                        health_key = (health.get("healthy"), health.get("reason"),
+                                                      (health.get("imu") or {}).get("ready"))
+                                        if health_key != previous_health:
+                                            log_standup("health", health=health)
+                                            previous_health = health_key
                                         if str(health.get("reason", "")).startswith("policy unavailable:"):
                                             raise RuntimeError(health["reason"])
                                         if health.get("healthy") and (health.get("imu") or {}).get("ready"):
@@ -966,13 +1128,18 @@ def main():
                                         time.sleep(0.1)
                                     else:
                                         raise RuntimeError(f"robotd/IMU 未就绪：{health}")
+                                    phase = "select_model"
                                     identity = call("robot.subscribe", {"hz": 20})
+                                    log_standup("models", models=identity)
                                     if identity.get("unavailable") or not identity.get("stand"):
                                         raise RuntimeError(identity.get("unavailable") or "未配置 StandUp 模型")
                                     call("robot.stop", {})
                                     send("robot.head", head)
                                     send("robot.pose", {"active": False})
+                                    phase = "enable_standup"
                                     call("robot.enable", {"on": True, "toggle": False, "stand_up": True})
+                                    log_standup("request_accepted", model=identity["stand"])
+                                    phase = "wait_for_completion"
                                     print("\r\033[K起身中……", flush=True)
                                     diagnostics.report(f"StandUp 模型：{identity['stand']}", fault=False)
                                     requested_at = time.monotonic()
@@ -1012,13 +1179,19 @@ def main():
                                             f"重力={safety.get('gravity')}，倒地={safety.get('fallen')}；"
                                             "请查看 robotd 起身结果"
                                         )
+                                    phase = "resume_control"
                                     connect()
                                     enabled = True
+                                    log_standup("completed")
                                     diagnostics.clear()
                                     print("\r\033[K起身完成，可继续行走。", flush=True)
+                                except KeyboardInterrupt:
+                                    log_standup("interrupted", stage=phase)
+                                    raise
                                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                                     connected = False
                                     detail = f"恢复失败：{error} {getattr(error, 'stderr', '') or ''}"
+                                    log_standup("failed", stage=phase, detail=detail, state=latest_state)
                                     diagnostics.report(detail, summary=diagnostics.brief_error(detail) or STANDUP_FAILED)
                                     diagnostics.display()
                                 termios.tcflush(terminal, termios.TCIFLUSH)
@@ -1240,6 +1413,9 @@ def main():
                                 *values, missing_ticks, state["policy"], limits, *movement["requested"], *phases,
                                 sample.get("input_abs_a", "") if valid else "",
                             ])
+                    if testlog is not None and testlog.error is not None:
+                        diagnostics.report(testlog.error)
+                        testlog.error = None
                     live_state, live_at = diagnostics._state
                     live_state = live_state or {}
                     if speech is not None:
@@ -1350,6 +1526,8 @@ def main():
                     if args.socket == "/run/robotd.sock":
                         with suppress(OSError, ValueError, RuntimeError):
                             call("robot.relax", {})
+                        if testlog is not None:
+                            testlog.disconnect()
                         subprocess.run(["systemctl", "stop", "robotd"], check=True, timeout=15)
                         print("robotd 服务已停止。再次运行键盘控制后按 Enter 重启起身。")
                     elif connected:

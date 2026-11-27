@@ -213,10 +213,18 @@ class KeyboardControlTests(unittest.TestCase):
         frame = "read crc: 128, computed crc: 61 data: [255, 255, 23, 17, 0, 0, 238, 7, 0, 0, 94, 4, 79, 35, 0, 0, 0, 49, 8, 152, 128]"
         warning = "WARN robotd: bus read failed error=bus transaction failed: hls servo sync_read: Checksum error; individual diagnostics in progress; no failed servo identified yet consecutive=1"
         for message in (frame, list(frame.encode())):
+            recorder = object.__new__(keyboard_control.WalkTestLog)
+            recorder.record = Mock()
             with self.subTest(message_type=type(message)), patch.object(threading.Thread, "start"):
-                diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock")
-            diagnostics._process = Mock(stdout=[json.dumps({"MESSAGE": m}) for m in (message, warning)])
+                diagnostics = keyboard_control.RobotdDiagnostics("/tmp/test-only.sock", on_checksum=recorder.servo_checksum)
+            diagnostics._process = Mock(stdout=[json.dumps({"MESSAGE": m, "__REALTIME_TIMESTAMP": "123"})
+                                                for m in (message, warning)])
             diagnostics._follow()
+            recorder.record.assert_called_once()
+            captured = recorder.record.call_args.kwargs
+            self.assertEqual(captured["unix_us"], 123)
+            self.assertEqual(captured["servos"][0]["id"], 23)
+            self.assertEqual(captured["servos"][0]["evidence"], "checksum_header")
             summary = "舵机 ID 23（左膝） 回包校验失败"
             self.assertEqual(diagnostics.last_error, summary)
             self.assertEqual(diagnostics.brief_status(False), summary)
@@ -225,6 +233,26 @@ class KeyboardControlTests(unittest.TestCase):
                 diagnostics.display()
             self.assertIn("[robotd 故障] " + summary, output.getvalue())
             self.assertIn(frame, output.getvalue())
+
+    def test_roll_log_syncs_first_frame_and_limits_sync_frequency(self):
+        recorder = object.__new__(keyboard_control.WalkTestLog)
+        recorder.file_lock = threading.Lock()
+        lines = [
+            b'{"type":"walk","tick":1}\n',
+            b'{"type":"roulade","tick":2}\n',
+            b'{"type":"roulade","tick":3}\n',
+            b'{"type":"servo_error","tick":4}\n',
+            b'{"type":"stream_end"}\n',
+        ]
+        with tempfile.TemporaryFile() as output:
+            recorder.file = output
+            with patch.object(time, "monotonic", side_effect=(1.0, 1.2, 1.5)), \
+                    patch.object(os, "fdatasync", create=True) as sync:
+                recorder.read(iter(lines))
+                self.assertEqual(sync.call_count, 2)
+                sync.assert_called_with(output.fileno())
+            output.seek(0)
+            self.assertEqual(output.read(), b"".join(lines))
 
     def test_checksum_parser_validates_frame_before_naming_a_servo(self):
         def line(frame):
@@ -254,12 +282,15 @@ class KeyboardControlTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux", "PTY keyboard integration requires Linux")
 class KeyboardTerminalTests(unittest.TestCase):
     def test_turn_persists_and_mode_switch_keeps_command_socket_responsive(self):
-        self.check_mode_switch_commands()
+        self.check_mode_switch_commands(testlog=True)
 
     def test_failed_model_query_also_keeps_command_socket_responsive(self):
         self.check_mode_switch_commands(model_unavailable=True)
 
-    def check_mode_switch_commands(self, model_unavailable=False):
+    def test_standup_failure_is_saved_without_walk_frames(self):
+        self.check_mode_switch_commands(testlog=True, standup_failed=True)
+
+    def check_mode_switch_commands(self, model_unavailable=False, testlog=False, standup_failed=False):
         import pty
 
         commands = []
@@ -305,6 +336,17 @@ class KeyboardTerminalTests(unittest.TestCase):
                             commands.append((time.monotonic(), request["params"]))
                         if "id" not in request:
                             continue
+                        if method == "robot.testlog.subscribe":
+                            streams = ["walk", "standup"] if standup_failed else ["walk", "standup", "roulade"]
+                            reply({"jsonrpc": "2.0", "id": request["id"],
+                                   "result": {"type": "robotd", "schema": 1, "streams": streams}})
+                            if not standup_failed:
+                                reply({"type": "walk", "marker": "PRIVATE_WALK_FRAME"})
+                                reply({"type": "roulade", "tick": 51})
+                            connection.settimeout(None)
+                            if not connection.recv(1):
+                                connection.sendall(b'{"type":"stream_end"}\n')
+                            return
                         result = {"accepted": True}
                         if method == "robot.health":
                             result.update(healthy=True, imu={"ready": True})
@@ -319,9 +361,11 @@ class KeyboardTerminalTests(unittest.TestCase):
                             result = {"mode": robot["mode"], "switching": False}
                         reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
                         if method == "robot.enable":
-                            for policy in ("standup", "stand"):
+                            for policy in ("standup", "protection" if standup_failed else "stand"):
                                 robot["policy"] = policy
                                 state = {"policy": policy, "safety": {}, "move": {"applied": [0., 0., 0.]}}
+                                if policy == "protection":
+                                    state["safety"]["fall"] = {"recovery_failed": True}
                                 reply({"jsonrpc": "2.0", "method": "robot.state", "params": state})
             except (OSError, ValueError):
                 pass
@@ -347,8 +391,9 @@ class KeyboardTerminalTests(unittest.TestCase):
             listener.start()
             master, slave = pty.openpty()
             process = subprocess.Popen(
-                [sys.executable, str(keyboard_control.__file__), "--socket", path],
-                stdin=slave, stdout=slave, stderr=slave,
+                [sys.executable, str(keyboard_control.__file__), "--socket", path,
+                 *(["--testlog"] if testlog else [])],
+                stdin=slave, stdout=slave, stderr=slave, env={**os.environ, "HOME": temp},
             )
             os.close(slave)
             output = bytearray()
@@ -362,9 +407,31 @@ class KeyboardTerminalTests(unittest.TestCase):
                         return
                 self.fail(output.decode(errors="replace"))
 
+            def finish_recording():
+                os.write(master, b"\x1b")
+                process.wait(timeout=5)
+                self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
+                if not testlog:
+                    return []
+                logs = list((Path(temp) / "log").glob("walk-testlog-*.jsonl"))
+                self.assertEqual(len(logs), 1)
+                records = [json.loads(line) for line in logs[0].read_text().splitlines()]
+                self.assertEqual(records[-1]["type"], "session_end")
+                return records
+
             try:
                 wait_for(lambda: b"VTHETA=" in output)
                 os.write(master, b"\n")
+                if standup_failed:
+                    wait_for(lambda: "起身失败".encode() in output)
+                    self.assertIn("X 前翻滚不会写入".encode(), output)
+                    time.sleep(.1)  # Enter recovery flushes keys before returning to the main loop.
+                    records = finish_recording()
+                    self.assertFalse(any(r["type"] == "walk" for r in records))
+                    failure = next(r for r in records if r.get("phase") == "failed")
+                    self.assertEqual(failure["stage"], "wait_for_completion")
+                    self.assertTrue(failure["state"]["safety"]["fall"]["recovery_failed"])
+                    return
                 wait_for(lambda: "起身完成".encode() in output)
                 os.write(master, b"q")
                 wait_for(lambda: any(c["vyaw"] > 0 for _, c in commands))
@@ -394,9 +461,14 @@ class KeyboardTerminalTests(unittest.TestCase):
                     os.write(master, key)
                     wait_for(lambda: any(tuple(c[axis] for axis in ("vx", "vy", "vyaw")) == expected for _, c in commands))
                     wait_for(lambda: keyboard_control.velocity_status(expected).encode() in output)
-                os.write(master, b"\x1b")
-                process.wait(timeout=5)
-                self.assertEqual(process.returncode, 0, output.decode(errors="replace"))
+                records = finish_recording()
+                if testlog:
+                    self.assertEqual([r["type"] for r in records if r["type"] != "standup_client"], [
+                        "session", "robotd", "walk", "roulade", "stream_end", "session_end",
+                    ])
+                    self.assertEqual([r["phase"] for r in records if r["type"] == "standup_client"],
+                                     ["requested", "health", "models", "request_accepted", "completed"])
+                    self.assertNotIn(b"PRIVATE_WALK_FRAME", output)
             finally:
                 if process.poll() is None:
                     process.kill()

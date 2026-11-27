@@ -155,6 +155,8 @@ enum Sit {
 
 pub struct Controller {
     policy: Policy,
+    #[cfg(feature = "testlog")]
+    pub testlog: Option<crate::testlog::Capture>,
     tuning: Tuning,
     skills: SkillTuning,
     /// Raw previous policy output, which the observation feeds back. Raw, not scaled: the
@@ -222,6 +224,8 @@ impl Controller {
     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
         Self {
             policy,
+            #[cfg(feature = "testlog")]
+            testlog: None,
             tuning,
             skills,
             last_action: [0.0; ACTION_LEN],
@@ -513,7 +517,43 @@ impl Controller {
             observation = observation.with_roulade_state_tail(tail);
         }
 
-        let action = self.policy.infer(&observation, net)?;
+        #[cfg(feature = "testlog")]
+        let recording = self
+            .testlog
+            .as_mut()
+            .filter(|capture| capture.enabled)
+            .and_then(|capture| {
+                let selected = capture.selected(net)?;
+                Some((
+                    capture,
+                    selected,
+                    crate::testlog::unix_us(),
+                    std::time::Instant::now(),
+                ))
+            });
+
+        let result = self.policy.infer(&observation, net);
+        #[cfg(feature = "testlog")]
+        let sample = recording.map(|(capture, (model, kind), unix_us, at)| {
+            &mut capture
+                .sample
+                .insert(crate::testlog::Sample {
+                    model,
+                    kind,
+                    inference: crate::testlog::Inference {
+                        unix_us,
+                        inference_us: at.elapsed().as_micros() as u64,
+                        observation,
+                        action: result.as_ref().ok().copied(),
+                        inference_error: result.as_ref().err().map(ToString::to_string),
+                        scale: None,
+                        unfiltered_rad: None,
+                        filtered_rad: None,
+                    },
+                })
+                .inference
+        });
+        let action = result?;
         self.last_action = action;
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
@@ -551,6 +591,8 @@ impl Controller {
         let scale = scale * scale_mult;
 
         let mut targets = alignment.servo_targets(&action, scale);
+        #[cfg(feature = "testlog")]
+        let unfiltered = targets;
 
         if let Some(previous) = self.previous {
             if let Some(alpha) = self.tuning.head_lowpass {
@@ -568,6 +610,12 @@ impl Controller {
             }
         }
         self.previous = Some(targets);
+        #[cfg(feature = "testlog")]
+        if let Some(sample) = sample {
+            sample.scale = Some(scale);
+            sample.unfiltered_rad = Some(unfiltered);
+            sample.filtered_rad = Some(targets);
+        }
 
         // Advance the windows, after the tick that used them — the prototype advances its
         // phase after the motor write.

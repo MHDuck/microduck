@@ -26,6 +26,7 @@ while (($#)); do
                 'dist/MicroDuck-Factory/ and dist/MicroDuck-Factory.zip for Windows deployment.' \
                 '--artifact: reuse an explicitly selected full board package instead of rebuilding.' \
                 '--apk: use an explicitly selected, tested APK instead of rebuilding it.' \
+                'DUCK_BUILD_TESTLOG=1: include StandUp, Walk and Roulade logging when rebuilding the board package.' \
                 '--output: choose another factory directory (paths are relative to this repository).' \
                 'An existing factory kit is backed up only after the replacement has been built.' \
                 'No signing key, Gitee token, Git tag/push or robot connection is needed.'

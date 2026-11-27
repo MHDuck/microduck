@@ -143,6 +143,11 @@ pub trait RobotIo {
     fn read(&mut self) -> Result<Sensors>;
     fn write(&mut self, targets: &JointTargets) -> Result<()>;
 
+    #[cfg(feature = "testlog")]
+    fn last_goal_counts(&self) -> Option<[u16; NUM_JOINTS]> {
+        None
+    }
+
     /// Command one joint without touching any other servo on the bus.
     ///
     /// The mouth uses this while the body is limp: speech must not require enabling a
@@ -188,6 +193,12 @@ pub trait RobotIo {
 /// failing it. Original MicroDuck's [`crate::bus::DynamixelIo`] implements this by returning
 /// the ID-200 sample already fetched in the combined `sync_read`.
 pub trait ImuIo {
+    /// Last mounted reading before the host median filter, where the backend exposes it.
+    #[cfg(feature = "testlog")]
+    fn unfiltered_sample(&self) -> Option<ImuData> {
+        None
+    }
+
     /// Identity of the last successfully consumed sample, not a hash of its values.
     /// Backends without a hardware/reader sequence leave freshness unknown.
     fn sample_sequence(&self) -> Option<u64> {

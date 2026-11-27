@@ -23,6 +23,7 @@ pub const IMU_BLOCK_LEN: usize = 12;
 
 /// What the control loop knows about the robot's orientation.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "testlog", derive(serde::Serialize))]
 pub struct ImuData {
     /// Angular velocity in the trunk frame, rad/s.
     pub gyro: [f64; 3],
@@ -98,6 +99,15 @@ impl SflpDecoder {
     /// detection must not run before it.
     pub fn ready(&self) -> bool {
         self.quat_samples >= 25
+    }
+
+    #[cfg(feature = "testlog")]
+    pub(crate) fn unfiltered_sample(&self) -> ImuData {
+        ImuData {
+            gyro: self.gyro_history[1],
+            gravity: self.gravity_history[1],
+            quat: self.last_quat,
+        }
     }
 
     pub fn decode(&mut self, raw: &[u8; IMU_BLOCK_LEN]) -> ImuData {

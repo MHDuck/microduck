@@ -31,6 +31,8 @@ mod params;
 mod soc;
 mod sound;
 mod speech;
+#[cfg(feature = "testlog")]
+mod testlog;
 mod audio;
 mod theremin;
 mod torque;
@@ -393,6 +395,8 @@ struct RobotState {
     shutdown: AtomicBool,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
     state_tx: tokio::sync::broadcast::Sender<proto::RobotState>,
+    #[cfg(feature = "testlog")]
+    testlog_tx: tokio::sync::broadcast::Sender<testlog::Record>,
     /// What `btd` should be advertising, published when it changes.
     ///
     /// A broadcast channel like the state stream, and for the same reason: `btd` subscribes, and a
@@ -489,6 +493,8 @@ impl RobotState {
             hardware_diagnostics: ArcSwapOption::empty(),
             shutdown: AtomicBool::new(false),
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
+            #[cfg(feature = "testlog")]
+            testlog_tx: tokio::sync::broadcast::Sender::new(testlog::BUFFER),
             chorale_tx: tokio::sync::broadcast::Sender::new(8),
             policy_error: ArcSwapOption::empty(),
             bus_error: ArcSwapOption::empty(),
@@ -998,6 +1004,11 @@ impl RobotIo for SharedDxl {
 
 #[cfg(target_os = "linux")]
 impl ImuIo for SharedDxl {
+    #[cfg(feature = "testlog")]
+    fn unfiltered_sample(&self) -> Option<ImuData> {
+        ImuIo::unfiltered_sample(&*self.0.borrow())
+    }
+
     fn read(&mut self) -> duck_control::io::Result<ImuData> {
         ImuIo::read(&mut *self.0.borrow_mut())
     }
@@ -1034,6 +1045,13 @@ impl RobotIo for BusIo {
         match self {
             BusIo::Ft(b) => b.write(targets),
             BusIo::Dxl(b) => b.write(targets),
+        }
+    }
+    #[cfg(feature = "testlog")]
+    fn last_goal_counts(&self) -> Option<[u16; NUM_JOINTS]> {
+        match self {
+            BusIo::Ft(b) => b.last_goal_counts(),
+            BusIo::Dxl(_) => None,
         }
     }
     fn write_joint(&mut self, joint: usize, target: f64) -> duck_control::io::Result<()> {
@@ -1111,6 +1129,11 @@ type BusIo = FakeIo;
 struct ImuIoBox(Box<dyn ImuIo>);
 
 impl ImuIo for ImuIoBox {
+    #[cfg(feature = "testlog")]
+    fn unfiltered_sample(&self) -> Option<ImuData> {
+        self.0.unfiltered_sample()
+    }
+
     fn sample_sequence(&self) -> Option<u64> {
         self.0.sample_sequence()
     }
@@ -1274,6 +1297,8 @@ async fn open_bus_waiting(port: &str, driver: Driver, state: &RobotState) -> Opt
                 return Some(io);
             }
             Err(error) => {
+                #[cfg(feature = "testlog")]
+                testlog::record_servo_error(state, "startup", None, &error, Vec::new());
                 state.hardware_diagnostics.store(Some(Arc::new(
                     diagnostics::Snapshot::startup_failure(&error),
                 )));
@@ -1532,7 +1557,18 @@ fn build_controller(
                     limp_fall,
                     "policy loaded"
                 );
-                Some(Controller::new(policy, tuning, skills))
+                let controller = Controller::new(policy, tuning, skills);
+                #[cfg(feature = "testlog")]
+                let controller = {
+                    let mut controller = controller;
+                    controller.testlog = Some(testlog::Capture::new(
+                        (policy_cfg.mode == Mode::Walk).then_some(paths.walk.as_path()),
+                        paths.stand.as_deref(),
+                        paths.roulade.as_deref(),
+                    ));
+                    controller
+                };
+                Some(controller)
             }
             Err(e) => {
                 tracing::error!(error = %e, "policy unavailable; holding the pose");
@@ -1559,8 +1595,11 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     let fall_debounce = params.safety.fall_debounce();
     let fall_debounce_ms = fall_debounce.as_millis() as u64;
     let standup_timeout = Duration::from_secs_f64(params.safety.auto_standup_timeout_s);
+    let io = torque::ReportedIo::new(io, Arc::clone(&state.torque_off));
+    #[cfg(feature = "testlog")]
+    let io = io.with_testlog(Arc::clone(&state));
     let mut safety = Safety::new(
-        torque::ReportedIo::new(io, Arc::clone(&state.torque_off)),
+        io,
         imu,
         SafetyConfig {
             fall_protection: params.safety.fall_protection,
@@ -1809,9 +1848,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         voice.play("greet", false);
     }
 
+    #[cfg(feature = "testlog")]
+    let mut imu_monitor = testlog::ImuMonitor::default();
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
+        #[cfg(feature = "testlog")]
+        let recording = state.testlog_tx.receiver_count() > 0;
 
         let mut fresh = match safety.read() {
             Ok(sensors) => {
@@ -1836,6 +1879,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // bus, so a failed read must degrade the tick rather than fail it: keep the last good
         // orientation and count, logging at 1/10 — the migrate-to-I²C point.
         let mut imu_read = None;
+        #[cfg(feature = "testlog")]
+        let mut imu_error = None;
         if let Some(sensors) = fresh.as_mut() {
             match safety.imu().read() {
                 Ok(imu) => {
@@ -1845,6 +1890,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     imu_read_errors = 0;
                 }
                 Err(e) => {
+                    #[cfg(feature = "testlog")]
+                    if recording {
+                        imu_error = Some((
+                            matches!(e, duck_control::io::IoError::ImuInitializing(_)),
+                            e.to_string(),
+                        ));
+                    }
                     imu_read = Some(false);
                     sensors.imu = last_imu;
                     imu_read_errors += 1;
@@ -1861,6 +1913,34 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     }
                 }
             }
+        }
+
+        #[cfg(feature = "testlog")]
+        if recording {
+            let (initializing, read_error) =
+                imu_error.map_or((false, None), |(warmup, error)| (warmup, Some(error)));
+            let imu = safety.imu();
+            let mut row = testlog::ImuDiagnostic {
+                tick: state.ticks.load(Ordering::Relaxed),
+                ready: imu.ready(),
+                sequence: imu.sample_sequence(),
+                stale_run: imu.stale().run,
+                read_error,
+                initializing,
+                control_sample: (imu_read == Some(true)).then_some(last_imu),
+                before_filter: if imu_read == Some(true) {
+                    imu.unfiltered_sample()
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
+            if imu_monitor.check(tick_start, &mut row) {
+                row.unix_us = testlog::unix_us();
+                let _ = state.testlog_tx.send(testlog::Record::ImuDiagnostic(row));
+            }
+        } else {
+            imu_monitor = testlog::ImuMonitor::default();
         }
 
         hardware_tracker.observe(
@@ -2023,6 +2103,42 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             continue;
         }
 
+        #[cfg(feature = "testlog")]
+        let log_standup = |phase,
+                           automatic,
+                           deadline: Option<Instant>,
+                           upright: Duration,
+                           reason,
+                           safety: &Safety<_, _>| {
+            if state.testlog_tx.receiver_count() == 0 {
+                return;
+            }
+            let _ = state
+                .testlog_tx
+                .send(testlog::Record::StandupStatus(testlog::StandupStatus {
+                    unix_us: testlog::unix_us(),
+                    tick: state.ticks.load(Ordering::Relaxed),
+                    phase,
+                    reason,
+                    automatic,
+                    model_path: policy_cfg
+                        .stand
+                        .as_ref()
+                        .map(|path| path.display().to_string()),
+                    remaining_ms: deadline
+                        .map(|end| end.saturating_duration_since(tick_start).as_millis() as u64),
+                    upright_ms: upright.as_millis() as u64,
+                    gravity: last_imu.gravity,
+                    angular_speed: last_imu.gyro.iter().map(|w| w * w).sum::<f64>().sqrt(),
+                    imu_ready: safety.imu_ready(),
+                    imu_stale_run: safety.imu_stale().run,
+                    imu_read_errors,
+                    servo_fresh: fresh.is_some(),
+                    bus_error: state.bus_error.load_full(),
+                    protection: safety.protection().map(limit_name),
+                    was_driving,
+                }));
+        };
         let mut power_request = intents.take_power_request();
         if power_request == Some(intents::PowerRequest::StandUp) {
             power_request = None;
@@ -2057,8 +2173,28 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     head_ema = [0.0; 4];
                     body_ema = [0.0; 3];
                     tracing::warn!("stand-up recovery started");
+                    #[cfg(feature = "testlog")]
+                    log_standup(
+                        "started",
+                        false,
+                        stand_up_until,
+                        stand_up_upright,
+                        None,
+                        &safety,
+                    );
                 }
-                Err(reason) => tracing::warn!(reason, "stand-up refused"),
+                Err(reason) => {
+                    tracing::warn!(reason, "stand-up refused");
+                    #[cfg(feature = "testlog")]
+                    log_standup(
+                        "refused",
+                        false,
+                        None,
+                        Duration::ZERO,
+                        Some(reason),
+                        &safety,
+                    );
+                }
             }
         }
 
@@ -2110,9 +2246,48 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     upright_ms = stand_up_upright.as_millis(),
                     "stand-up recovery progress"
                 );
+                #[cfg(feature = "testlog")]
+                log_standup(
+                    "progress",
+                    stand_up_automatic,
+                    Some(deadline),
+                    stand_up_upright,
+                    None,
+                    &safety,
+                );
                 stand_up_log_at = tick_start + Duration::from_secs(1);
             }
             if complete || cancelled || tick_start >= deadline {
+                #[cfg(feature = "testlog")]
+                {
+                    let (phase, reason) = if cancelled {
+                        let reason = if let Some(limit) = safety.protection() {
+                            limit_name(limit)
+                        } else if power_request.is_some() {
+                            "power request"
+                        } else if shutdown_sit.is_some() || powered_off {
+                            "shutdown"
+                        } else {
+                            "policy disabled"
+                        };
+                        ("cancelled", Some(reason))
+                    } else if complete {
+                        ("completed", None)
+                    } else {
+                        (
+                            "timed_out",
+                            Some("upright pose was not confirmed before the deadline"),
+                        )
+                    };
+                    log_standup(
+                        phase,
+                        stand_up_automatic,
+                        Some(deadline),
+                        stand_up_upright,
+                        reason,
+                        &safety,
+                    );
+                }
                 stand_up_until = None;
                 stand_up_upright = Duration::ZERO;
                 safety.end_standup();
@@ -2201,11 +2376,22 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         timeout_ms = standup_timeout.as_millis(),
                         "automatic stand-up recovery started after fall"
                     );
+                    #[cfg(feature = "testlog")]
+                    log_standup(
+                        "started",
+                        true,
+                        stand_up_until,
+                        stand_up_upright,
+                        None,
+                        &safety,
+                    );
                 }
                 Err(reason) => {
                     stand_up_failed = true;
                     tracing::error!(reason, "automatic stand-up refused; cutting torque");
                     safety.latch_fall_protection();
+                    #[cfg(feature = "testlog")]
+                    log_standup("refused", true, None, Duration::ZERO, Some(reason), &safety);
                 }
             }
         }
@@ -2954,6 +3140,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         let ground_pick_elapsed = controller
             .as_ref()
             .and_then(Controller::ground_pick_elapsed);
+        #[cfg(feature = "testlog")]
+        let mut policy_log = None;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             _ if protection.is_some() => (hold, policy_cfg.gain, false, "protection"),
             // The limp-fall sequence, before anything else — `driving` is false throughout,
@@ -2990,7 +3178,19 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             },
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
-                match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
+                #[cfg(feature = "testlog")]
+                if let Some(capture) = controller.testlog.as_mut() {
+                    capture.enabled = state.testlog_tx.receiver_count() > 0;
+                    capture.standup = stand_up_until.is_some();
+                }
+                let step = controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult);
+                #[cfg(feature = "testlog")]
+                if let Some(capture) = controller.testlog.as_mut()
+                    && let Some(sample) = capture.sample.take()
+                {
+                    policy_log = Some((sample, sensors));
+                }
+                match step {
                     Ok(step) => (
                         step.targets,
                         step.gain,
@@ -3313,11 +3513,76 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // or anything that has not been `init`/enabled — must not get a position write
         // every tick or every joint locks. XL330 hid this: a goal-position poke does not
         // enable torque.
+        #[cfg(feature = "testlog")]
+        let (mut written_rad, mut goal_counts, mut write_error) = (None, None, None);
         if bringup != Bringup::Limp {
             match safety.apply(targets, hold, gain) {
-                Ok(applied) => limits.extend(applied.limits),
-                Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                Ok(applied) => {
+                    #[cfg(feature = "testlog")]
+                    {
+                        written_rad = applied.written;
+                        goal_counts = applied.goal_counts;
+                    }
+                    limits.extend(applied.limits);
+                }
+                Err(e) => {
+                    #[cfg(feature = "testlog")]
+                    if policy_log.is_some() {
+                        write_error = Some(e.to_string());
+                    }
+                    tracing::warn!(error = %e, "bus write failed");
+                }
             }
+        }
+
+        #[cfg(feature = "testlog")]
+        if let Some((sample, sensors)) = policy_log {
+            let roll_feedback = (sample.kind == testlog::FrameKind::Roulade).then(|| {
+                let imu = safety.imu();
+                let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+                testlog::RouladeFeedback {
+                    imu_used: sensors.imu,
+                    imu_before_filter: if imu_read == Some(true) {
+                        imu.unfiltered_sample()
+                    } else {
+                        None
+                    },
+                    imu_sequence: imu.sample_sequence(),
+                    imu_stale_run: imu.stale().run,
+                    servo_fresh: fresh.is_some(),
+                    servo_supply_current_a: fresh.as_ref().and_then(|s| s.input_current_a),
+                    cached_battery_v: (battery_v > 0.0).then_some(battery_v),
+                }
+            });
+            let frame = testlog::Frame {
+                tick: state.ticks.load(Ordering::Relaxed),
+                monotonic_us: tick_start.duration_since(state.started).as_micros() as u64,
+                period_us: period.as_micros() as u64,
+                model: sample.model,
+                policy: policy_label,
+                inference: sample.inference,
+                requested_twist: snapshot.command.twist,
+                positions_rad: sensors.positions,
+                velocities_rad_s: sensors.velocities,
+                currents_ma: fresh.as_ref().map(|s| s.currents_ma),
+                imu_fresh: fresh.is_some() && imu_read_errors == 0 && safety.imu_stale().run == 0,
+                gain,
+                requested_rad: targets,
+                written_rad,
+                goal_counts,
+                write_error,
+                limits: limits
+                    .iter()
+                    .map(|limit| limit_name(*limit))
+                    .chain(forward_limited.then_some("tof_obstacle"))
+                    .collect(),
+                roll_feedback,
+            };
+            let _ = state.testlog_tx.send(match sample.kind {
+                testlog::FrameKind::Walk => testlog::Record::Walk(frame),
+                testlog::FrameKind::Standup => testlog::Record::Standup(frame),
+                testlog::FrameKind::Roulade => testlog::Record::Roulade(frame),
+            });
         }
 
         // Only assemble a frame when somebody is subscribed. On a robot nobody usually is,
@@ -3791,6 +4056,14 @@ async fn handle(
                 continue;
             }
         };
+
+        #[cfg(feature = "testlog")]
+        if request.method == testlog::SUBSCRIBE
+            && request.jsonrpc == proto::JSONRPC_VERSION
+            && let Some(id) = request.id.clone()
+        {
+            return testlog::stream(id, state.testlog_tx.subscribe(), lines, write_half).await;
+        }
 
         let call = request.as_call();
 
@@ -4758,11 +5031,16 @@ mod tests {
         params.policy.kick_left = Some("none".into());
         params.policy.kick_right = Some("none".into());
         params.policy.roulade = Some("none".into());
-        params.safety.auto_standup_timeout_s = 0.16;
+        let recovery_timeout_s = 0.16;
+        params.safety.auto_standup_timeout_s = recovery_timeout_s;
         params.safety.fall_debounce_ms = 20;
         params.safety.overcurrent_cutoff_a = 0.0;
         let state = Arc::new(RobotState::new(&params, false, false));
         let mut frames = state.state_tx.subscribe();
+        #[cfg(feature = "testlog")]
+        let mut recorded = state.testlog_tx.subscribe();
+        #[cfg(feature = "testlog")]
+        let mut records = Vec::new();
         let mut imu = FakeImu::new();
         imu.set_imu(ImuData {
             gravity: [0.0, 1.0, 0.0],
@@ -4784,10 +5062,12 @@ mod tests {
             let mut active_frames = 0;
             loop {
                 let frame = frames.recv().await.unwrap();
+                #[cfg(feature = "testlog")]
+                records.extend(std::iter::from_fn(|| recorded.try_recv().ok()));
                 let fall = frame.safety.fall.unwrap();
                 if frame.policy == "standup" {
                     let remaining = fall.recovery_remaining_s.unwrap();
-                    assert!((0.0..=0.16).contains(&remaining));
+                    assert!((0.0..=recovery_timeout_s).contains(&remaining));
                     assert!(!state.torque_off.load(Ordering::Relaxed));
                     assert!(frame.safety.fallen);
                     active_frames += 1;
@@ -4805,6 +5085,39 @@ mod tests {
         state.shutdown.store(true, Ordering::Relaxed);
         task.await.unwrap();
         result.expect("StandUp must end at the configured deadline");
+        #[cfg(feature = "testlog")]
+        {
+            let mut phases = Vec::new();
+            let mut standup_frames = 0;
+            records.extend(std::iter::from_fn(|| recorded.try_recv().ok()));
+            for record in records {
+                match record {
+                    testlog::Record::StandupStatus(status) => {
+                        if status.phase == "timed_out" {
+                            assert_eq!(status.remaining_ms, Some(0));
+                            assert_eq!(status.upright_ms, 0);
+                            assert_eq!(status.gravity[2], 0.0);
+                            assert_eq!(status.protection, Some("fall_protection"));
+                        }
+                        phases.push(status.phase);
+                    }
+                    testlog::Record::Standup(frame) => {
+                        let row = serde_json::to_value(testlog::Record::Standup(frame)).unwrap();
+                        assert_eq!(row["type"], "standup");
+                        assert_eq!(row["observation"].as_array().unwrap().len(), 61);
+                        assert_eq!(row["action"].as_array().unwrap().len(), 14);
+                        standup_frames += 1;
+                    }
+                    testlog::Record::Walk(_) => panic!("unexpected Walk frame"),
+                    testlog::Record::Roulade(_) => panic!("unexpected Roulade frame"),
+                    testlog::Record::ServoError(_) | testlog::Record::ImuDiagnostic(_) => {}
+                }
+            }
+            assert_eq!(phases.first(), Some(&"started"));
+            assert_eq!(phases.last(), Some(&"timed_out"));
+            assert!(phases[1..phases.len() - 1].iter().all(|p| *p == "progress"));
+            assert!(standup_frames >= 2);
+        }
     }
 
     #[tokio::test]
@@ -4887,10 +5200,27 @@ mod tests {
             // Begin a roll with the debounce already running. Its first frame clears it.
             tilted.store(true, Ordering::Relaxed);
             while wait_for_policy(&mut frames, "stand").await.elapsed_ms == 0 {}
+            #[cfg(feature = "testlog")]
+            let mut recorded = state.testlog_tx.subscribe();
             intents.request_skill(proto::Skill::Roulade);
             let rolling = wait_for_policy(&mut frames, "roulade").await;
             assert_eq!(rolling.elapsed_ms, 0);
             assert_eq!(rolling.recovery_remaining_s, None);
+            #[cfg(feature = "testlog")]
+            {
+                let row = std::iter::from_fn(|| recorded.try_recv().ok())
+                    .find_map(|record| match record {
+                        testlog::Record::Roulade(_) => Some(serde_json::to_value(record).unwrap()),
+                        _ => None,
+                    })
+                    .expect("an active roll should emit a Roulade frame");
+                assert_eq!(row["type"], "roulade");
+                assert_eq!(row["observation"].as_array().unwrap().len(), 61);
+                assert_eq!(row["action"].as_array().unwrap().len(), 14);
+                assert_eq!(row["currents_ma"].as_array().unwrap().len(), 15);
+                assert_eq!(row["roll_feedback"]["servo_fresh"], true);
+                assert_eq!(row["roll_feedback"]["imu_used"]["gravity"][1], 1.0);
+            }
 
             let fall = wait_for_policy(&mut frames, "standup").await;
             assert_eq!(fall.elapsed_ms, 200);

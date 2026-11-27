@@ -23,6 +23,7 @@ MicroDuck Windows 更新工具
 包里没有的文件不会从板子删除，也不会要求补齐全部程序、模型或脚本。
 请保留 Update-MicroDuck.ps1、Install-Board.py 和 MicroDuck.SshSession.exe。
 Update-MicroDuck.cmd 是方便双击的入口。APK 如存在，需要在手机单独安装。
+使用诊断版采集前翻滚日志后，可双击 docs\walk-testlog\Get-Walk-TestLog.bat 下载。
 
 目标位置：
 - bin、policies、models、speech、vision_follow、tools、scripts、docs、deploy：

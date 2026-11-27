@@ -114,6 +114,14 @@ else:
         self.run_script(script, "--unsigned", "--package-only")
         package_call = next(call for call in self.calls() if call[0] == "cargo" and "package" in call)
         self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
+        for source, destination in (
+            ("docs/robot/walk-testlog.md", "docs/walk-testlog.md"),
+            ("scripts/analyze-walk-testlog.py", "docs/walk-testlog/analyze-walk-testlog.py"),
+            ("Get-Walk-TestLog.bat", "docs/walk-testlog/Get-Walk-TestLog.bat"),
+            ("Get-Walk-TestLog.sh", "docs/walk-testlog/Get-Walk-TestLog.sh"),
+        ):
+            self.assertTrue((ROOT / source).is_file())
+            self.assertIn(f"{source}={destination}", package_call)
         raw = (model / "keywords_raw.txt").relative_to(self.root).as_posix()
         self.assertIn(f"{raw}=speech/keywords_raw.txt", package_call)
         self.assertIn(f"{raw}={raw}", package_call)
@@ -765,6 +773,30 @@ for i, arg in enumerate(sys.argv):
         self.run_script(script, "--build", "radxa@board")
         for name in ("robotd", "mediad", "padd", "configd"):
             self.assertEqual((release / "bin" / name).read_text(), f"built {name}")
+
+    def test_diagnostic_push_preserves_the_setup_of_the_comparison_board(self):
+        script, _, release, services = self.push_fixture()
+        keyboard = self.write(release / "scripts/keyboard-control.py", "previous recorder")
+        state = services.read_bytes()
+        self.write(self.root / "build.sh", """#!/bin/sh
+set -eu
+test "$*" = "--offline --testlog -p robotd"
+dir=target/native-testlog/aarch64-unknown-linux-gnu/release
+mkdir -p "$dir"
+echo diagnostic > "$dir/robotd"
+""")
+        self.run_script(script, "--testlog", "radxa@board")
+        self.assertEqual((release / "bin/robotd").read_text().strip(), "diagnostic")
+        self.assertEqual(keyboard.read_text(), "new keyboard-control.py")
+        backup, = release.glob(".xh-testlog-backup.*")
+        self.assertEqual((backup / "robotd").read_text(), "old robotd")
+        self.assertEqual((backup / keyboard.name).read_text(), "previous recorder")
+        self.assertEqual((release / "policies/walk.onnx").read_text(), "old model")
+        board_config = Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml"
+        self.assertEqual(board_config.read_text(), "old config")
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+        self.assertEqual(services.read_bytes(), state)
+        self.assertFalse(any(call[0] == "systemctl" for call in self.calls()))
 
     def test_build_defaults_to_four_daemons_and_sets_sysroot(self):
         script = self.write(self.root / "build.sh", (ROOT / "build.sh").read_text())

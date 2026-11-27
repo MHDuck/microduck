@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Robot control core: model, bus, sensing"
 
+[features]
+testlog = []
+
 [dependencies]
 # For `JOINT_NAMES` alone. The joint *order* is protocol — the state stream carries
 # `joints` and `targets` as bare arrays — so the table lives in the crate every client

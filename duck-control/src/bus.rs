@@ -150,7 +150,10 @@ impl DynamixelIo {
                     "shutdown" => self.controller.read_shutdown(id),
                     other => unreachable!("unhandled register {other}"),
                 }
-                .map_err(|e| IoError::Bus(format!("read {name} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("read {name}: {e}"),
+                })?;
 
                 let got = *raw.first().ok_or(IoError::ShortRead {
                     what: "register read",
@@ -169,7 +172,10 @@ impl DynamixelIo {
                     "shutdown" => self.controller.write_shutdown(id, want),
                     other => unreachable!("unhandled register {other}"),
                 }
-                .map_err(|e| IoError::Bus(format!("write {name} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("write {name}: {e}"),
+                })?;
                 fixed += 1;
             }
         }
@@ -204,7 +210,10 @@ impl DynamixelIo {
         for &id in &JOINT_IDS {
             self.controller
                 .write_torque_enable(id, on)
-                .map_err(|e| IoError::Bus(format!("torque {on} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("torque {on}: {e}"),
+                })?;
         }
         Ok(())
     }
@@ -251,7 +260,20 @@ impl RobotIo for DynamixelIo {
         let blocks = self
             .controller
             .sync_read_raw_data(&self.ids, READ_ADDR, READ_LEN)
-            .map_err(|e| IoError::Bus(format!("combined imu+motor sync_read: {e}")))?;
+            .map_err(|e| {
+                let detail = format!("combined imu+motor sync_read: {e}");
+                match e.downcast_ref::<rustypot::CommunicationErrorKind>() {
+                    Some(rustypot::CommunicationErrorKind::IncorrectId(expected, _))
+                        if JOINT_IDS.contains(expected) =>
+                    {
+                        IoError::Servo {
+                            id: *expected,
+                            detail,
+                        }
+                    }
+                    _ => IoError::Bus(detail),
+                }
+            })?;
 
         if blocks.len() != self.ids.len() {
             return Err(IoError::ShortRead {
@@ -291,10 +313,9 @@ impl RobotIo for DynamixelIo {
 
         for (joint, block) in blocks[1..].iter().enumerate() {
             if block.len() != READ_LEN as usize {
-                return Err(IoError::ShortRead {
-                    what: "motor block",
-                    expected: READ_LEN as usize,
-                    got: block.len(),
+                return Err(IoError::Servo {
+                    id: JOINT_IDS[joint],
+                    detail: format!("motor block: expected {READ_LEN}, got {}", block.len()),
                 });
             }
             // [0..2] present_pwm, unused · [2..4] current · [4..8] velocity · [8..12] position
@@ -349,13 +370,22 @@ impl RobotIo for DynamixelIo {
         for &id in &JOINT_IDS {
             self.controller
                 .write_position_p_gain(id, kp)
-                .map_err(|e| IoError::Bus(format!("position_p_gain {kp} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("position_p_gain {kp}: {e}"),
+                })?;
             self.controller
                 .write_position_i_gain(id, KI)
-                .map_err(|e| IoError::Bus(format!("position_i_gain {KI} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("position_i_gain {KI}: {e}"),
+                })?;
             self.controller
                 .write_position_d_gain(id, KD)
-                .map_err(|e| IoError::Bus(format!("position_d_gain {KD} on {id}: {e}")))?;
+                .map_err(|e| IoError::Servo {
+                    id,
+                    detail: format!("position_d_gain {KD}: {e}"),
+                })?;
         }
         Ok(())
     }
@@ -422,6 +452,11 @@ impl RobotIo for DynamixelIo {
 /// The control loop's IMU half. Does not talk to the bus: [`RobotIo::read`] already fetched
 /// the ID-200 block in the combined `sync_read`.
 impl ImuIo for DynamixelIo {
+    #[cfg(feature = "testlog")]
+    fn unfiltered_sample(&self) -> Option<ImuData> {
+        Some(self.imu.unfiltered_sample())
+    }
+
     fn read(&mut self) -> Result<ImuData> {
         Ok(self.last_imu)
     }

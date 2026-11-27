@@ -97,6 +97,10 @@ pub enum Limit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Applied {
     pub limits: Vec<Limit>,
+    #[cfg(feature = "testlog")]
+    pub written: Option<[f64; NUM_JOINTS]>,
+    #[cfg(feature = "testlog")]
+    pub goal_counts: Option<[u16; NUM_JOINTS]>,
 }
 
 impl Applied {
@@ -415,6 +419,11 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         if targets.iter().any(|v| !v.is_finite()) {
             applied.limits.push(Limit::NotFinite);
             self.io.write(&JointTargets::new(hold))?;
+            #[cfg(feature = "testlog")]
+            {
+                applied.written = Some(hold);
+                applied.goal_counts = self.io.last_goal_counts();
+            }
             return Ok(applied);
         }
 
@@ -430,6 +439,11 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         }
 
         self.io.write(&JointTargets::new(safe))?;
+        #[cfg(feature = "testlog")]
+        {
+            applied.written = Some(safe);
+            applied.goal_counts = self.io.last_goal_counts();
+        }
         Ok(applied)
     }
 

@@ -452,6 +452,8 @@ pub struct FeetechIo {
     /// Case temperature per joint from the last tick's block.
     last_temps_c: [f64; NUM_JOINTS],
     read_diagnostics: ReadDiagnostics,
+    #[cfg(feature = "testlog")]
+    last_goal_counts: Option<[u16; NUM_JOINTS]>,
 }
 
 impl FeetechIo {
@@ -480,6 +482,8 @@ impl FeetechIo {
             last_volts: [0.0; NUM_JOINTS],
             last_temps_c: [0.0; NUM_JOINTS],
             read_diagnostics: ReadDiagnostics::default(),
+            #[cfg(feature = "testlog")]
+            last_goal_counts: None,
         };
         io.ping_all()?;
         io.apply_startup()?;
@@ -674,9 +678,18 @@ impl RobotIo for FeetechIo {
                         }
                         Ok(())
                     });
-                    return Err(IoError::Bus(format!(
-                        "hls servo sync_read: {error}; {detail}"
-                    )));
+                    let detail = format!("hls servo sync_read: {error}; {detail}");
+                    return Err(
+                        match error.downcast_ref::<rustypot::CommunicationErrorKind>() {
+                            Some(rustypot::CommunicationErrorKind::IncorrectId(expected, _)) => {
+                                IoError::Servo {
+                                    id: *expected,
+                                    detail,
+                                }
+                            }
+                            _ => IoError::Bus(detail),
+                        },
+                    );
                 }
             };
 
@@ -692,14 +705,20 @@ impl RobotIo for FeetechIo {
         let mut input_current_a = 0.0;
         let mut input_current_abs_a = 0.0;
         for (&joint, block) in self.read_joints.iter().zip(&blocks) {
+            let id = JOINT_IDS[joint];
             if block.len() != TICK_READ_LEN as usize {
-                return Err(IoError::ShortRead {
-                    what: "hls motor block",
-                    expected: TICK_READ_LEN as usize,
-                    got: block.len(),
+                return Err(IoError::Servo {
+                    id,
+                    detail: format!(
+                        "hls motor block: expected {TICK_READ_LEN}, got {}",
+                        block.len()
+                    ),
                 });
             }
-            let fb = decode_joint_block(block)?;
+            let fb = decode_joint_block(block).map_err(|error| IoError::Servo {
+                id,
+                detail: error.to_string(),
+            })?;
             sensors.positions[joint] = fb.position_rad;
             sensors.velocities[joint] = fb.velocity_rad_s;
             sensors.currents_ma[joint] = fb.current_ma;
@@ -736,7 +755,19 @@ impl RobotIo for FeetechIo {
             .collect::<Result<_>>()?;
         self.controller
             .sync_write_raw_data(&JOINT_IDS, reg::ACCEL, &data)
-            .map_err(|e| IoError::Bus(format!("sync_write WritePosEx: {e}")))
+            .map_err(|e| IoError::Bus(format!("sync_write WritePosEx: {e}")))?;
+        #[cfg(feature = "testlog")]
+        {
+            self.last_goal_counts = Some(std::array::from_fn(|i| {
+                u16::from_le_bytes([data[i][1], data[i][2]])
+            }));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testlog")]
+    fn last_goal_counts(&self) -> Option<[u16; NUM_JOINTS]> {
+        self.last_goal_counts
     }
 
     fn write_joint(&mut self, joint: usize, target: f64) -> Result<()> {

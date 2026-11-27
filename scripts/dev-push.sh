@@ -382,6 +382,12 @@ if [ -n "${DUCK_RELEASE_VERSION:-}" ]; then
     set -- "$@" --base-url "${ORIGIN%.git}/releases/download/daemon-v${VERSION}"
 fi
 
+case "${DUCK_BUILD_TESTLOG:-0}" in
+    0) testlog_feature= ;;
+    1) testlog_feature=--features=robotd/testlog ;;
+    *) echo 'DUCK_BUILD_TESTLOG must be 0 or 1.' >&2; exit 2 ;;
+esac
+
 rm -rf staged
 if [ -z "${DUCK_PACKAGE_OUT:-}" ]; then rm -rf dist; fi
 
@@ -395,7 +401,7 @@ if [ -z "${DUCK_PACKAGE_OUT:-}" ]; then rm -rf dist; fi
 if [ "$DOCKER" = no ]; then
     echo "==> building $VERSION for the board (zigbuild)"
     BIN="${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release"
-    DUCK_REVISION="$SHA" cargo board --locked --bins
+    DUCK_REVISION="$SHA" cargo board --locked --bins ${testlog_feature:+"$testlog_feature"}
 else
     echo "==> building $VERSION for the board (docker)"
     # A separate target directory, not the one `cargo board` writes. The two builds produce the
@@ -427,7 +433,7 @@ else
         -e CARGO_TARGET_DIR=/src/target/docker \
         -e DUCK_REVISION="$SHA" \
         duck-dev-build \
-        cargo build --release --target aarch64-unknown-linux-gnu --bins
+        cargo build --release --target aarch64-unknown-linux-gnu --bins ${testlog_feature:+"$testlog_feature"}
 fi
 
 echo "==> packaging"
@@ -543,6 +549,10 @@ cargo run -p xtask -- package \
     --include "deploy/journald.conf.d/10-robot.conf=deploy/journald.conf.d/10-robot.conf" \
     --include "docs/design/architecture.md=docs/architecture.md" \
     --include "docs/design/updater-design.md=docs/updater-design.md" \
+    --include "docs/robot/walk-testlog.md=docs/walk-testlog.md" \
+    --include "scripts/analyze-walk-testlog.py=docs/walk-testlog/analyze-walk-testlog.py" \
+    --include "Get-Walk-TestLog.bat=docs/walk-testlog/Get-Walk-TestLog.bat" \
+    --include "Get-Walk-TestLog.sh=docs/walk-testlog/Get-Walk-TestLog.sh" \
     --include "deploy/README.md=docs/deploy.md"
 
 python3 speech/package.py --check-artifact "$PACKAGE_OUT/daemon-$VERSION.tar.zst"
