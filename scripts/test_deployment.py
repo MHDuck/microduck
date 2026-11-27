@@ -397,6 +397,21 @@ main "$@"
         self.assertIn("npu-enable", (boot / "armbianEnv.txt").read_text())
         self.assertTrue((boot / "dtb/rockchip/overlay/rk3568-npu-enable.dtbo").is_file())
 
+    push_connection_stub = """
+if '-fNM' in sys.argv:
+    import socket
+    control = pathlib.Path(sys.argv[sys.argv.index('-S') + 1])
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(control))
+    if 'PUSH_PASSWORD' in os.environ:
+        control.with_name('password').write_text(os.environ['PUSH_PASSWORD'] + '\\n')
+        control.with_name('used').touch()
+    sys.exit(0)
+if '-O' in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index('-S') + 1]).unlink()
+    sys.exit(0)
+"""
+
     def push_fixture(self):
         script = self.write(self.root / "xh_push.sh", (ROOT / "xh_push.sh").read_text())
         binaries = self.root / "target/native/aarch64-unknown-linux-gnu/release"
@@ -434,7 +449,7 @@ main "$@"
         (release.parent.parent / "current").symlink_to("releases/old")
         states = self.write(board_root / "states.json", json.dumps({"robotd": True, "mediad": True, "padd": True, "configd": True}))
         self.env["SERVICE_STATES"] = str(states)
-        self.fake("ssh", """
+        self.fake("ssh", self.push_connection_stub + """
 cmd = sys.argv[-1]
 root = pathlib.Path(os.environ['BOARD_ROOT'])
 if 'sha256sum robotd mediad padd' in cmd and os.environ.get('CORRUPT_BINARY'):
@@ -448,9 +463,20 @@ sys.exit(subprocess.run(['sh', '-c', 'PUSH_SHELL_PID=$$; export PUSH_SHELL_PID; 
 """)
         self.fake("scp", """
 target = pathlib.Path(os.environ['REMOTE']) / sys.argv[-1].rsplit(':', 1)[1]
-for source in sys.argv[1:-1]: shutil.copy(source, target)
+args = sys.argv[1:-1]
+while args and args[0] == '-o':
+    args = args[2:]
+for source in args: shutil.copy(source, target)
 """)
-        self.fake("sudo", "if sys.argv[1] != '-v': sys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+        self.fake("sudo", """
+args = sys.argv[1:]
+if 'PUSH_PASSWORD' in os.environ:
+    assert args[:3] == ['-S', '-p', '']
+    if sys.stdin.readline() != os.environ.get('SUDO_PASSWORD', os.environ['PUSH_PASSWORD']) + '\\n':
+        sys.exit('sudo: authentication failed')
+    args = args[3:]
+if args != ['-v']: sys.exit(subprocess.run(args).returncode)
+""")
         self.fake("lsattr", """
 assert sys.argv[1] == '-d'
 path = pathlib.Path(sys.argv[2])
@@ -550,6 +576,29 @@ path.write_text(json.dumps(states))
         self.assertEqual(json.loads(states.read_text()), {"robotd": True, "mediad": False, "padd": False, "configd": True})
         for name in ("mediad", "padd"):
             self.assertEqual((release / "bin" / name).read_text(), f"new {name}")
+
+    def test_push_reuses_login_password_and_connection(self):
+        script, _, release, _ = self.push_fixture()
+        password = self.env["PUSH_PASSWORD"] = " test ' \\ $ password "
+        self.env["SUDO_PASSWORD"] = "different"
+        result = self.run_script(script, "radxa@board", success=False)
+        self.assertIn("sudo: authentication failed", result.stderr)
+        self.assertEqual((release / "bin/robotd").read_text(), "old robotd")
+        self.assertFalse(any(call[0] == "chattr" for call in self.calls()))
+
+        del self.env["SUDO_PASSWORD"]
+        self.log.unlink()
+        result = self.run_script(script, "radxa@board")
+        calls = [call for call in self.calls() if call[0] in ("ssh", "scp")]
+        control = calls[0][calls[0].index("-S") + 1]
+        self.assertIn("-fNM", calls[0])
+        self.assertIn("-O", calls[-1])
+        self.assertIn("exit", calls[-1])
+        self.assertFalse(Path(control).parent.exists())
+        self.assertTrue(all(f"ControlPath={control}" in call and "BatchMode=yes" in call for call in calls[1:-1]))
+        self.assertEqual(sum("-T" in call for call in calls), 1)
+        self.assertNotIn(password, result.stdout + result.stderr + self.log.read_text())
+        self.assertEqual((release / "bin/robotd").read_text(), "new robotd")
 
     def test_push_missing_binary_stops_before_ssh(self):
         script, binaries, _, _ = self.push_fixture()
@@ -948,7 +997,7 @@ archive.with_suffix(".gz.sha256").write_text(hashlib.sha256(archive.read_bytes()
         self.write(app / ".venv/bin/python", "existing environment")
         for name in ("directions.json", "poses/custom.json", "calib/local.json", "data/record.wav"):
             self.write(app / name, "board data")
-        self.fake("ssh", "env=dict(os.environ, HOME=os.environ['REMOTE'])\n"
+        self.fake("ssh", self.push_connection_stub + "env=dict(os.environ, HOME=os.environ['REMOTE'])\n"
                   "sys.exit(subprocess.run(['bash', '-c', sys.argv[-1]], env=env).returncode)\n")
         self.fake("scp", """
 separator = ']:' if ']:' in sys.argv[-1] else ':'
@@ -1005,6 +1054,39 @@ else: sys.exit('unexpected systemctl call')
                 self.assertTrue(all(call[-1] == "servo-web.service"
                                     for call in self.calls() if call[0] == "systemctl" and call[1] != "show"))
         self.assertIn("install /dev/ttyS4 --install-only", Path(str(self.log) + ".steps").read_text())
+
+    def test_push_servo_web_reuses_password_for_installer_and_service(self):
+        _, app = self.web_fixture()
+        script = self.write(self.root / "xh_push.sh", (ROOT / "xh_push.sh").read_text())
+        password = self.env["PUSH_PASSWORD"] = " test ' \\ $ password "
+        (self.remote / "active").touch()
+        self.write(self.root / "tools/servo-web/deploy-board.sh", """#!/bin/bash
+set -eu
+test "$1" = /dev/ttyS4
+test "$2" = --install-only
+sudo tee "$REMOTE/servo-web-test-unit" <<'EOF'
+[Service]
+EOF
+""")
+        self.fake("sudo", """
+args = sys.argv[1:]
+ticket = pathlib.Path(os.environ['REMOTE']) / ('sudo-' + str(os.getppid()))
+if args == ['-S', '-p', '', '-v']:
+    assert sys.stdin.readline() == os.environ['PUSH_PASSWORD'] + '\\n'
+    ticket.touch()
+else:
+    assert args[0] == '-n'
+    if not ticket.exists(): sys.exit(1)
+    if args[1:] != ['-v']: sys.exit(subprocess.run(args[1:]).returncode)
+""")
+        result = self.run_script(script, "--servo-web", "--install", "radxa@board")
+        self.assertEqual((app / "server.py").read_text(), "updated server")
+        self.assertEqual((self.remote / "servo-web-test-unit").read_text(), "[Service]\n")
+        self.assertTrue((self.remote / "active").exists())
+        calls = [call for call in self.calls() if call[0] in ("ssh", "scp")]
+        control = calls[0][calls[0].index("-S") + 1]
+        self.assertTrue(all(f"ControlPath={control}" in call for call in calls[1:-1]))
+        self.assertNotIn(password, result.stdout + result.stderr + self.log.read_text())
 
     def test_web_bad_checksum_does_not_stop_or_overwrite(self):
         script, app = self.web_fixture()

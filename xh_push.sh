@@ -21,6 +21,7 @@ while [ "$#" -gt 0 ]; do
                 '--build: incrementally build all four daemons with Cargo offline before uploading.' \
                 '--servo-web: upload only servo-web. Default board: radxa@192.168.2.248.' \
                 '--install: with --servo-web, install or refresh its dependencies and service.' \
+                'Reuses the board login password for sudo when SSH asks for it.' \
                 'Restarts configd, robotd and previously running mediad/padd; stopped clients stay stopped.' \
                 'Temporarily unlocks immutable upload targets and restores their +i protection on exit.' \
                 'Installs configd.service and the mediad audio-library StateDirectory drop-in; reloads systemd.' \
@@ -33,6 +34,52 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+# Keep the password in a pipe until sudo needs it.
+open_connection() {
+    connection=$(mktemp -d /tmp/xh-push.XXXXXXXX)
+    trap close_connection EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkfifo "$connection/password"
+    cat > "$connection/askpass" <<'EOF'
+#!/bin/bash
+set +x
+set -eu
+printf '%s ' "$1" >/dev/tty
+if [[ ${SSH_ASKPASS_PROMPT:-} == confirm ]]; then
+    IFS= read -r answer </dev/tty
+else
+    IFS= read -rs answer </dev/tty
+    printf '\n' >/dev/tty
+    if [[ $1 == *[Pp]assword:* ]]; then
+        printf '%s\n' "$answer" > "${0%/*}/password"
+        : > "${0%/*}/used"
+    fi
+fi
+printf '%s\n' "$answer"
+EOF
+    chmod 700 "$connection/askpass"
+    exec 3<>"$connection/password"
+    SSH_ASKPASS="$connection/askpass" SSH_ASKPASS_REQUIRE=force \
+        command ssh -fNM -S "$connection/ssh" -o ControlPersist=5m -o NumberOfPasswordPrompts=1 \
+        -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 "$board" 3>&-
+}
+
+close_connection() {
+    if [ -S "$connection/ssh" ]; then
+        command ssh -S "$connection/ssh" -O exit "$board" >/dev/null 2>&1 || :
+    fi
+    rm -f -- "$connection/ssh" "$connection/askpass" "$connection/password" "$connection/used"
+    rmdir -- "$connection"
+}
+
+send_login_password() (
+    set +x
+    IFS= read -r login_password <&3
+    printf '%s\n' "$login_password"
+)
+
 if [ "$servo_web" = yes ]; then
     if [ "$build" = yes ]; then
         echo '--servo-web and --build cannot be combined.' >&2
@@ -40,7 +87,14 @@ if [ "$servo_web" = yes ]; then
     fi
     set -- "$board"
     if [ "$install" = yes ]; then set -- --install "$@"; fi
-    exec bash scripts/web.sh "$@"
+    open_connection
+    export XH_PUSH_CONTROL_PATH="$connection/ssh"
+    if [ -f "$connection/used" ]; then
+        send_login_password | XH_PUSH_USE_LOGIN_PASSWORD=yes bash scripts/web.sh "$@" 3>&-
+    else
+        XH_PUSH_USE_LOGIN_PASSWORD=no bash scripts/web.sh "$@" 3>&-
+    fi
+    exit
 fi
 if [ "$install" = yes ]; then
     echo '--install requires --servo-web.' >&2
@@ -75,6 +129,10 @@ configd_unit_sha=${configd_unit_sha%% *}
 keyboard_sha=$(sha256sum scripts/keyboard-control.py)
 keyboard_sha=${keyboard_sha%% *}
 printf '==> source config: %s/deploy/robotd.toml\n' "$PWD"
+open_connection
+ssh() {
+    command ssh -o "ControlPath=$connection/ssh" -o ControlMaster=no -o BatchMode=yes "$@" 3>&-
+}
 echo "==> uploading to $board"
 case "${board#*@}" in
     *:*) destination="${board%${board#*@}}[${board#*@}]" ;;
@@ -82,20 +140,27 @@ case "${board#*@}" in
 esac
 incoming=".cache/xh-push/upload-$(date +%Y%m%d-%H%M%S)-$$"
 ssh "$board" "mkdir -p .cache/xh-push && mkdir '$incoming'"
-scp "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" "$bin_dir/configd" deploy/robotd.toml \
+scp -o "ControlPath=$connection/ssh" -o ControlMaster=no -o BatchMode=yes \
+    "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" "$bin_dir/configd" deploy/robotd.toml \
     configd/systemd/configd.service mediad/systemd/60-duck-audio.conf \
     scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
     scripts/standup-test.py scripts/capture-stand-calibration.py \
-    "$@" "$destination:$incoming/"
+    "$@" "$destination:$incoming/" 3>&-
 
 echo '==> replacing robotd, mediad, padd, configd, ONNX and config'
-ssh -tt -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 "$board" "incoming='$incoming'
+install_remote() {
+    ssh "$1" "$board" "incoming='$incoming' use_login_password=$2
 "'
 set -eu
 incoming="$HOME/$incoming"
 release=$(readlink -e /opt/robot/daemon/current)
 
-echo "==> sudo authentication required to install and restart services"
+if [ "$use_login_password" = yes ]; then
+    set +x
+    IFS= read -r login_password
+    sudo() { printf "%s\n" "$login_password" | command sudo -S -p "" "$@"; }
+fi
+echo "==> authenticating sudo to install and restart services"
 sudo -v
 audio_dropin_dir=/etc/systemd/system/mediad.service.d
 audio_dropin="$audio_dropin_dir/60-duck-audio.conf"
@@ -224,6 +289,13 @@ for daemon in $restart_clients; do
     systemctl is-active --quiet "$daemon"
 done
 '
+}
+if [ -f "$connection/used" ]; then
+    send_login_password | install_remote -T yes
+else
+    install_remote -tt no
+fi
+exec 3>&-
 remote_config_sha=$(ssh "$board" 'sha256sum /etc/robot/robotd.toml')
 [ "${remote_config_sha%% *}" = "$config_sha" ] || {
     echo 'Config verification failed: /etc/robot/robotd.toml differs from local deploy/robotd.toml' >&2
