@@ -737,7 +737,7 @@ impl PolicyParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SafetyParams {
-    /// Latch torque off on a confirmed fall; restart robotd to recover.
+    /// Latch torque off when a confirmed fall has not recovered by the deadline.
     pub fall_protection: bool,
     /// Latch torque off on sustained estimated servo supply overcurrent.
     pub overcurrent_protection: bool,
@@ -751,7 +751,7 @@ pub struct SafetyParams {
     pub fall_gravity_z: f64,
     /// Legacy hold time in milliseconds, used when fall_hold_s is unset.
     pub fall_debounce_ms: u64,
-    /// Time allowed for manual and automatic StandUp, in seconds.
+    /// Seconds from confirmed fall to protection, also used for manual StandUp.
     pub auto_standup_timeout_s: f64,
     /// Intent age past which the velocity is zeroed. Stop, not limp.
     pub deadman_ms: u64,

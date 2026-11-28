@@ -232,7 +232,7 @@ roulade_duration = 5.0
 # nominal_voltage = 7.4
 
 [safety]
-# 行走或坐站起立过程中倒地，先尝试 StandUp，失败才锁定卸力。常规运行按下列设置保护。
+# 确认倒地后启动锁定倒计时。行走或坐站起立中可运行 StandUp。
 fall_protection = true
 overcurrent_protection = false
 overcurrent_cutoff_a = 18.0
@@ -244,7 +244,7 @@ overcurrent_debounce_ticks = 2
 #
 fall_angle_deg = 60.0
 fall_hold_s = 0.20
-# 自动和手动 StandUp 的最长秒数。站稳可提前结束，超时会锁定并卸力。
+# 确认倒地后到锁定卸力的最长等待秒数，也用于手动 StandUp。恢复可提前结束。
 auto_standup_timeout_s = 5.0
 
 # How long the robot goes without a velocity intent before it stops.

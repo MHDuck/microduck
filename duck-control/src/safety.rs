@@ -19,11 +19,12 @@
 //! is the safe state for a biped; losing balance is a different event, and it is not this
 //! layer's to answer.
 //!
-//! During a StandUp attempt, the control loop owns the deadline for automatic torque-off.
+//! Confirming a fall starts a separate recovery deadline. Active StandUp attempts use
+//! that deadline in the control loop, which can also confirm that the robot stood up.
 //! Both `apply` and `set_torque` enforce any remaining latch.
 //! With fall protection disabled, `fallen` remains a report for the optional limp-fall mode.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::io::{ImuIo, IoError, JointTargets, RobotIo, Sensors};
 use crate::model::NUM_JOINTS;
@@ -116,6 +117,7 @@ pub struct Safety<T: RobotIo, U: ImuIo> {
     /// How long gravity has been past the threshold. Reset by any upright sample.
     falling_for: Duration,
     fallen: bool,
+    fall_protection_until: Option<Instant>,
     standup_active: bool,
     overcurrent_ticks: u32,
     protection: Option<Limit>,
@@ -133,6 +135,7 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             config,
             falling_for: Duration::ZERO,
             fallen: false,
+            fall_protection_until: None,
             standup_active: false,
             overcurrent_ticks: 0,
             protection: None,
@@ -173,6 +176,9 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     }
 
     pub fn begin_standup(&mut self) {
+        if self.protection.is_some() {
+            self.fall_protection_until = None;
+        }
         self.protection = None;
         self.protection_torque_off = false;
         self.standup_active = true;
@@ -183,6 +189,9 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         self.standup_active = false;
         self.overcurrent_ticks = 0;
         self.falling_for = Duration::ZERO;
+        if !self.fallen {
+            self.fall_protection_until = None;
+        }
     }
 
     pub fn latch_fall_protection(&mut self) {
@@ -242,6 +251,27 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     pub fn reset_fall_detection(&mut self) {
         self.falling_for = Duration::ZERO;
         self.fallen = false;
+        self.fall_protection_until = None;
+    }
+
+    pub fn fall_protection_deadline(&self) -> Option<Instant> {
+        self.fall_protection_until
+            .filter(|_| self.protection.is_none())
+    }
+
+    /// Check on every control tick, including during gaps in sensor feedback.
+    pub fn update_fall_protection(&mut self, now: Instant, timeout: Duration) -> Option<Instant> {
+        if !self.config.fall_protection || !self.fallen || self.protection.is_some() {
+            return None;
+        }
+        let deadline = *self
+            .fall_protection_until
+            .get_or_insert_with(|| now + timeout);
+        if !self.standup_active && now >= deadline {
+            self.latch_fall_protection();
+            return None;
+        }
+        Some(deadline)
     }
 
     /// Power the joints, so the positions this writes can actually be held.
@@ -301,10 +331,6 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     /// fallen, and one upright sample clears the accumulator. Without the debounce, the
     /// impulse from a firm footfall reads as a fall.
     pub fn observe(&mut self, sensors: &Sensors, dt: Duration) {
-        self.observe_with_recovery(sensors, dt, false);
-    }
-
-    pub fn observe_with_recovery(&mut self, sensors: &Sensors, dt: Duration, allow_recovery: bool) {
         // An orientation filter that has not converged does not get a vote.
         //
         // The SFLP filter needs a few seconds of samples before its quaternion means
@@ -365,16 +391,12 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                     "fall angle recovered; timer reset"
                 );
             }
+            // Briefly crossing the tilt threshold during StandUp does not restart its deadline.
             self.falling_for = Duration::ZERO;
             self.fallen = false;
-        }
-        if self.config.fall_protection
-            && !self.standup_active
-            && !allow_recovery
-            && self.fallen
-            && self.protection.is_none()
-        {
-            self.latch_fall_protection();
+            if !self.standup_active {
+                self.fall_protection_until = None;
+            }
         }
     }
 
@@ -543,13 +565,22 @@ mod tests {
     fn standup_restores_fall_protection_and_preserves_timeout_latch() {
         let mut s = safety();
         s.config.fall_protection = true;
-        s.observe(&on_its_side(), Duration::from_secs(1));
-        assert_eq!(s.protection(), Some(Limit::FallProtection));
+        let now = Instant::now();
+        let timeout = Duration::from_secs(5);
+        s.observe(&on_its_side(), Duration::from_millis(200));
+        assert_eq!(s.update_fall_protection(now, timeout), Some(now + timeout));
+        assert_eq!(s.protection(), None);
         s.begin_standup();
+        s.observe(&upright(), Duration::from_millis(20));
         s.observe(&on_its_side(), Duration::from_secs(1));
         assert_eq!(s.protection(), None);
         s.end_standup();
-        s.observe(&on_its_side(), Duration::from_secs(1));
+        assert_eq!(
+            s.update_fall_protection(now + timeout - Duration::from_millis(1), timeout),
+            Some(now + timeout)
+        );
+        assert_eq!(s.protection(), None);
+        s.update_fall_protection(now + timeout, timeout);
         assert_eq!(s.protection(), Some(Limit::FallProtection));
 
         s.begin_standup();
@@ -558,6 +589,19 @@ mod tests {
         s.end_standup();
         assert_eq!(s.protection(), Some(Limit::FallProtection));
         assert!(s.set_torque(true).is_err());
+    }
+
+    #[test]
+    fn upright_feedback_clears_the_pending_fall_deadline() {
+        let mut s = safety();
+        s.config.fall_protection = true;
+        let now = Instant::now();
+        let timeout = Duration::from_secs(5);
+        s.observe(&on_its_side(), Duration::from_millis(200));
+        assert_eq!(s.update_fall_protection(now, timeout), Some(now + timeout));
+        s.observe(&upright(), Duration::from_millis(20));
+        assert_eq!(s.update_fall_protection(now + timeout, timeout), None);
+        assert_eq!(s.protection(), None);
     }
 
     #[test]

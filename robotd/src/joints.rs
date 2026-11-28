@@ -297,7 +297,7 @@ impl Joints {
             ));
         }
         Self::power_off(&mut s, safety);
-        if s.session.is_some() {
+        if s.session.is_some() && safety.fall_protection_deadline().is_none() {
             for index in 0..NUM_JOINTS {
                 let Some(goal) = s.desired[index] else {
                     continue;

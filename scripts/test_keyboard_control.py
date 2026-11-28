@@ -151,6 +151,8 @@ class KeyboardControlTests(unittest.TestCase):
         messages = [entry[0] for entry in list(diagnostics.messages.queue)]
         self.assertTrue(any("倾角超过 60.0° 开始计时" in entry for entry in messages))
         fall = diagnostics._state[0]["safety"]["fall"]
+        fall.update(recovery_active=False, recovery_remaining_s=4.98)
+        self.assertIn("锁定倒计时 4.98s", diagnostics.state_status())
         fall.update(recovery_active=True, recovery_remaining_s=7.48)
         self.assertIn("起身剩余 7.48s", diagnostics.state_status())
 

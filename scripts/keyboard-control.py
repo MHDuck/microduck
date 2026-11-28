@@ -438,8 +438,9 @@ class RobotdDiagnostics:
                        f" 计时 {fall['elapsed_ms']}/{fall['debounce_ms']} ms")
             if fall.get("recovery_active"):
                 result += " 起身中"
-                if (remaining := fall.get("recovery_remaining_s")) is not None:
-                    result += f" 起身剩余 {remaining:.2f}s"
+            if (remaining := fall.get("recovery_remaining_s")) is not None:
+                countdown = "起身剩余" if fall.get("recovery_active") else "锁定倒计时"
+                result += f" {countdown} {remaining:.2f}s"
         else:
             result += " 锁定/计时未知(旧robotd)"
         limits = state.get("move", {}).get("limited_by", [])

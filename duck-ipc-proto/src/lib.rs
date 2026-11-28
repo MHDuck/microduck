@@ -2893,7 +2893,7 @@ pub struct FallStatus {
     pub debounce_ms: u64,
     pub elapsed_ms: u64,
     pub recovery_active: bool,
-    /// Time remaining in the active StandUp recovery.
+    /// Time remaining before fall protection can lock, with or without StandUp running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_remaining_s: Option<f64>,
     #[serde(default)]
