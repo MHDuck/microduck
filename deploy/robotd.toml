@@ -158,7 +158,7 @@ roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_v2.25.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
 ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
-kick_left = "none"
+kick_left = "/opt/robot/daemon/current/policies/kick_left_kissqy.onnx"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
 roulade = "/opt/robot/daemon/current/policies/roulade_v3.22.onnx"
 # Policy files. Unset means the mode's default inside the release directory, so an ordinary
