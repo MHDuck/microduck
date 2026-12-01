@@ -33,6 +33,11 @@ def frame(count, roll=4, pitch=-7, yaw=0, mounting=None, **overrides):
     return value
 
 
+def acceleration_frame(count, accel=(0, 0, 1.114), **overrides):
+    fields = {"accel_g": accel, "accel_age_ms": 10, "gyro_age_ms": 5, "accel_sample_count": count}
+    return frame(1, **{**fields, **overrides})
+
+
 class CalibrationTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -180,6 +185,115 @@ class CalibrationTests(unittest.TestCase):
             finally:
                 calibration._LOCK.release()
         self.assert_unchanged()
+
+    def test_acceleration_http_records_only_its_new_samples_and_preserves_tilt(self):
+        self.service.get_status.side_effect = lambda: acceleration_frame(
+            1 + int(self.now * 25), quaternion_xyzw=[0, 0, 0, 0])
+        with patch.object(server, "IMU_SERVICE", self.service):
+            response = TestClient(server.app).post("/api/imu/calibration", json={"kind": "acceleration"})
+        self.assertEqual(response.status_code, 200, response.text)
+        value = response.json()["calibration"]
+        record = value.pop("acceleration")
+        self.assertEqual(value, self.old)
+        self.assertAlmostEqual(record["mean_g"], 1.114)
+        self.assertAlmostEqual(record["excess_g"], 0.114)
+        self.assertGreaterEqual(record["samples"], 20)
+        self.assertLess(record["samples"], self.service.get_status.call_count - 1)
+        self.assertEqual(calibration.read_calibration()["acceleration"], record)
+        self.service.get_status.side_effect = lambda: frame(int(self.now * 50))
+        self.assertEqual(calibration.calibrate(self.service)["acceleration"], record)
+
+    def test_acceleration_first_creates_legacy_identity_without_tilt(self):
+        self.path.unlink()
+        self.service.get_status.side_effect = lambda: acceleration_frame(
+            1 + int(self.now * 50), (0, 0, 0.95))
+        value = calibration.calibrate(self.service, "acceleration")
+        self.assertFalse(value["tilt_recorded"])
+        self.assertEqual((value["roll_rad"], value["pitch_rad"]), (0, 0))
+        self.assertEqual(value["sensor_to_body"], calibration.MOUNTINGS["driver_default"])
+        self.assertAlmostEqual(value["acceleration"]["mean_g"], 0.95)
+        self.assertEqual(value["acceleration"]["excess_g"], 0)
+        self.service.get_status.side_effect = lambda: frame(int(self.now * 50))
+        result = calibration.calibrate(self.service)
+        self.assertTrue(result.get("tilt_recorded", True))
+        self.assertNotEqual(result["roll_rad"], 0)
+        self.assertEqual(result["acceleration"], value["acceleration"])
+
+    def test_acceleration_failures_preserve_previous_file(self):
+        cases = [
+            (lambda: acceleration_frame(1), "不足 20"),
+            (lambda: acceleration_frame(1 + int(self.now * 50), (0.05 if self.now >= 0.1 else 0, 0, 1)), "0.03g"),
+            (lambda: acceleration_frame(1 + int(self.now * 50), (0, 0, 1.26)), "0.8–1.25g"),
+            (lambda: acceleration_frame(1, accel_age_ms=101), "100 ms"),
+            (lambda: acceleration_frame(1, gyro_age_ms=101), "100 ms"),
+            (lambda: acceleration_frame(1, gyro_dps=[0, 3.01, 0]), "3°/s"),
+        ]
+        for sample, message in cases:
+            with self.subTest(message=message):
+                self.now = 0
+                self.service.get_status.side_effect = sample
+                with self.assertRaisesRegex(calibration.CalibrationError, message):
+                    calibration.calibrate(self.service, "acceleration")
+                self.assert_unchanged()
+
+    def test_saved_acceleration_requires_matching_excess_and_provenance(self):
+        record = {"mean_g": 1.114, "excess_g": 0.114, "recorded_at": "2026-12-01", "samples": 20}
+        for bad in ({"mean_g": 1.3}, {"excess_g": 0.1}, {"samples": 19}, {"recorded_at": ""},
+                    {"mean_g": 0.95, "excess_g": -1e-7}, {"mean_g": 1.25, "excess_g": 0.2500001}):
+            self.path.write_text(json.dumps({**self.old, "acceleration": {**record, **bad}}), encoding="utf-8")
+            with self.assertRaises(calibration.CalibrationError):
+                calibration.read_calibration()
+
+    def test_each_button_repairs_unparseable_file(self):
+        self.service.get_status.side_effect = lambda: {
+            **acceleration_frame(1 + int(self.now * 50)), "sample_count": int(self.now * 50),
+        }
+        for body in ({}, {"kind": "acceleration"}):
+            self.path.write_text('{"version":', encoding="utf-8")
+            with patch.object(server, "IMU_SERVICE", self.service):
+                client = TestClient(server.app)
+                invalid = client.get("/api/imu/calibration").json()
+                self.assertIn("无法解析", invalid["error"])
+                self.assertIsNone(invalid["calibration"])
+                response = client.post("/api/imu/calibration", json=body)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["calibration"], calibration.read_calibration())
+
+    def test_repair_one_record_preserves_the_other_valid_record(self):
+        accel = {"mean_g": 1.114, "excess_g": 0.114, "recorded_at": "2026-12-01", "samples": 20}
+        self.path.write_text(json.dumps({**self.old, "acceleration": accel, "roll_rad": None}), encoding="utf-8")
+        before = calibration.status(self.service)
+        self.assertIn("姿态标定无效", before["error"])
+        self.assertEqual(before["calibration"], {"tilt_recorded": False, "acceleration": accel})
+        self.assertEqual(calibration.calibrate(self.service)["acceleration"], accel)
+
+        self.path.write_text(json.dumps({**self.old, "acceleration": {**accel, "excess_g": 0.1}}), encoding="utf-8")
+        before = calibration.status(self.service)
+        self.assertIn("加速度标定无效", before["error"])
+        self.assertEqual(before["calibration"], self.old)
+        self.service.get_status.side_effect = lambda: acceleration_frame(1 + int(self.now * 50))
+        updated = calibration.calibrate(self.service, "acceleration")
+        self.assertAlmostEqual(updated.pop("acceleration")["excess_g"], 0.114)
+        self.assertEqual(updated, self.old)
+
+    def test_board_reports_live_uncompensated_tilt_and_independent_accel_age(self):
+        raw = frame(3, roll=42, pitch=-12, gyro_dps=[0, 50, 0])
+        self.service._publish("bno085", **raw, updated=9.98, accel_updated=9.93, gyro_updated=9.99)
+        with patch("board_sensors.time.monotonic", return_value=10.0):
+            sensors = self.service.get_board_status()
+        self.assertEqual(sensors["bno085"]["accel_age_ms"], 70)
+        self.assertEqual(sensors["bno085"]["gyro_age_ms"], 10)
+        self.assertNotIn("accel_updated", sensors["bno085"])
+        media = Mock()
+        media.get_status.return_value = {}
+        with patch.multiple(server, IMU_SERVICE=self.service, BOARD_MEDIA=media), \
+                patch.object(self.service, "get_board_status", return_value=sensors):
+            client = TestClient(server.app)
+            tilt = client.get("/api/board").json()["sensors"]["bno085"]["tilt"]
+            self.assertAlmostEqual(tilt["roll_rad"], math.radians(42))
+            self.assertAlmostEqual(tilt["pitch_rad"], math.radians(-12))
+            sensors["bno085"]["age_ms"] = 101
+            self.assertIsNone(client.get("/api/board").json()["sensors"]["bno085"]["tilt"])
 
     def test_status_accepts_equivalent_mounting_and_rerecords_changed_mounting(self):
         opposite = {**self.old, "sensor_to_body": [-v for v in self.old["sensor_to_body"]]}

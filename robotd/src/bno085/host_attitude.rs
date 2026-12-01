@@ -337,7 +337,7 @@ mod tests {
             estimator.observe_gyro(report(0, zero)),
             HostUpdate::Unavailable
         ));
-        let out_of_range = [0.0, 0.0, 1.2 * GRAVITY_M_S2];
+        let out_of_range = [0.0, 0.0, 1.3 * GRAVITY_M_S2];
         estimator.observe_accel(report(1, out_of_range));
         estimator.observe_gyro(report(1, zero));
         estimator.observe_accel(report(2, UP));

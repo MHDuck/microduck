@@ -409,8 +409,11 @@ async def board_script(request):
 
 async def board_status(request):
     enabled = BOARD_MEDIA is not None and imu_backend(IMU_SERVICE) == "bno085"
+    sensors = IMU_SERVICE.get_board_status() if enabled else {}
+    if "bno085" in sensors:
+        sensors["bno085"]["tilt"] = imu_calibration.live_tilt(IMU_SERVICE, sensors["bno085"])
     return JSONResponse({"enabled": enabled,
-                         "sensors": IMU_SERVICE.get_board_status() if enabled else {},
+                         "sensors": sensors,
                          "media": BOARD_MEDIA.get_status() if enabled else {}},
                         headers={"Cache-Control": "no-store"})
 
@@ -446,12 +449,12 @@ async def imu_calibration_api(request):
         return JSONResponse({"error": "仅接受同源网页操作"}, status_code=403, headers=headers)
     try:
         body = await request.json()
-        if not isinstance(body, dict) or body:
-            raise ValueError("请发送空 JSON 对象；标定角度只能来自实机采样")
+        if body != {} and body != {"kind": "acceleration"}:
+            raise ValueError('请发送 {} 或 {"kind":"acceleration"}。标定数据来自实机采样')
     except (ValueError, TypeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400, headers=headers)
     try:
-        value = await asyncio.to_thread(imu_calibration.calibrate, IMU_SERVICE)
+        value = await asyncio.to_thread(imu_calibration.calibrate, IMU_SERVICE, body.get("kind", "tilt"))
     except imu_calibration.CalibrationError as exc:
         result = imu_calibration.status(IMU_SERVICE)
         result["error"] = str(exc)

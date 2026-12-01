@@ -8,21 +8,41 @@
   });
   const names = {live:'实时', starting:'初始化', stale:'数据停滞', error:'失败', ok:'完成', busy:'进行中', idle:'未测试'};
   let enabled = false, busy = false, sending = false;
-  let calibrationLoaded = false, calibrationSupported = false, calibrationLive = false, calibrationBusy = false;
+  let calibrationLoaded = false, calibrationSupported = false, calibrationLive = false, accelerationLive = false;
+  let calibrationBusy = null;
   const calibrationButton = el('imuRecordOffset');
-  function setCalibrationButton() {
-    calibrationButton.disabled = !enabled || !calibrationSupported || !calibrationLive || calibrationBusy;
-    calibrationButton.textContent = calibrationBusy ? '正在记录，请保持站稳…' : '记录偏移';
+  const accelerationButton = el('imuCalibrateThreshold');
+  const angle = value => (value * 180 / Math.PI).toFixed(2);
+  const freshAge = age => Number.isFinite(age) && age >= 0 && age <= 100;
+  function tiltText(tilt) {
+    if (!Number.isFinite(tilt?.pitch_rad) || !Number.isFinite(tilt?.roll_rad)) return null;
+    return `俯仰 ${angle(tilt.pitch_rad)}° · 横滚 ${angle(tilt.roll_rad)}°`;
+  }
+  function updateCalibrationLive(bno) {
+    calibrationLive = bno?.status === 'live' && freshAge(bno.age_ms);
+    accelerationLive = calibrationLive && freshAge(bno.accel_age_ms);
+    const tilt = calibrationLive ? tiltText(bno.tilt) : null;
+    el('imuLiveTilt').textContent = '实时机身姿态 · ' + (tilt ?? '俯仰 —° · 横滚 —°');
+    setCalibrationButtons();
+  }
+  function setCalibrationButtons() {
+    const available = enabled && calibrationSupported && calibrationBusy === null;
+    calibrationButton.disabled = !available || !calibrationLive;
+    accelerationButton.disabled = !available || !accelerationLive;
+    calibrationButton.textContent = calibrationBusy === 'tilt' ? '正在记录，请保持站稳…' : '记录偏移';
   }
   function showCalibration(data) {
     calibrationSupported = data.supported === true;
     el('imuCalibration').hidden = false;
     const saved = data.calibration;
-    const angle = value => (value * 180 / Math.PI).toFixed(2);
-    el('imuCalibrationSaved').textContent = saved ?
-      `已记录：俯仰 ${angle(saved.pitch_rad)}° · 横滚 ${angle(saved.roll_rad)}°` : '尚未记录安装偏移';
+    const tilt = saved?.tilt_recorded === false ? null : tiltText(saved);
+    el('imuCalibrationSaved').textContent = tilt ? `已记录安装偏移 · ${tilt}` : '尚未记录安装偏移';
+    const acceleration = saved?.acceleration;
+    el('imuAccelerationSaved').textContent = acceleration ?
+      `已记录加速度阈值 · 静止平均 ${acceleration.mean_g.toFixed(3)} g · 余量 ${acceleration.excess_g.toFixed(3)} g` :
+      '尚未记录加速度阈值';
     if (data.error) el('imuCalibrationResult').textContent = data.error;
-    setCalibrationButton();
+    setCalibrationButtons();
   }
   async function loadCalibration() {
     calibrationLoaded = true;
@@ -34,6 +54,7 @@
     } catch (error) {
       el('imuCalibration').hidden = false;
       el('imuCalibrationSaved').textContent = '安装校准读取失败';
+      el('imuAccelerationSaved').textContent = '加速度阈值校准读取失败';
       el('imuCalibrationResult').textContent = error.message;
     }
   }
@@ -48,13 +69,12 @@
   function render(data) {
     enabled = data.enabled === true;
     el('boardPanel').hidden = !enabled;
-    if (!enabled) { calibrationLive = false; setCalibrationButton(); return; }
+    if (!enabled) { updateCalibrationLive(null); return; }
     el('boardConnection').textContent = '已连接';
     el('boardConnection').style.color = 'var(--acc)';
     const {bno085:bno, lsm6dsv16x:lsm, vl53l5cx:tof} = data.sensors;
-    calibrationLive = bno.status === 'live' && Number.isFinite(bno.age_ms) && bno.age_ms <= 100;
+    updateCalibrationLive(bno);
     if (!calibrationLoaded) loadCalibration();
-    setCalibrationButton();
     badge('bnoStatus', bno.status); el('bnoMessage').textContent = bno.message;
     badge('lsmStatus', lsm.status); el('lsmMessage').textContent = lsm.message;
     el('lsmGyro').textContent = '角速度 XYZ：' + (lsm.status === 'live' && lsm.gyro_dps ?
@@ -93,7 +113,7 @@
       render(await response.json());
     } catch (error) {
       enabled = false; setButtons();
-      calibrationLive = false; setCalibrationButton();
+      updateCalibrationLive(null);
       el('boardConnection').textContent = '连接中断：' + error.message;
       el('boardConnection').style.color = 'var(--bad)';
       ['bnoStatus','lsmStatus','tofStatus'].forEach(id => badge(id, 'stale'));
@@ -121,20 +141,25 @@
       el(group + 'Message').textContent = error.message;
     } finally { sending = false; setButtons(); }
   }));
-  calibrationButton.addEventListener('click', async () => {
-    if (calibrationButton.disabled) return;
-    calibrationBusy = true; setCalibrationButton();
-    el('imuCalibrationResult').textContent = '正在检查连续的新鲜、静止 IMU 数据，请保持站稳。';
+  async function recordCalibration(kind, button) {
+    if (button.disabled) return;
+    const threshold = kind === 'acceleration';
+    calibrationBusy = kind; setCalibrationButtons();
+    el('imuCalibrationResult').textContent = threshold ?
+      '正在采集静止加速度，请支撑稳机身并保持静止。' : '正在检查连续的新鲜、静止 IMU 数据，请保持站稳。';
     try {
       const response = await fetch('/api/imu/calibration', {method:'POST', headers:{'Content-Type':'application/json'},
-        body:'{}', signal:AbortSignal.timeout(10000)});
+        body:JSON.stringify(threshold ? {kind} : {}), signal:AbortSignal.timeout(10000)});
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       showCalibration(data);
-      el('imuCalibrationResult').textContent = '偏移已保存；下次启动机器人控制时自动生效。';
+      el('imuCalibrationResult').textContent = threshold ?
+        '加速度阈值校准已保存，下次启动机器人控制时自动生效。' : '偏移已保存，下次启动机器人控制时自动生效。';
     } catch (error) {
-      el('imuCalibrationResult').textContent = '记录失败：' + error.message;
-    } finally { calibrationBusy = false; setCalibrationButton(); }
-  });
+      el('imuCalibrationResult').textContent = (threshold ? '阈值校准失败：' : '记录失败：') + error.message;
+    } finally { calibrationBusy = null; setCalibrationButtons(); }
+  }
+  calibrationButton.addEventListener('click', () => recordCalibration('tilt', calibrationButton));
+  accelerationButton.addEventListener('click', () => recordCalibration('acceleration', accelerationButton));
   setButtons(); poll();
 })();

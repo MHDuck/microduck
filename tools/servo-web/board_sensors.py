@@ -45,12 +45,16 @@ class BoardSensors:
                 break
 
     def get_board_status(self):
-        now = time.monotonic()
         with self.lock:
             frames = {key: dict(value) for key, value in self.frames.items()}
+        now = time.monotonic()
         for name, frame in frames.items():
             updated = frame.pop("updated", None)
             frame["age_ms"] = None if updated is None else round((now - updated) * 1000)
+            if name == "bno085":
+                for report in ("accel", "gyro"):
+                    stamp = frame.pop(f"{report}_updated", None)
+                    frame[f"{report}_age_ms"] = None if stamp is None else round((now - stamp) * 1000)
             if frame["status"] == "live" and (updated is None or now - updated > (5 if name == "vl53l5cx" else 1.5)):
                 frame.update(status="stale", message="数据已停滞，等待重新连接")
         return frames
@@ -107,7 +111,7 @@ class BoardSensors:
                 struct.pack_into("<I", feature, 5, 20000)
                 send(2, feature)
             values, stamps, seen = {}, {}, {}
-            count = errors = 0
+            count = accel_count = errors = 0
             rate_count, rate_time, hz = 0, time.monotonic(), 0.0
             started = time.monotonic()
             while not self.stopped.is_set():
@@ -142,6 +146,8 @@ class BoardSensors:
                                 key, scale = ("gyro_dps", 180 / math.pi / 512) if report == 2 else ("accel_g", 1 / 256 / 9.80665)
                                 values[key] = [v * scale for v in struct.unpack_from("<hhh", payload, offset + 4)]
                                 stamps[key] = now
+                                if report == 0x01:
+                                    accel_count += 1
                         offset += size
                     if "quat" in stamps and "gyro_dps" in stamps:
                         if now - rate_time >= 1:
@@ -152,6 +158,8 @@ class BoardSensors:
                             fresh["accel_g"] = None
                         self._publish("bno085", status="live", updated=min(stamps["quat"], stamps["gyro_dps"]),
                                       message="I²C3 · 0x4B · Game Rotation Vector；偏航为相对角度",
+                                      accel_updated=stamps.get("accel_g"), gyro_updated=stamps["gyro_dps"],
+                                      accel_sample_count=accel_count,
                                       **fresh, sample_count=count, hz=round(hz, 1), error=errors)
                 if now - min(stamps.get("quat", started), stamps.get("gyro_dps", started)) > 3:
                     raise RuntimeError("BNO085 超过 3 秒没有新的姿态 / 角速度数据")
