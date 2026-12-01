@@ -17,25 +17,26 @@ struct Calibration {
     samples: u64,
 }
 
-pub(super) fn load(path: &Path, nominal: [f64; 4]) -> io::Result<[f64; 4]> {
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(nominal),
+pub(super) fn load(path: &Path, nominal: [f64; 4]) -> [f64; 4] {
+    match load_calibrated_mount(path, nominal) {
+        Ok(effective) => effective,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => nominal,
         Err(error) => {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("IMU calibration {}: {error}", path.display()),
-            ));
+            tracing::info!(
+                path = %path.display(),
+                kind = ?error.kind(),
+                "BNO085 tilt calibration ignored, using zero offset"
+            );
+            nominal
         }
-    };
-    let invalid = |detail: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("IMU calibration {}: {detail}", path.display()),
-        )
-    };
-    let calibration: Calibration =
-        serde_json::from_slice(&data).map_err(|error| invalid(&error.to_string()))?;
+    }
+}
+
+fn load_calibrated_mount(path: &Path, nominal: [f64; 4]) -> io::Result<[f64; 4]> {
+    let data = std::fs::read(path)?;
+    let invalid = |detail| io::Error::new(io::ErrorKind::InvalidData, detail);
+    let calibration: Calibration = serde_json::from_slice(&data)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if calibration.version != 1 || calibration.driver != "bno085" {
         return Err(invalid("expected version 1 and driver bno085"));
     }
@@ -116,19 +117,22 @@ mod tests {
     fn absent_file_and_zero_reference_preserve_nominal_mounting() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("offset.json");
-        assert_eq!(load(&path, NOMINAL).unwrap(), NOMINAL);
+        assert_eq!(load(&path, NOMINAL), NOMINAL);
         std::fs::write(&path, record().to_string()).unwrap();
-        assert_eq!(load(&path, NOMINAL).unwrap(), NOMINAL);
+        assert_eq!(load(&path, NOMINAL), NOMINAL);
         let mut value = record();
         value["sensor_to_body"] = json!(NOMINAL.map(|v| -v));
         std::fs::write(&path, value.to_string()).unwrap();
-        assert_eq!(load(&path, NOMINAL).unwrap(), NOMINAL);
+        assert_eq!(load(&path, NOMINAL), NOMINAL);
     }
 
     #[test]
-    fn invalid_or_incompatible_reference_is_an_error() {
+    fn invalid_or_incompatible_reference_preserves_nominal_mounting() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("offset.json");
+        let mut nonzero = record();
+        nonzero["roll_rad"] = json!(0.1);
+        nonzero["pitch_rad"] = json!(0.2);
         for (field, value) in [
             ("version", json!(2)),
             ("driver", json!("lsm6dsv16x")),
@@ -143,24 +147,21 @@ mod tests {
             ("recorded_at", json!("")),
             ("recorded_at", serde_json::Value::Null),
         ] {
-            let mut record = record();
+            let mut record = nonzero.clone();
             record[field] = value;
             std::fs::write(&path, record.to_string()).unwrap();
-            let error = load(&path, NOMINAL).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{field}");
-            assert!(error.to_string().contains("offset.json"));
+            assert_eq!(load(&path, NOMINAL), NOMINAL, "{field}");
         }
         for field in ["samples", "recorded_at"] {
-            let mut record = record();
+            let mut record = nonzero.clone();
             record.as_object_mut().unwrap().remove(field);
             std::fs::write(&path, record.to_string()).unwrap();
-            assert_eq!(
-                load(&path, NOMINAL).unwrap_err().kind(),
-                io::ErrorKind::InvalidData,
-                "missing {field}"
-            );
+            assert_eq!(load(&path, NOMINAL), NOMINAL, "missing {field}");
         }
         for data in [
+            String::new(),
+            " \r\n".to_owned(),
+            "{\"version\":1,".to_owned(),
             "not json".to_owned(),
             record()
                 .to_string()
@@ -172,17 +173,14 @@ mod tests {
                 .to_string()
                 .replace("\"sensor_to_body\":[", "\"sensor_to_body\":[NaN,"),
         ] {
-            std::fs::write(&path, data).unwrap();
-            assert_eq!(
-                load(&path, NOMINAL).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
+            std::fs::write(&path, &data).unwrap();
+            assert_eq!(load(&path, NOMINAL), NOMINAL, "{data:?}");
         }
     }
 
     #[test]
-    fn unreadable_reference_is_not_treated_as_absent() {
+    fn unreadable_reference_preserves_nominal_mounting() {
         let directory = tempfile::tempdir().unwrap();
-        assert!(load(directory.path(), NOMINAL).is_err());
+        assert_eq!(load(directory.path(), NOMINAL), NOMINAL);
     }
 }

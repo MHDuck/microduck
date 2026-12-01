@@ -153,12 +153,12 @@ enabled = true
 
 gain = 5
 mode = "walk"
-walk = "/opt/robot/daemon/current/policies/walk_v2.11.onnx"
+walk = "/opt/robot/daemon/current/policies/walk_v2.14.onnx"
 roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
-stand = "/opt/robot/daemon/current/policies/standup_v2.25.onnx"
+stand = "/opt/robot/daemon/current/policies/standup_v3.4.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
 ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
-kick_left = "/opt/robot/daemon/current/policies/kick_left_kissqy.onnx"
+kick_left = "/opt/robot/daemon/current/policies/kick_left_net.onnx"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.1.onnx"
 roulade = "/opt/robot/daemon/current/policies/roulade_v3.22.onnx"
 # Policy files. Unset means the mode's default inside the release directory, so an ordinary
@@ -232,7 +232,7 @@ roulade_duration = 5.0
 # nominal_voltage = 7.4
 
 [safety]
-# 确认倒地后启动锁定倒计时。行走或坐站起立中可运行 StandUp。
+# 行走或坐站起立过程中倒地，先尝试 StandUp，失败才锁定卸力。常规运行按下列设置保护。
 fall_protection = true
 overcurrent_protection = false
 overcurrent_cutoff_a = 18.0
@@ -244,7 +244,7 @@ overcurrent_debounce_ticks = 2
 #
 fall_angle_deg = 60.0
 fall_hold_s = 0.20
-# 确认倒地后到锁定卸力的最长等待秒数，也用于手动 StandUp。恢复可提前结束。
+# 自动和手动 StandUp 的最长秒数。站稳可提前结束，超时会锁定并卸力。
 auto_standup_timeout_s = 5.0
 
 # How long the robot goes without a velocity intent before it stops.

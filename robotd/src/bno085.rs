@@ -42,7 +42,7 @@ impl Bno085 {
         let [w, x, y, z] = crate::imu_calibration::load(
             std::path::Path::new(crate::imu_calibration::PATH),
             nominal,
-        )?;
+        );
         let mount = [w, -x, -y, -z];
         if !matches!(cfg.address, 0x4a | 0x4b) {
             return Err(io::Error::new(
@@ -458,7 +458,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let [w, x, y, z] = crate::imu_calibration::load(&path, nominal).unwrap();
+        let [w, x, y, z] = crate::imu_calibration::load(&path, nominal);
         let (sr, cr) = (roll / 2.0).sin_cos();
         let (sp, cp) = (pitch / 2.0).sin_cos();
         let (sy, cy) = (yaw / 2.0).sin_cos();
