@@ -25,7 +25,9 @@ public static class FakeSsh {
             var encoded = Regex.Match(String.Join(" ", args), @"echo ([A-Za-z0-9+/=]+) \| base64 -d");
             Check(encoded.Success, "Missing helper command encoding");
             var command = Encoding.UTF8.GetString(Convert.FromBase64String(encoded.Groups[1].Value));
-            Check(command.Contains("python3 -I \"$upload_dir/Install-Board.py\""), "Installer must be transferred as a file");
+            bool quick = Environment.GetEnvironmentVariable("XH_TEST_QUICK") == "1";
+            var install = "python3 -I \"$upload_dir/Install-Board.py\" \"$upload_dir\"" + (quick ? " --quick" : "");
+            Check(command.Contains(install + "\n"), "Incorrect installer file or arguments");
             Check(!command.Contains("__INSTALLER__") && !command.Contains("-I -c"), "Inline installer remains");
             var receives = Regex.Matches(command, @"(?m)^receive ([A-Za-z0-9+/=]+) ([0-9]+)\r?$");
             Check(receives.Count > 1, "Missing payload receive commands");
@@ -59,13 +61,19 @@ public static class FakeSsh {
                 }
                 Check(input.ReadByte() == -1, "Unexpected trailing payload bytes");
             }
-            foreach (var folder in new[] { "bin", "deploy", "models", "policies", "speech", "vision_follow", "tools", "scripts", "systemd", "docs" }) {
-                var directory = Path.Combine(root, folder);
-                if (!Directory.Exists(directory)) continue;
-                foreach (var path in Directory.GetFiles(directory, "*", SearchOption.AllDirectories)) {
-                    if (Regex.IsMatch(path, @"[\\/](__pycache__|\.venv)[\\/]")) continue;
-                    var name = path.Substring(root.Length + 1).Replace('\\', '/');
-                    Check(uploaded.Contains(name), "Existing payload was skipped: " + name);
+            if (quick) {
+                Check(uploaded.SetEquals(new[] { "Install-Board.py", "bin/robotd", "bin/mediad",
+                    "deploy/robotd.toml", "policies/first.onnx", "policies/second model.onnx" }),
+                    "Quick payload did not match the required files: " + String.Join(", ", uploaded));
+            } else {
+                foreach (var folder in new[] { "bin", "deploy", "models", "policies", "speech", "vision_follow", "tools", "scripts", "systemd", "docs" }) {
+                    var directory = Path.Combine(root, folder);
+                    if (!Directory.Exists(directory)) continue;
+                    foreach (var path in Directory.GetFiles(directory, "*", SearchOption.AllDirectories)) {
+                        if (Regex.IsMatch(path, @"[\\/](__pycache__|\.venv)[\\/]")) continue;
+                        var name = path.Substring(root.Length + 1).Replace('\\', '/');
+                        Check(uploaded.Contains(name), "Existing payload was skipped: " + name);
+                    }
                 }
             }
             Console.WriteLine("FAKE_SSH_PASS: {0} payload files, command line {1} characters", receives.Count, Environment.CommandLine.Length);
@@ -107,7 +115,8 @@ function Read-Host {
 }
 $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
 $launch = [scriptblock]::Create($source.Replace('$PSScriptRoot', '$env:XH_TEST_FIXTURE'))
-if ($env:XH_TEST_PROMPT_BOARD -eq '1') { & $launch }
+if ($env:XH_TEST_QUICK -eq '1') { & $launch -Board 'test@invalid.example' -Quick }
+elseif ($env:XH_TEST_PROMPT_BOARD -eq '1') { & $launch }
 else { & $launch -Board 'test@invalid.example' }
 '@
     $runnerPath = Join-Path $scratch 'run.ps1'
@@ -177,6 +186,45 @@ else { & $launch -Board 'test@invalid.example' }
         } elseif ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 2 payload files') { throw $output }
     }
     Write-Output 'BOARD_PROMPT_PASS: custom and default targets received by SSH; invalid option rejected before SSH'
+
+    $quickRoot = Join-Path $scratch ('quick package ' + [char]0x9E2D)
+    foreach ($directory in @('bin', 'deploy', 'models', 'policies/subfolder')) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $quickRoot $directory))
+    }
+    Copy-Item -LiteralPath $helperPath -Destination (Join-Path $quickRoot 'MicroDuck.SshSession.exe')
+    foreach ($relative in @('Install-Board.py', 'bin/robotd', 'bin/mediad', 'bin/configd', 'deploy/robotd.toml',
+        'policies/first.onnx', 'policies/second model.onnx', 'policies/notes.txt',
+        'policies/subfolder/unused.onnx', 'models/unused.onnx')) {
+        [IO.File]::WriteAllText((Join-Path $quickRoot $relative), "fixture $relative")
+    }
+    $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $quickRoot
+    $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = 'test@invalid.example'
+    $start.EnvironmentVariables['XH_TEST_QUICK'] = '1'
+    foreach ($scenario in @('complete', 'missing binary', 'empty config', 'no policies')) {
+        switch ($scenario) {
+            'missing binary' { [IO.File]::Delete((Join-Path $quickRoot 'bin/mediad')) }
+            'empty config' { [IO.File]::WriteAllText((Join-Path $quickRoot 'deploy/robotd.toml'), '') }
+            'no policies' {
+                [IO.File]::WriteAllText((Join-Path $quickRoot 'deploy/robotd.toml'), 'fixture config again')
+                Get-ChildItem -LiteralPath (Join-Path $quickRoot 'policies') -Filter '*.onnx' -File | Remove-Item
+            }
+        }
+        [IO.File]::Delete($sshLog)
+        $process = [Diagnostics.Process]::Start($start)
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Quick package regression test timed out' }
+        $output = $stdout.Result + $stderr.Result
+        if ($scenario -eq 'complete') {
+            if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 6 payload files') { throw $output }
+        } elseif ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) {
+            throw "Quick package ($scenario) was not rejected before SSH: $output"
+        }
+        if ($scenario -eq 'missing binary') {
+            [IO.File]::WriteAllText((Join-Path $quickRoot 'bin/mediad'), 'fixture mediad again')
+        }
+    }
+    Write-Output 'QUICK_PACKAGE_PASS: exact payload in a Chinese/space path; missing binary, empty config and no top-level ONNX rejected before SSH'
 } finally {
     # Only delete the explicitly created temporary test directory, never the supplied package.
     $resolved = [IO.Path]::GetFullPath($scratch)

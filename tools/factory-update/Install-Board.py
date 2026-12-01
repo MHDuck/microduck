@@ -1,3 +1,4 @@
+import argparse
 import fcntl
 import json
 import os
@@ -156,6 +157,19 @@ def payload_files(upload):
     return files
 
 
+def validate_quick_payload(upload, files):
+    names = {source.relative_to(upload) for source in files}
+    required = {Path('bin/robotd'), Path('bin/mediad'), Path('deploy/robotd.toml')}
+    models = {name for name in names if name.parent == Path('policies') and name.suffix.lower() == '.onnx'}
+    if required - names:
+        raise RuntimeError('Missing quick update files: ' + ', '.join(map(str, sorted(required - names))))
+    if not models or names != required | models:
+        raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, robotd.toml and those models.')
+    for source in files:
+        if not source.stat().st_size:
+            raise RuntimeError(f'Empty quick update file: {source.relative_to(upload)}')
+
+
 def servo_targets(upload):
     source_dir = upload / 'tools/servo-web'
     if not source_dir.is_dir() or systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') == 'not-found':
@@ -180,7 +194,7 @@ def servo_targets(upload):
     return targets
 
 
-def apply(upload, updater):
+def apply(upload, updater, *, quick=False):
     global LOG_FILE
     LOG_FILE = None
     if not shutil.which('chattr') or not shutil.which('lsattr'):
@@ -194,6 +208,8 @@ def apply(upload, updater):
         raise RuntimeError('robotd.service uses a custom program or configuration path.')
     upload = upload.resolve(strict=True)
     files = payload_files(upload)
+    if quick:
+        validate_quick_payload(upload, files)
     targets = {}
     for source in files:
         name = source.relative_to(upload)
@@ -217,8 +233,8 @@ def apply(upload, updater):
         if CONFIG.is_symlink():
             raise RuntimeError(f'Unexpected configuration symlink: {CONFIG}')
         targets[CONFIG] = targets[release / 'deploy/robotd.toml']
-    units = list(dict.fromkeys((ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
-                               'tofd.service', *CLIENTS, SERVO_WEB)))
+    units = (ROBOTD, *CLIENTS) if quick else (ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
+                                            'tofd.service', *CLIENTS, SERVO_WEB)
     states = {unit: systemctl('show', '-p', 'ActiveState', '--value', unit) for unit in units}
     services = [unit for unit, state in states.items()
                 if state in ('active', 'activating', 'reloading', 'refreshing')]
@@ -274,7 +290,8 @@ def apply(upload, updater):
             created_speech_link = release / 'speech/.venv'
         if any((upload / 'systemd/sysusers.d').glob('*.conf')):
             subprocess.run(['systemd-sysusers'], check=True)
-        systemctl('daemon-reload')
+        if not quick:
+            systemctl('daemon-reload')
         report(f'[5/7] Restoring immutable protection on {len(previously_immutable)} targets')
         for target in previously_immutable:
             report(f'chattr +i {target}')
@@ -289,7 +306,8 @@ def apply(upload, updater):
             restore_files(targets, saved, previously_immutable, replacing)
             if created_speech_link is not None:
                 created_speech_link.unlink(missing_ok=True)
-            systemctl('daemon-reload')
+            if not quick:
+                systemctl('daemon-reload')
             failures = resume_services(services)
             if failures:
                 raise RuntimeError('\n'.join(failures))
@@ -308,6 +326,10 @@ def interrupted(signum, _frame):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('upload', type=Path)
+    parser.add_argument('--quick', action='store_true')
+    args = parser.parse_args()
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
@@ -319,7 +341,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError('Another update is running.') from error
-        apply(Path(sys.argv[1]), updater)
+        apply(args.upload, updater, quick=args.quick)
 
 
 if __name__ == '__main__':

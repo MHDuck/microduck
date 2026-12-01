@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-param([string]$Board = '')
+param([string]$Board = '', [switch]$Quick)
 $ErrorActionPreference = 'Stop'
 $transcriptStarted = $false
 
@@ -25,15 +25,35 @@ try {
         ([IO.File]::ReadAllText($versionFile) -match '(?m)^version\s*=\s*"([^"]+)"')) { $packageVersion = $Matches[1] }
     $files = @(
         Get-Item -LiteralPath $installer
-        foreach ($name in @('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow', 'tools', 'scripts', 'systemd', 'docs')) {
-            $folder = Join-Path $PSScriptRoot $name
-            if (Test-Path -LiteralPath $folder -PathType Container) {
-                Get-ChildItem -LiteralPath $folder -Recurse -File -Force |
-                    Where-Object { $_.FullName -notmatch '[\\/](__pycache__|\.venv)[\\/]' } | Sort-Object FullName
+        if ($Quick) {
+            Write-Host '精简更新模式'
+            foreach ($name in @('bin/robotd', 'bin/mediad', 'deploy/robotd.toml')) {
+                $path = Join-Path $PSScriptRoot $name
+                if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少精简更新文件 $name。" }
+                Get-Item -LiteralPath $path
+            }
+            $folder = Join-Path $PSScriptRoot 'policies'
+            if (-not (Test-Path -LiteralPath $folder -PathType Container)) { throw '缺少 policies 目录。' }
+            $models = @(Get-ChildItem -LiteralPath $folder -File -Force |
+                Where-Object { $_.Extension -eq '.onnx' } | Sort-Object Name)
+            if ($models.Count -eq 0) { throw 'policies 目录没有 ONNX 文件。' }
+            $models
+        } else {
+            foreach ($name in @('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow', 'tools', 'scripts', 'systemd', 'docs')) {
+                $folder = Join-Path $PSScriptRoot $name
+                if (Test-Path -LiteralPath $folder -PathType Container) {
+                    Get-ChildItem -LiteralPath $folder -Recurse -File -Force |
+                        Where-Object { $_.FullName -notmatch '[\\/](__pycache__|\.venv)[\\/]' } | Sort-Object FullName
+                }
             }
         }
     )
     if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
+    if ($Quick) {
+        foreach ($file in $files) {
+            if ($file.Length -eq 0) { throw "更新文件为空：$($file.FullName)" }
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($Board)) {
         $Board = Read-Host '主板地址（用户名@IP 或主机名，直接回车使用 radxa@192.168.3.182）'
         if ([string]::IsNullOrWhiteSpace($Board)) { $Board = 'radxa@192.168.3.182' }
@@ -75,11 +95,12 @@ if [ "$(head -c 1 | wc -c)" -ne 0 ]; then
     exit 1
 fi
 echo 'Upload complete; installing files and restoring permissions/services'
-printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I "$upload_dir/Install-Board.py" "$upload_dir"
+printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I "$upload_dir/Install-Board.py" "$upload_dir"__INSTALL_ARGS__
 unset update_password
 rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_dir" >&2
 '@
-    $command = $remote.Replace("`r", '').Replace('__RECEIVE__', ($receive -join "`n"))
+    $installArgs = if ($Quick) { ' --quick' } else { '' }
+    $command = $remote.Replace("`r", '').Replace('__INSTALL_ARGS__', $installArgs).Replace('__RECEIVE__', ($receive -join "`n"))
     [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($helper))
     Write-Host "目标 $Board。请输入 SSH 和 sudo 共用的主板密码。"
     $password = Read-Host '主板密码' -AsSecureString

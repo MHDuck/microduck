@@ -29,7 +29,8 @@ class FactoryEntrypointTests(unittest.TestCase):
         template = self.repo / 'tools/factory-update'
         template.mkdir(parents=True)
         for name in ('package.py', 'Install-Board.py', 'Update-MicroDuck.ps1',
-                     'Update-MicroDuck.cmd', 'MicroDuck.SshSession.exe', 'README.txt', 'speech-prepare.py'):
+                     'Update-MicroDuck.cmd', 'Update-MicroDuck-Quick.cmd',
+                     'MicroDuck.SshSession.exe', 'README.txt', 'speech-prepare.py'):
             shutil.copyfile(ROOT / 'tools/factory-update' / name, template / name)
         self.write('Cargo.toml', '[workspace.package]\nversion = "9.8.7"\n')
         self.write('docs/releases/daemon-v9.8.7.md', 'fixture release notes\n')
@@ -38,6 +39,7 @@ class FactoryEntrypointTests(unittest.TestCase):
         self.payload = {
             'version.toml': b'version = "9.8.7"\n',
             'bin/robotd': b'fixture robotd',
+            'bin/mediad': b'fixture mediad',
             'policies/rollerswalk_v1.0.onnx': b'fixture ONNX',
             'deploy/robotd.toml': b'[policy]\nmode = "walk"\n',
             'systemd/robotd.service': b'[Service]\nExecStart=/opt/robot/daemon/current/bin/robotd\n',
@@ -126,8 +128,12 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
                 self.assertEqual((self.output / name).read_bytes(), data)
         self.assertEqual((self.output / 'APK' / self.apk.name).read_bytes(), b'fixture APK')
         self.assertTrue((self.output / 'Update-MicroDuck.cmd').is_file())
+        quick_launcher = 'Update-MicroDuck-Quick.cmd'
+        launcher_bytes = (ROOT / 'tools/factory-update' / quick_launcher).read_bytes()
+        self.assertEqual((self.output / quick_launcher).read_bytes(), launcher_bytes)
         with zipfile.ZipFile(self.archive) as archive:
             self.assertEqual(archive.read('MicroDuck-Factory/policies/rollerswalk_v1.0.onnx'), b'fixture ONNX')
+            self.assertEqual(archive.read(f'MicroDuck-Factory/{quick_launcher}'), launcher_bytes)
 
     def test_explicit_artifact_bypasses_builder_and_sh_reexecutes_bash(self):
         result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk,

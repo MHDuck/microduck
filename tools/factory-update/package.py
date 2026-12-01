@@ -126,7 +126,7 @@ def package(artifact, apk, output, *, replace=False):
         version = tomllib.loads((stage / 'version.toml').read_text(encoding='utf-8'))['version']
         if not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError(f'Expected a stable release version, got {version}')
-        for name in ('Install-Board.py', 'Update-MicroDuck.ps1', 'Update-MicroDuck.cmd',
+        for name in ('Install-Board.py', 'Update-MicroDuck.ps1', 'Update-MicroDuck.cmd', 'Update-MicroDuck-Quick.cmd',
                      'MicroDuck.SshSession.exe', 'README.txt'):
             shutil.copyfile(TEMPLATE / name, stage / name)
         # The factory's replaceable speech ONNX files must also work after installation.

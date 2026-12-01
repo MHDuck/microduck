@@ -151,6 +151,40 @@ class FactoryTests(unittest.TestCase):
         starts = [call.args[-1] for call in self.services.call_args_list if call.args[0] == 'start']
         self.assertEqual(starts, ['configd.service'])
 
+    def test_quick_update_restores_write_protection_and_restarts_only_related_services(self):
+        self.states.update(dict.fromkeys(('robotd.service', 'mediad.service', 'padd.service',
+                                         'configd.service', 'updaterd.service', 'servo-web.service'), 'active'))
+        files = ('bin/robotd', 'bin/mediad', 'deploy/robotd.toml', 'policies/custom.onnx')
+        quick = self.root / 'quick'
+        for name in files:
+            self.write(quick / name, (self.upload / name).read_text())
+        self.write(quick / 'policies/extra.ONNX', 'another model')
+        self.write(self.release / 'bin/configd', 'keep configd')
+        before_locks = set(self.locks)
+
+        with patch.object(installer, 'wait_until_safe_to_stop') as safe_to_stop:
+            installer.apply(quick, {}, quick=True)
+
+        safe_to_stop.assert_called_once_with('/run/robotd.sock')
+        for name in (*files, 'policies/extra.ONNX'):
+            self.assertEqual((self.release / name).read_bytes(), (quick / name).read_bytes())
+        self.assertEqual(self.config.read_bytes(), (quick / 'deploy/robotd.toml').read_bytes())
+        self.assertEqual((self.release / 'bin/configd').read_text(), 'keep configd')
+        self.assertEqual(self.locks, before_locks)
+        calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
+        self.assertEqual(calls, [
+            ('stop', 'padd.service', 'mediad.service'), ('stop', 'robotd.service'),
+            ('start', '--job-mode=ignore-requirements', 'robotd.service'),
+            ('start', '--job-mode=ignore-requirements', 'mediad.service'),
+            ('start', '--job-mode=ignore-requirements', 'padd.service'),
+        ])
+
+    def test_quick_update_rejects_extra_files_before_stopping_services(self):
+        with self.assertRaisesRegex(RuntimeError, 'allows only'):
+            installer.apply(self.upload, {}, quick=True)
+        self.assertTrue(all(call.args[0] == 'show' for call in self.services.call_args_list))
+        self.assertFalse(list(self.backups.iterdir()))
+
     def test_optional_config_unit_sysusers_and_scripts_install_before_service_restart(self):
         self.states.update({'configd.service': 'active', 'mediad.service': 'active'})
         unit = self.unit_dir / 'configd.service'
@@ -258,7 +292,7 @@ class PackageTests(unittest.TestCase):
         }
         receive = '\n'.join(f'receive {base64.b64encode(name.encode()).decode()} {len(data)}'
                             for name, data in files.items())
-        remote = remote.replace('__RECEIVE__', receive)
+        remote = remote.replace('__RECEIVE__', receive).replace('__INSTALL_ARGS__', '')
         # Exercise the real receiver with a harmless installer, without privilege elevation.
         remote = remote.replace("sudo -S -p '' /usr/bin/python3", '/usr/bin/python3')
         self.assertNotIn('sudo ', remote)

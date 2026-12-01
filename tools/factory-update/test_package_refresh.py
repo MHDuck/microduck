@@ -21,7 +21,7 @@ class PackageRefreshTests(unittest.TestCase):
         self.template = self.root / 'template'
         self.template.mkdir()
         for name in ('Install-Board.py', 'Update-MicroDuck.ps1', 'Update-MicroDuck.cmd',
-                     'MicroDuck.SshSession.exe', 'README.txt', 'speech-prepare.py'):
+                     'Update-MicroDuck-Quick.cmd', 'MicroDuck.SshSession.exe', 'README.txt', 'speech-prepare.py'):
             (self.template / name).write_text(name, encoding='utf-8')
         self.artifact = self.root / 'daemon.tar.zst'
         self.artifact.write_text('0.10.6', encoding='utf-8')

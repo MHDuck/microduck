@@ -1,9 +1,13 @@
 MicroDuck Windows 更新工具
 
-在 Windows 双击 Update-MicroDuck.cmd，或运行 Update-MicroDuck.ps1。
+在 Windows 双击 Update-MicroDuck.cmd 更新包内保留的全部业务文件，或双击 Update-MicroDuck-Quick.cmd 精简更新。
 按提示输入主板地址（用户名@IP 或主机名），直接回车使用 radxa@192.168.3.182，无需修改脚本。
 命令行也可通过 -Board 指定地址，例如 .\Update-MicroDuck.ps1 -Board radxa@192.168.3.183。
 仅输入一次主板密码，SSH 和 sudo 共用。需要 Windows PowerShell 5.1、OpenSSH 客户端。
+
+精简更新只发送 bin/robotd、bin/mediad、deploy/robotd.toml 和 policies 目录中的全部 .onnx 文件。
+请保留这三个文件和至少一个 ONNX 文件。工具会恢复更新前正在运行的 robotd、mediad、padd 和 vision-follow。
+也可运行 .\Update-MicroDuck.ps1 -Quick。
 
 使用前请先给新 Duck 写入项目标准系统镜像，并确认主板已能通过 SSH 登录。
 主板应已有标准 MicroDuck 0.10.x 安装、运行依赖和 systemd 服务，且
@@ -16,10 +20,10 @@ MicroDuck Windows 更新工具
 3. 备份要覆盖的文件，临时解除这些文件原有的 +i 写保护。
 4. 将文件写入板端对应位置，显示每个文件的进度和目标路径。
 5. 恢复更新前的 +i 状态，包括 ONNX 和 robotd.toml；原本可写的文件保持可写。
-6. 重载 systemd，恢复更新前运行的服务；原本停止的服务保持停止。
+6. 完整更新会重载 systemd。更新后恢复原本运行的相关服务。
 7. 显示完成或失败结果，并保留日志。
 
-可以删除不需要更新的文件或整个业务目录，只更新包内仍保留的文件。
+使用 Update-MicroDuck.cmd 时，可以删除不需要更新的文件或整个业务目录，只更新包内仍保留的文件。
 包里没有的文件不会从板子删除，也不会要求补齐全部程序、模型或脚本。
 请保留 Update-MicroDuck.ps1、Install-Board.py 和 MicroDuck.SshSession.exe。
 Update-MicroDuck.cmd 是方便双击的入口。APK 如存在，需要在手机单独安装。

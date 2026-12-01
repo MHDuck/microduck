@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use duck_control::imu::ImuData;
 
@@ -27,6 +27,13 @@ pub(super) enum HostUpdate {
     Ready(ImuData, i64),
 }
 
+#[derive(Default)]
+pub(super) struct StartupDiagnostics {
+    pub(super) rejections: BTreeMap<&'static str, u32>,
+    pub(super) longest_quiet_us: i64,
+    pub(super) rejected_accel_m_s2: Option<[f64; 3]>,
+}
+
 pub(super) struct HostAttitude {
     body_to_sensor: [f64; 4],
     accelerometers: VecDeque<VectorReport>,
@@ -35,6 +42,7 @@ pub(super) struct HostAttitude {
     gyro_clock: GyroClock,
     quiet_since: Option<(i64, [f64; 3])>,
     sensor_to_world: Option<[f64; 4]>,
+    startup: StartupDiagnostics,
 }
 
 impl HostAttitude {
@@ -47,6 +55,17 @@ impl HostAttitude {
             gyro_clock: GyroClock::default(),
             quiet_since: None,
             sensor_to_world: None,
+            startup: StartupDiagnostics::default(),
+        }
+    }
+
+    pub(super) fn take_startup_diagnostics(&mut self) -> StartupDiagnostics {
+        std::mem::take(&mut self.startup)
+    }
+
+    fn note_startup_rejection(&mut self, reason: &'static str) {
+        if self.sensor_to_world.is_none() {
+            *self.startup.rejections.entry(reason).or_default() += 1;
         }
     }
 
@@ -60,6 +79,7 @@ impl HostAttitude {
 
     pub(super) fn observe_accel(&mut self, report: VectorReport) {
         if !valid(report) {
+            self.note_startup_rejection("invalid_accelerometer_status");
             self.accelerometers.clear();
             self.quiet_since = None;
             return;
@@ -78,6 +98,7 @@ impl HostAttitude {
 
     pub(super) fn observe_gyro(&mut self, report: VectorReport) -> HostUpdate {
         if !valid(report) {
+            self.note_startup_rejection("invalid_gyroscope_status");
             self.gyro = None;
             self.gyro_clock.clear();
             self.invalidate("invalid gyroscope");
@@ -86,6 +107,7 @@ impl HostAttitude {
         let timing = match self.gyro_clock.observe(report) {
             ClockUpdate::Duplicate => return HostUpdate::Ignore,
             ClockUpdate::Discontinuity(reason) => {
+                self.note_startup_rejection(reason);
                 self.gyro = Some(report);
                 self.invalidate(reason);
                 return HostUpdate::Unavailable;
@@ -98,6 +120,7 @@ impl HostAttitude {
         });
         // Historical samples advance the retained pose but never enter the control cache.
         if !timing.publishable {
+            self.note_startup_rejection("historical_gyroscope");
             self.quiet_since = None;
             if let Some(attitude) = self.sensor_to_world {
                 if let Some(next) = propagate(attitude, rate, timing.integration_interval_us) {
@@ -138,21 +161,30 @@ impl HostAttitude {
                         .last_aligned_us
                         .is_some_and(|last| timing.sample_time_us - last <= MAX_ACCEL_AGE_US)
             });
-        let correction_aligned = !timing.reconstructed
-            && aligned
-                .is_some_and(|a| timing.sample_time_us - a.time_us <= CORRECTION_ACCEL_AGE_US);
         let low_rate = |rate: [f64; 3]| dot(rate, rate) <= CORRECTION_GYRO_RAD_S.powi(2);
 
-        let measured_up = aligned.filter(|_| correction_aligned).and_then(|a| {
-            let magnitude = dot(a.value, a.value).sqrt();
-            (0.9 * GRAVITY_M_S2..=1.1 * GRAVITY_M_S2)
-                .contains(&magnitude)
-                .then(|| a.value.map(|v| v / magnitude))
-        });
+        let measured_up = match aligned {
+            None => Err("accelerometer_not_aligned"),
+            Some(_) if timing.reconstructed => Err("reconstructed_gyroscope_time"),
+            Some(a) if timing.sample_time_us - a.time_us > CORRECTION_ACCEL_AGE_US => {
+                Err("accelerometer_too_old_for_correction")
+            }
+            Some(a) => {
+                let magnitude = dot(a.value, a.value).sqrt();
+                if (0.8 * GRAVITY_M_S2..=1.2 * GRAVITY_M_S2).contains(&magnitude) {
+                    Ok(a.value.map(|v| v / magnitude))
+                } else {
+                    if self.sensor_to_world.is_none() {
+                        self.startup.rejected_accel_m_s2 = Some(a.value);
+                    }
+                    Err("acceleration_outside_gravity_range")
+                }
+            }
+        };
 
         let attitude = if let Some(estimate) = self.sensor_to_world {
             let predicted_up = inverse_rotate(estimate, WORLD_UP);
-            let rate = if let Some(up) = measured_up
+            let rate = if let Ok(up) = measured_up
                 && low_rate(report.value)
                 && previous.is_none_or(|sample| low_rate(sample.value))
                 && dot(up, predicted_up) >= CORRECTION_ATTITUDE_DEG.to_radians().cos()
@@ -189,17 +221,32 @@ impl HostAttitude {
         &mut self,
         sample_time_us: i64,
         rate: [f64; 3],
-        measured_up: Option<[f64; 3]>,
+        measured_up: Result<[f64; 3], &'static str>,
     ) -> Option<[f64; 4]> {
-        let Some(up) = measured_up.filter(|_| dot(rate, rate) <= QUIET_GYRO_RAD_S.powi(2)) else {
-            self.quiet_since = None;
-            return None;
+        let candidate = measured_up.and_then(|up| {
+            (dot(rate, rate) <= QUIET_GYRO_RAD_S.powi(2))
+                .then_some(up)
+                .ok_or("gyroscope_not_quiet")
+        });
+        let up = match candidate {
+            Ok(up) => up,
+            Err(reason) => {
+                self.note_startup_rejection(reason);
+                self.quiet_since = None;
+                return None;
+            }
         };
         let quiet = self.quiet_since.get_or_insert((sample_time_us, up));
-        if dot(quiet.1, up) < QUIET_ATTITUDE_DEG.to_radians().cos() {
+        let direction_changed = dot(quiet.1, up) < QUIET_ATTITUDE_DEG.to_radians().cos();
+        if direction_changed {
             *quiet = (sample_time_us, up);
         }
-        if sample_time_us - quiet.0 < QUIET_TIME_US {
+        let quiet_us = sample_time_us - quiet.0;
+        self.startup.longest_quiet_us = self.startup.longest_quiet_us.max(quiet_us);
+        if direction_changed {
+            self.note_startup_rejection("gravity_direction_changed");
+        }
+        if quiet_us < QUIET_TIME_US {
             return None;
         }
         self.quiet_since = None;
@@ -276,6 +323,46 @@ mod tests {
                 .all(|(a, b)| (a - b).abs() < 1e-9),
             "{actual:?} != {expected:?}"
         );
+    }
+
+    #[test]
+    fn diagnostics_explain_unavailable_startup_and_reset_between_logs() {
+        let mut estimator = HostAttitude::new(IDENTITY);
+        let zero = [0.0; 3];
+        estimator.observe_accel(VectorReport {
+            status: 0,
+            ..report(0, UP)
+        });
+        assert!(matches!(
+            estimator.observe_gyro(report(0, zero)),
+            HostUpdate::Unavailable
+        ));
+        let out_of_range = [0.0, 0.0, 1.2 * GRAVITY_M_S2];
+        estimator.observe_accel(report(1, out_of_range));
+        estimator.observe_gyro(report(1, zero));
+        estimator.observe_accel(report(2, UP));
+        estimator.observe_gyro(report(2, [1.0, 0.0, 0.0]));
+        for index in 3..=5 {
+            estimator.observe_accel(report(index, UP));
+            estimator.observe_gyro(report(index, zero));
+        }
+
+        let startup = estimator.take_startup_diagnostics();
+        assert_eq!(
+            startup.rejections,
+            BTreeMap::from([
+                ("acceleration_outside_gravity_range", 1),
+                ("accelerometer_not_aligned", 1),
+                ("gyroscope_not_quiet", 1),
+                ("invalid_accelerometer_status", 1),
+            ])
+        );
+        assert_eq!(startup.longest_quiet_us, 20_000);
+        assert_eq!(startup.rejected_accel_m_s2, Some(out_of_range));
+        let startup = estimator.take_startup_diagnostics();
+        assert!(startup.rejections.is_empty());
+        assert_eq!(startup.longest_quiet_us, 0);
+        assert_eq!(startup.rejected_accel_m_s2, None);
     }
 
     #[test]

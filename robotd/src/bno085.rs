@@ -280,6 +280,15 @@ impl Sensor {
                     i2c_errors = report_counts[3],
                     "BNO085 report rates"
                 );
+                let startup = attitude.take_startup_diagnostics();
+                if !startup.rejections.is_empty() {
+                    tracing::info!(
+                        rejections = ?startup.rejections,
+                        longest_quiet_ms = startup.longest_quiet_us / 1_000,
+                        rejected_accel_m_s2 = ?startup.rejected_accel_m_s2,
+                        "BNO085 host attitude startup diagnostics"
+                    );
+                }
                 report_counts = [0; 4];
                 rate_start = Instant::now();
             }
