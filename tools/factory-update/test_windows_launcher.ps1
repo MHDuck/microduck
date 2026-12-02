@@ -10,6 +10,7 @@ try {
     $code = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -21,6 +22,22 @@ public static class FakeSsh {
             if (!String.IsNullOrEmpty(callLog)) File.AppendAllText(callLog, "called\n");
             var board = Environment.GetEnvironmentVariable("XH_TEST_EXPECTED_BOARD");
             if (!String.IsNullOrEmpty(board)) Check(Array.IndexOf(args, board) >= 0, "Incorrect target board");
+            int hostKeyMode = Array.IndexOf(args, "StrictHostKeyChecking=accept-new");
+            Check(hostKeyMode > 0 && args[hostKeyMode - 1] == "-o", "SSH must accept only previously unseen host keys");
+            if (Environment.GetEnvironmentVariable("XH_TEST_CHANGED_HOST_KEY") == "1") {
+                Console.Error.WriteLine("Host key verification failed.");
+                return 255;
+            }
+            string askpass = Environment.GetEnvironmentVariable("SSH_ASKPASS");
+            Check(Environment.GetEnvironmentVariable("SSH_ASKPASS_REQUIRE") == "force", "Missing password helper policy");
+            var askpassStart = new ProcessStartInfo(askpass, "\"test@invalid.example's password:\"");
+            askpassStart.UseShellExecute = false;
+            askpassStart.RedirectStandardOutput = true;
+            using (Process passwordRequest = Process.Start(askpassStart)) {
+                string answer = passwordRequest.StandardOutput.ReadToEnd();
+                passwordRequest.WaitForExit();
+                Check(passwordRequest.ExitCode == 0 && answer == "factory-test-only\n", "Password helper failed");
+            }
             Check(Environment.CommandLine.Length < 30000, "SSH command line approaches the Windows limit");
             var encoded = Regex.Match(String.Join(" ", args), @"echo ([A-Za-z0-9+/=]+) \| base64 -d");
             Check(encoded.Success, "Missing helper command encoding");
@@ -62,9 +79,14 @@ public static class FakeSsh {
                 Check(input.ReadByte() == -1, "Unexpected trailing payload bytes");
             }
             if (quick) {
-                Check(uploaded.SetEquals(new[] { "Install-Board.py", "bin/robotd", "bin/mediad",
-                    "deploy/robotd.toml", "policies/first.onnx", "policies/second model.onnx" }),
-                    "Quick payload did not match the required files: " + String.Join(", ", uploaded));
+                var expected = new HashSet<string> { "Install-Board.py", "bin/robotd", "bin/mediad",
+                    "deploy/robotd.toml", "policies/first.onnx", "policies/second model.onnx" };
+                if (Environment.GetEnvironmentVariable("XH_TEST_QUICK_WEB") == "1") {
+                    expected.UnionWith(new[] { "tools/servo-web/server.py", "tools/servo-web/vendor/local lib.js",
+                        "tools/servo-web/assets/empty.txt", "tools/servo-web/defaults/directions.json",
+                        "tools/servo-web/defaults/poses/default.json" });
+                }
+                Check(uploaded.SetEquals(expected), "Unexpected Quick payload: " + String.Join(", ", uploaded));
             } else {
                 foreach (var folder in new[] { "bin", "deploy", "models", "policies", "speech", "vision_follow", "tools", "scripts", "systemd", "docs" }) {
                     var directory = Path.Combine(root, folder);
@@ -169,6 +191,17 @@ else { & $launch -Board 'test@invalid.example' }
     }
     Write-Output 'MINIMAL_PACKAGE_PASS: one payload file accepted, empty package rejected before SSH, progress logged without password'
     [IO.File]::WriteAllText((Join-Path $minimalRoot 'bin/configd'), 'fixture binary')
+    $start.EnvironmentVariables['XH_TEST_CHANGED_HOST_KEY'] = '1'
+    $process = [Diagnostics.Process]::Start($start)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Host key verification regression test timed out' }
+    $output = $stdout.Result + $stderr.Result
+    if ($process.ExitCode -eq 0 -or $output -notmatch 'Host key verification failed' -or $output -match '\[3/3\]') {
+        throw "Host key verification failure was not reported correctly: $output"
+    }
+    $start.EnvironmentVariables.Remove('XH_TEST_CHANGED_HOST_KEY')
+    Write-Output 'HOST_KEY_PASS: new keys accepted by SSH policy; changed key failure reported without update success'
     $start.EnvironmentVariables['XH_TEST_PROMPT_BOARD'] = '1'
     foreach ($answer in @(' factory@192.0.2.123 ', '', '-invalid')) {
         [IO.File]::Delete($sshLog)
@@ -188,20 +221,32 @@ else { & $launch -Board 'test@invalid.example' }
     Write-Output 'BOARD_PROMPT_PASS: custom and default targets received by SSH; invalid option rejected before SSH'
 
     $quickRoot = Join-Path $scratch ('quick package ' + [char]0x9E2D)
-    foreach ($directory in @('bin', 'deploy', 'models', 'policies/subfolder')) {
+    foreach ($directory in @('bin', 'deploy', 'models', 'policies/subfolder', 'tools/other')) {
         [void][IO.Directory]::CreateDirectory((Join-Path $quickRoot $directory))
     }
     Copy-Item -LiteralPath $helperPath -Destination (Join-Path $quickRoot 'MicroDuck.SshSession.exe')
     foreach ($relative in @('Install-Board.py', 'bin/robotd', 'bin/mediad', 'bin/configd', 'deploy/robotd.toml',
         'policies/first.onnx', 'policies/second model.onnx', 'policies/notes.txt',
-        'policies/subfolder/unused.onnx', 'models/unused.onnx')) {
+        'policies/subfolder/unused.onnx', 'models/unused.onnx', 'tools/other/unused.py')) {
         [IO.File]::WriteAllText((Join-Path $quickRoot $relative), "fixture $relative")
     }
     $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $quickRoot
     $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = 'test@invalid.example'
     $start.EnvironmentVariables['XH_TEST_QUICK'] = '1'
-    foreach ($scenario in @('complete', 'missing binary', 'empty config', 'no policies')) {
+    foreach ($scenario in @('without web', 'with web', 'missing binary', 'empty config', 'no policies')) {
+        $start.EnvironmentVariables['XH_TEST_QUICK_WEB'] = if ($scenario -eq 'with web') { '1' } else { '0' }
         switch ($scenario) {
+            'with web' {
+                foreach ($directory in @('vendor', 'assets', 'defaults/poses', 'poses', 'calib', 'logs', 'data', '.venv', '__pycache__')) {
+                    [void][IO.Directory]::CreateDirectory((Join-Path $quickRoot "tools/servo-web/$directory"))
+                }
+                foreach ($relative in @('server.py', 'vendor/local lib.js', 'defaults/directions.json', 'defaults/poses/default.json',
+                    'poses/user.json', 'calib/user.json', 'logs/user.log', 'data/private.wav', 'DIRECTIONS.json', 'offset.json', 'assets/offset.json',
+                    '.venv/runtime', '__pycache__/ignored.pyc')) {
+                    [IO.File]::WriteAllText((Join-Path $quickRoot "tools/servo-web/$relative"), "fixture $relative")
+                }
+                [IO.File]::WriteAllText((Join-Path $quickRoot 'tools/servo-web/assets/empty.txt'), '')
+            }
             'missing binary' { [IO.File]::Delete((Join-Path $quickRoot 'bin/mediad')) }
             'empty config' { [IO.File]::WriteAllText((Join-Path $quickRoot 'deploy/robotd.toml'), '') }
             'no policies' {
@@ -215,8 +260,9 @@ else { & $launch -Board 'test@invalid.example' }
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Quick package regression test timed out' }
         $output = $stdout.Result + $stderr.Result
-        if ($scenario -eq 'complete') {
-            if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 6 payload files') { throw $output }
+        if ($scenario -in @('without web', 'with web')) {
+            $expectedCount = if ($scenario -eq 'with web') { 11 } else { 6 }
+            if ($process.ExitCode -ne 0 -or $output -notmatch "FAKE_SSH_PASS: $expectedCount payload files") { throw $output }
         } elseif ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) {
             throw "Quick package ($scenario) was not rejected before SSH: $output"
         }
@@ -224,7 +270,7 @@ else { & $launch -Board 'test@invalid.example' }
             [IO.File]::WriteAllText((Join-Path $quickRoot 'bin/mediad'), 'fixture mediad again')
         }
     }
-    Write-Output 'QUICK_PACKAGE_PASS: exact payload in a Chinese/space path; missing binary, empty config and no top-level ONNX rejected before SSH'
+    Write-Output 'QUICK_PACKAGE_PASS: core payload with and without Servo-Web, bundled defaults and runtime data exclusions in a Chinese/space path; invalid core rejected before SSH'
 } finally {
     # Only delete the explicitly created temporary test directory, never the supplied package.
     $resolved = [IO.Path]::GetFullPath($scratch)

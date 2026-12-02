@@ -6,6 +6,26 @@ import os
 import struct
 import threading
 import time
+from concurrent.futures import Future
+from queue import Empty, Full, Queue
+
+
+SH2_CONTROL = 2
+SH2_ME_CALIBRATION = 0x07
+SH2_SAVE_DCD = 0x06
+SH2_TIMEOUT = 2.0
+
+
+def sh2_command_response(payload, command, sequence):
+    sizes = {0xF1: 16, 0xFC: 17}
+    while payload:
+        size = sizes.get(payload[0])
+        if size is None or len(payload) < size:
+            break
+        if payload[0] == 0xF1 and payload[2:4] == bytes((command, sequence)):
+            return payload[5:16]
+        payload = payload[size:]
+    return None
 
 
 class BoardSensors:
@@ -15,6 +35,7 @@ class BoardSensors:
     def __init__(self):
         self.stopped = threading.Event()
         self.lock = threading.Lock()
+        self._bno_commands = Queue(maxsize=1)
         self.threads = []
         self.frames = {name: {"status": "starting", "message": "等待初始化", "updated": None}
                        for name in ("bno085", "lsm6dsv16x", "vl53l5cx")}
@@ -66,10 +87,32 @@ class BoardSensors:
                 "connected": live, "live": live, "ready": int(live), "configured": int(live),
                 "default_mount": "y-90", "timestamp_ms": int(time.time() * 1000)}
 
+    def _bno_command(self, session, command, params=b""):
+        future = Future()
+        try:
+            self._bno_commands.put_nowait((session, command, params, future))
+        except Full as exc:
+            raise OSError("BNO085 正在处理另一条校准命令") from exc
+        try:
+            return future.result(timeout=SH2_TIMEOUT + 1)
+        except TimeoutError as exc:
+            future.cancel()
+            raise TimeoutError(f"BNO085 命令 0x{command:02X} 未在时限内确认") from exc
+
+    def enable_accel_calibration(self, session):
+        accel, gyro, mag, planar, on_table = self._bno_command(
+            session, SH2_ME_CALIBRATION, b"\0\0\0\1")[:5]
+        if accel != 1 or planar:
+            self._bno_command(session, SH2_ME_CALIBRATION, bytes((1, gyro, mag, 0, 0, on_table)))
+
+    def save_dcd(self, session):
+        self._bno_command(session, SH2_SAVE_DCD)
+
     def _bno(self):
         import fcntl
 
         fd = os.open("/dev/i2c-3", os.O_RDWR)
+        pending = None
         try:
             fcntl.ioctl(fd, 0x0703, 0x4B)
             sequence = [0] * 6
@@ -114,15 +157,49 @@ class BoardSensors:
             count = accel_count = errors = 0
             rate_count, rate_time, hz = 0, time.monotonic(), 0.0
             started = time.monotonic()
+            sample_session = time.monotonic_ns()
+            command_sequence = 0
             while not self.stopped.is_set():
                 now = time.monotonic()
+                if pending is not None and now >= pending[3]:
+                    pending[2].set_exception(TimeoutError("BNO085 校准命令等待响应超时"))
+                    pending = None
+                if pending is None:
+                    try:
+                        session, command, params, future = self._bno_commands.get_nowait()
+                    except Empty:
+                        pass
+                    else:
+                        if future.set_running_or_notify_cancel():
+                            if session != sample_session:
+                                future.set_exception(OSError("BNO085 已重新连接，请重新开始校准"))
+                            else:
+                                try:
+                                    request = bytes((0xF2, command_sequence, command)) + params.ljust(9, b"\0")
+                                    send(SH2_CONTROL, request)
+                                except OSError as exc:
+                                    future.set_exception(exc)
+                                else:
+                                    pending = (command, command_sequence, future, now + SH2_TIMEOUT)
+                                    command_sequence = (command_sequence + 1) & 255
                 try:
                     packet = receive()
                 except OSError:
                     errors += 1
                     packet = None
                     self.stopped.wait(0.01)
-                if packet and packet[0] in (3, 4):
+                if stamps and packet == (1, b"\x01"):
+                    raise OSError("BNO085 已重启，重新初始化数据流")
+                if packet and packet[0] == SH2_CONTROL and pending is not None:
+                    command, command_seq, future, _ = pending
+                    response = sh2_command_response(packet[1], command, command_seq)
+                    if response is not None:
+                        if response[0]:
+                            future.set_exception(OSError(f"BNO085 命令 0x{command:02X} 失败，状态 {response[0]}"))
+                        else:
+                            future.set_result(response[1:])
+                        pending = None
+                elif packet and packet[0] in (3, 4):
                     payload, offset = packet[1], 0
                     while offset < len(payload):
                         report = payload[offset]
@@ -159,12 +236,14 @@ class BoardSensors:
                         self._publish("bno085", status="live", updated=min(stamps["quat"], stamps["gyro_dps"]),
                                       message="I²C3 · 0x4B · Game Rotation Vector；偏航为相对角度",
                                       accel_updated=stamps.get("accel_g"), gyro_updated=stamps["gyro_dps"],
-                                      accel_sample_count=accel_count,
+                                      accel_sample_count=accel_count, sample_session=sample_session,
                                       **fresh, sample_count=count, hz=round(hz, 1), error=errors)
                 if now - min(stamps.get("quat", started), stamps.get("gyro_dps", started)) > 3:
                     raise RuntimeError("BNO085 超过 3 秒没有新的姿态 / 角速度数据")
                 self.stopped.wait(0.001)
         finally:
+            if pending is not None:
+                pending[2].set_exception(OSError("BNO085 连接已断开，校准命令未确认"))
             os.close(fd)
 
     def _lsm(self):

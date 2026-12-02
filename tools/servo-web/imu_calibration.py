@@ -19,8 +19,10 @@ MIN_SAMPLES = 20
 MAX_ANGLE = math.radians(30)
 MAX_SPREAD = math.radians(1)
 MAX_ACCEL_SPREAD_G = 0.03
-MIN_MEAN_G, MAX_MEAN_G = 0.8, 1.25
+# SH-2 copies updated dynamic calibration data into RAM every five seconds.
+DCD_SAMPLE_SECONDS = 5.0
 _LOCK = threading.Lock()
+_ACCELERATION_SESSION = None
 _H = math.sqrt(0.5)
 # Same sensor-to-body rotations as robotd-params/src/imu_mount.rs, scalar first.
 MOUNTINGS = {
@@ -182,8 +184,10 @@ def collect(service, mounting):
             "recorded_at": datetime.now(timezone.utc).isoformat(), "samples": len(gravities)}
 
 
-def acceleration_sample(service):
+def acceleration_sample(service, session):
     frame = live_frame(service)
+    if frame.get("sample_session") != session:
+        raise CalibrationError("BNO085 已重新启动，请重新开始芯片校准")
     accel = finite_vector(frame.get("accel_g"), 3, "加速度")
     if not fresh_age(frame.get("accel_age_ms")) or not fresh_age(frame.get("gyro_age_ms")):
         raise CalibrationError("BNO085 加速度或角速度数据超过 100 ms，未保存标定")
@@ -194,28 +198,80 @@ def acceleration_sample(service):
     return count, accel
 
 
-def collect_acceleration(service):
-    previous, reference = acceleration_sample(service)
+def collect_acceleration(service, session, seconds):
+    previous, reference = acceleration_sample(service, session)
     started = time.monotonic()
-    norms = []
-    while time.monotonic() - started < SAMPLE_SECONDS:
+    readings = []
+    while time.monotonic() - started < seconds:
         time.sleep(0.02)
-        count, accel = acceleration_sample(service)
+        count, accel = acceleration_sample(service, session)
         if count < previous:
-            raise CalibrationError("采样中 BNO085 重新启动，未保存标定")
+            raise CalibrationError("BNO085 已重新启动，请重新开始芯片校准")
         if count == previous:
             continue
         previous = count
         if math.dist(accel, reference) > MAX_ACCEL_SPREAD_G:
             raise CalibrationError("采样时加速度变化超过 0.03g，请保持静止后重试")
-        norms.append(math.hypot(*accel))
-    if len(norms) < MIN_SAMPLES:
-        raise CalibrationError("2 秒内不足 20 帧新加速度数据，未保存标定")
-    mean = math.fsum(norms) / len(norms)
-    if not MIN_MEAN_G <= mean <= MAX_MEAN_G:
-        raise CalibrationError("静止加速度平均模长超出 0.8–1.25g，未保存标定")
-    return {"mean_g": mean, "excess_g": max(0.0, mean - 1),
-            "recorded_at": datetime.now(timezone.utc).isoformat(), "samples": len(norms)}
+        readings.append(accel)
+    if len(readings) < MIN_SAMPLES:
+        raise CalibrationError("采样期间不足 20 帧新加速度数据，请重试")
+    return [math.fsum(values) / len(readings) for values in zip(*readings)]
+
+
+def ready_to_save(faces):
+    return len(faces) >= 4 and len({face[0] for face in faces}) == 3
+
+
+def acceleration_progress(service):
+    session = _ACCELERATION_SESSION
+    active = (session is not None and service is not None
+              and service.get_status().get("sample_session") == session[0])
+    faces = session[1] if active else ()
+    return {"acceleration_active": active, "acceleration_faces": sorted(faces),
+            "acceleration_can_save": ready_to_save(faces)}
+
+
+def calibrate_acceleration(service, operation):
+    global _ACCELERATION_SESSION
+    if not _LOCK.acquire(blocking=False):
+        raise CalibrationError("正在采集 IMU 标定，请等待完成")
+    try:
+        nominal_mounting(service)
+        session = live_frame(service).get("sample_session")
+        if session is None:
+            raise CalibrationError("BNO085 尚未提供有效的校准会话", 503)
+        if operation == "acceleration-start":
+            service.enable_accel_calibration(session)
+            _ACCELERATION_SESSION = (session, frozenset())
+            return {"message": "BNO085 动态校准已启用，请将机身摆稳后采集第一面"}
+
+        if _ACCELERATION_SESSION is None or _ACCELERATION_SESSION[0] != session:
+            raise CalibrationError("请先开始 BNO085 芯片校准")
+        faces = _ACCELERATION_SESSION[1]
+        if operation == "acceleration-save":
+            if not ready_to_save(faces):
+                raise CalibrationError("请先采集至少 4 个不同面，并覆盖 X、Y、Z 三个轴")
+            norm = math.hypot(*collect_acceleration(service, session, DCD_SAMPLE_SECONDS))
+            if not 0.9 <= norm <= 1.1:
+                raise CalibrationError(f"静止加速度仍为 {norm:.3f} g，请继续换面校准后重试")
+            service.save_dcd(session)
+            _ACCELERATION_SESSION = None
+            return {"acceleration_saved": True, "message": "加速度校准已保存到 BNO085 芯片"}
+
+        mean = collect_acceleration(service, session, SAMPLE_SECONDS)
+        norm = math.hypot(*mean)
+        axis = max(range(3), key=lambda i: abs(mean[i]))
+        if not 0.6 <= norm <= 1.5 or abs(mean[axis]) < 0.85 * norm:
+            raise CalibrationError("当前面未与单一 IMU 轴对齐，请将机身摆正后重试")
+        face = "XYZ"[axis] + ("+" if mean[axis] >= 0 else "-")
+        if face in faces:
+            raise CalibrationError(f"已采集 {face} 面，请换一个面摆稳后继续")
+        _ACCELERATION_SESSION = (session, faces | {face})
+        return {"message": f"已采集 {face} 面"}
+    except OSError as exc:
+        raise CalibrationError(f"BNO085 芯片校准命令失败：{exc}", 503) from exc
+    finally:
+        _LOCK.release()
 
 
 def valid_record_info(record):
@@ -232,15 +288,6 @@ def validate_tilt(result):
         raise CalibrationError("已有 IMU 标定角度超出范围", 500)
     if not valid_record_info(result) or type(result.get("tilt_recorded", True)) is not bool:
         raise CalibrationError("已有 IMU 标定记录信息无效", 500)
-
-
-def validate_acceleration(record):
-    if not isinstance(record, dict) or not valid_record_info(record):
-        raise CalibrationError("已有 IMU 加速度标定记录信息无效", 500)
-    mean, excess = finite_vector([record.get("mean_g"), record.get("excess_g")], 2, "已有加速度标定模长")
-    if (not MIN_MEAN_G <= mean <= MAX_MEAN_G or not 0.0 <= excess <= 0.25
-            or abs(excess - max(0.0, mean - 1)) > 1e-6):
-        raise CalibrationError("已有 IMU 加速度标定模长无效", 500)
 
 
 def read_calibration(errors=None):
@@ -260,19 +307,14 @@ def read_calibration(errors=None):
             or result["version"] != 1 or result.get("driver") != "bno085"):
         invalid("已有 IMU 标定文件格式无效，请重新记录")
         return None
-    acceleration = result.get("acceleration")
-    if acceleration is not None:
-        try:
-            validate_acceleration(acceleration)
-        except (CalibrationError, OverflowError) as error:
-            invalid(f"已有加速度标定无效，请重新记录（{error}）")
-            result.pop("acceleration")
-            acceleration = None
+    if result.get("tilt_recorded") is False:
+        return None
+    result.pop("acceleration", None)
     try:
         validate_tilt(result)
     except (CalibrationError, OverflowError) as error:
         invalid(f"已有姿态标定无效，请重新记录（{error}）")
-        return None if acceleration is None else {"tilt_recorded": False, "acceleration": acceleration}
+        return None
     return result
 
 
@@ -294,22 +336,14 @@ def write_calibration(value):
             temporary.unlink(missing_ok=True)
 
 
-def calibrate(service, kind="tilt"):
+def calibrate(service):
     if not _LOCK.acquire(blocking=False):
         raise CalibrationError("正在采集 IMU 标定，请等待完成")
     try:
         mounting = nominal_mounting(service)
         value = read_calibration(errors=[]) or {}
-        if kind == "acceleration":
-            acceleration = collect_acceleration(service)
-            if "sensor_to_body" not in value:
-                value.update({"version": 1, "driver": "bno085", "sensor_to_body": mounting,
-                              "roll_rad": 0.0, "pitch_rad": 0.0, "tilt_recorded": False,
-                              "recorded_at": acceleration["recorded_at"], "samples": acceleration["samples"]})
-            value["acceleration"] = acceleration
-        else:
-            value.update(collect(service, mounting))
-            value.pop("tilt_recorded", None)
+        value.update(collect(service, mounting))
+        value.pop("tilt_recorded", None)
         # Refuse a configuration change during the sampling window.
         if nominal_mounting(service) != mounting:
             raise CalibrationError("采样中 IMU 安装配置已更改，未保存标定")
@@ -340,4 +374,5 @@ def status(service):
             errors.append("IMU 安装方向已变化，已有姿态标定不再适用，请重新记录")
     if errors:
         result["error"] = "；".join(errors)
+    result.update(acceleration_progress(service if result["supported"] else None))
     return result

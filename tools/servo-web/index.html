@@ -138,11 +138,18 @@
       </div>
       <p class="muted" id="imuReference">首次有效数据自动设为显示零位；显示归零和安装方向选择只影响本页。</p>
       <div id="imuCalibration" hidden>
-        <div class="row"><button id="imuCalibrateThreshold" disabled>阈值校准</button><button id="imuRecordOffset" disabled>记录偏移</button></div>
+        <h3>加速度计芯片校准</h3>
+        <p class="muted">保持 IMU 通电，先卸力并支撑稳机身。开始后，每摆稳一面就点「采集这一面」，静置约 2 秒，等提示后再翻面。</p>
+        <p class="muted">从正放、倒放、左侧、右侧、前侧、后侧朝下中选 4–6 个不同方向，覆盖 X、Y、Z 三个轴后保存。</p>
+        <div class="row">
+          <button id="imuStartAcceleration" disabled>开始芯片校准</button>
+          <button id="imuCaptureAcceleration" disabled>采集这一面</button>
+          <button id="imuSaveAcceleration" disabled>保存到芯片</button>
+        </div>
+        <p id="imuAccelerationProgress">正在读取芯片校准进度…</p>
+        <div class="row"><button id="imuRecordOffset" disabled>记录偏移</button></div>
         <p id="imuLiveTilt">实时机身姿态 · 俯仰 —° · 横滚 —°</p>
         <p id="imuCalibrationSaved" class="muted">正在读取安装校准…</p>
-        <p id="imuAccelerationSaved" class="muted">正在读取加速度阈值校准…</p>
-        <p class="muted">将机身支撑稳，保持静止，点击「阈值校准」采集静止加速度。</p>
         <p class="muted">安装后先点「站姿」，确认机器人站稳，再记录偏移。记录时的站姿将作为机身水平参考（俯仰、横滚为 0°）；偏航不归零。</p>
         <p class="muted">安装校准独立保存，OTA 升级后保留，下次启动机器人控制时自动生效；不受本页「显示归零」影响。</p>
         <p id="imuCalibrationResult" class="muted" role="status" aria-live="polite"></p>

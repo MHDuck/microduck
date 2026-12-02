@@ -35,7 +35,7 @@ bash xh_push_gitee.sh --publish-only
 
 ## 工厂更新
 
-使用根目录的 `xh_push_factory.sh`，运行 `bash xh_push_factory.sh --help` 查看参数。工厂目录中的 `README.txt` 说明 Windows 双击入口、模型与配置的编辑位置。工厂包不会发布到用户 OTA 源，安装前可以手动替换文件。
+使用根目录的 `xh_push_factory.sh`，运行 `bash xh_push_factory.sh --help` 查看参数。工厂目录中的 `README.txt` 说明 Windows 双击入口、模型与配置的编辑位置。快速更新包含机器人程序、配置、策略模型和包内的 servo-web。工厂包不会发布到用户 OTA 源，安装前可以手动替换文件。
 
 ```bash
 # 重新编译完整工厂包与 APK，不需要签名密钥或 Gitee 令牌。
@@ -55,3 +55,11 @@ bash xh_push_factory.sh --artifact dist/daemon-0.10.6.tar.zst --apk APP/dist/Mic
 把整个目录或 ZIP 交给工厂，ZIP 须先解压。Windows 端需要系统自带的 Windows PowerShell 5.1 和 OpenSSH 客户端，无需 WSL、Rust、Python 或编译环境；启动器会检查部署工具。新 Duck 应先刷好项目标准系统镜像，已有 MicroDuck 0.10.x、运行依赖、服务以及 `/opt/robot/daemon/current` 安装。本入口用于更新这套标准安装，不承担空白主板的系统初始化。
 
 工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换，不带更新包签名或哈希清单。也可删掉不需要更新的业务文件或目录：只上传仍保留的内容，板端其它文件保留。安装后所有目标均恢复原有 `+i` 状态，包括模型和配置；原本可写的文件保持可写。Windows 双击 `Update-MicroDuck.cmd`，按提示输入主板地址和一次 SSH/sudo 共用密码，地址留空默认 `radxa@192.168.3.182`。APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。
+
+首次连接时，Windows OpenSSH 自动记录该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
+
+修改 `tools/factory-update/MicroDuck.SshSession.cs` 后，从仓库根目录用 Windows PowerShell 重建随包提供的程序。
+
+```powershell
+& "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe" /nologo /optimize+ /target:exe /platform:anycpu '/out:tools\factory-update\MicroDuck.SshSession.exe' 'tools\factory-update\MicroDuck.SshSession.cs'
+```

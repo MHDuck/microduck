@@ -10,8 +10,18 @@
   let enabled = false, busy = false, sending = false;
   let calibrationLoaded = false, calibrationSupported = false, calibrationLive = false, accelerationLive = false;
   let calibrationBusy = null;
+  let chipCalibration = null, chipSaved = false;
   const calibrationButton = el('imuRecordOffset');
-  const accelerationButton = el('imuCalibrateThreshold');
+  const chipStart = el('imuStartAcceleration');
+  const chipCapture = el('imuCaptureAcceleration');
+  const chipSave = el('imuSaveAcceleration');
+  const faces = ['X+', 'X-', 'Y+', 'Y-', 'Z+', 'Z-'];
+  const calibrationMessages = {
+    tilt: ['正在检查连续的新鲜、静止 IMU 数据，请保持站稳。', '偏移已保存，下次启动机器人控制时自动生效。', '记录偏移失败'],
+    'acceleration-start': ['正在开启 BNO085 动态校准…', '校准已开始，摆稳第一面后点击「采集这一面」。', '开启芯片校准失败'],
+    'acceleration-face': ['正在采集，请保持这一面静止约 2 秒。', '这一面已采集，请换一面后继续。', '采集失败'],
+    'acceleration-save': ['请保持机身静止约 5 秒，等待芯片确认保存。', '已保存到 BNO085，断电上电后可复测。', '保存到芯片失败'],
+  };
   const angle = value => (value * 180 / Math.PI).toFixed(2);
   const freshAge = age => Number.isFinite(age) && age >= 0 && age <= 100;
   function tiltText(tilt) {
@@ -20,7 +30,7 @@
   }
   function updateCalibrationLive(bno) {
     calibrationLive = bno?.status === 'live' && freshAge(bno.age_ms);
-    accelerationLive = calibrationLive && freshAge(bno.accel_age_ms);
+    accelerationLive = calibrationLive && freshAge(bno.accel_age_ms) && freshAge(bno.gyro_age_ms);
     const tilt = calibrationLive ? tiltText(bno.tilt) : null;
     el('imuLiveTilt').textContent = '实时机身姿态 · ' + (tilt ?? '俯仰 —° · 横滚 —°');
     setCalibrationButtons();
@@ -28,8 +38,12 @@
   function setCalibrationButtons() {
     const available = enabled && calibrationSupported && calibrationBusy === null;
     calibrationButton.disabled = !available || !calibrationLive;
-    accelerationButton.disabled = !available || !accelerationLive;
+    const chipAvailable = available && accelerationLive && chipCalibration !== null;
+    chipStart.disabled = !chipAvailable;
+    chipCapture.disabled = !chipAvailable || !chipCalibration.active || chipCalibration.faces.length >= faces.length;
+    chipSave.disabled = !chipAvailable || !chipCalibration.active || !chipCalibration.canSave;
     calibrationButton.textContent = calibrationBusy === 'tilt' ? '正在记录，请保持站稳…' : '记录偏移';
+    chipStart.textContent = chipCalibration?.active ? '重新开始芯片校准' : '开始芯片校准';
   }
   function showCalibration(data) {
     calibrationSupported = data.supported === true;
@@ -37,10 +51,22 @@
     const saved = data.calibration;
     const tilt = saved?.tilt_recorded === false ? null : tiltText(saved);
     el('imuCalibrationSaved').textContent = tilt ? `已记录安装偏移 · ${tilt}` : '尚未记录安装偏移';
-    const acceleration = saved?.acceleration;
-    el('imuAccelerationSaved').textContent = acceleration ?
-      `已记录加速度阈值 · 静止平均 ${acceleration.mean_g.toFixed(3)} g · 余量 ${acceleration.excess_g.toFixed(3)} g` :
-      '尚未记录加速度阈值';
+    chipCalibration = typeof data.acceleration_active === 'boolean' && Array.isArray(data.acceleration_faces) ? {
+      active:data.acceleration_active,
+      faces:faces.filter(face => data.acceleration_faces.includes(face)),
+      canSave:data.acceleration_can_save === true,
+    } : null;
+    const progress = el('imuAccelerationProgress');
+    if (chipCalibration?.active) {
+      chipSaved = false;
+      const signedFaces = chipCalibration.faces.join('、').replaceAll('-', '−');
+      progress.textContent = signedFaces ? `已采集 ${chipCalibration.faces.length} 面 · ${signedFaces}` : '已采集 0 面';
+    } else if (chipCalibration) {
+      chipSaved ||= data.acceleration_saved === true;
+      progress.textContent = chipSaved ? '芯片已确认保存' : '等待开始芯片校准';
+    } else {
+      progress.textContent = calibrationSupported ? '请更新板端调试台以使用芯片校准' : '芯片校准不可用';
+    }
     if (data.error) el('imuCalibrationResult').textContent = data.error;
     setCalibrationButtons();
   }
@@ -54,7 +80,7 @@
     } catch (error) {
       el('imuCalibration').hidden = false;
       el('imuCalibrationSaved').textContent = '安装校准读取失败';
-      el('imuAccelerationSaved').textContent = '加速度阈值校准读取失败';
+      el('imuAccelerationProgress').textContent = '芯片校准进度读取失败';
       el('imuCalibrationResult').textContent = error.message;
     }
   }
@@ -143,23 +169,26 @@
   }));
   async function recordCalibration(kind, button) {
     if (button.disabled) return;
-    const threshold = kind === 'acceleration';
+    const [pending, success, failure] = calibrationMessages[kind];
+    const result = el('imuCalibrationResult');
     calibrationBusy = kind; setCalibrationButtons();
-    el('imuCalibrationResult').textContent = threshold ?
-      '正在采集静止加速度，请支撑稳机身并保持静止。' : '正在检查连续的新鲜、静止 IMU 数据，请保持站稳。';
+    result.textContent = pending;
     try {
       const response = await fetch('/api/imu/calibration', {method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(threshold ? {kind} : {}), signal:AbortSignal.timeout(10000)});
+        body:JSON.stringify(kind === 'tilt' ? {} : {kind}), signal:AbortSignal.timeout(12000)});
       const data = await response.json();
+      if (response.ok || typeof data.acceleration_active === 'boolean') showCalibration(data);
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      showCalibration(data);
-      el('imuCalibrationResult').textContent = threshold ?
-        '加速度阈值校准已保存，下次启动机器人控制时自动生效。' : '偏移已保存，下次启动机器人控制时自动生效。';
+      if (kind === 'acceleration-save' && data.acceleration_saved !== true) throw new Error('芯片未确认保存');
+      result.textContent = kind === 'acceleration-face' && chipCalibration?.canSave ?
+        '已采集足够的面，可以保存到芯片。' : success;
     } catch (error) {
-      el('imuCalibrationResult').textContent = (threshold ? '阈值校准失败：' : '记录失败：') + error.message;
+      result.textContent = `${failure}：${error.message}`;
     } finally { calibrationBusy = null; setCalibrationButtons(); }
   }
   calibrationButton.addEventListener('click', () => recordCalibration('tilt', calibrationButton));
-  accelerationButton.addEventListener('click', () => recordCalibration('acceleration', accelerationButton));
+  chipStart.addEventListener('click', () => recordCalibration('acceleration-start', chipStart));
+  chipCapture.addEventListener('click', () => recordCalibration('acceleration-face', chipCapture));
+  chipSave.addEventListener('click', () => recordCalibration('acceleration-save', chipSave));
   setButtons(); poll();
 })();

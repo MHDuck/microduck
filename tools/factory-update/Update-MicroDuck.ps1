@@ -38,22 +38,30 @@ try {
                 Where-Object { $_.Extension -eq '.onnx' } | Sort-Object Name)
             if ($models.Count -eq 0) { throw 'policies 目录没有 ONNX 文件。' }
             $models
-        } else {
-            foreach ($name in @('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow', 'tools', 'scripts', 'systemd', 'docs')) {
-                $folder = Join-Path $PSScriptRoot $name
-                if (Test-Path -LiteralPath $folder -PathType Container) {
-                    Get-ChildItem -LiteralPath $folder -Recurse -File -Force |
-                        Where-Object { $_.FullName -notmatch '[\\/](__pycache__|\.venv)[\\/]' } | Sort-Object FullName
-                }
-            }
         }
     )
-    if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
     if ($Quick) {
         foreach ($file in $files) {
             if ($file.Length -eq 0) { throw "更新文件为空：$($file.FullName)" }
         }
     }
+    $folders = if ($Quick) { 'tools/servo-web' } else {
+        'bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow', 'tools', 'scripts', 'systemd', 'docs'
+    }
+    $files += @(
+        foreach ($name in $folders) {
+            $folder = Join-Path $PSScriptRoot $name
+            if (Test-Path -LiteralPath $folder -PathType Container) {
+                Get-ChildItem -LiteralPath $folder -Recurse -File -Force |
+                    Where-Object {
+                        $relative = $_.FullName.Substring($folder.Length + 1)
+                        $_.FullName -notmatch '[\\/](__pycache__|\.venv)[\\/]' -and
+                            (-not $Quick -or $relative -notmatch '^(poses|calib|logs|data)([\\/]|$)|^directions\.json$|(^|[\\/])offset\.json$')
+                    } | Sort-Object FullName
+            }
+        }
+    )
+    if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
     if ([string]::IsNullOrWhiteSpace($Board)) {
         $Board = Read-Host '主板地址（用户名@IP 或主机名，直接回车使用 radxa@192.168.3.182）'
         if ([string]::IsNullOrWhiteSpace($Board)) { $Board = 'radxa@192.168.3.182' }

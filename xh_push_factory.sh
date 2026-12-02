@@ -72,4 +72,4 @@ fi
 python3 tools/factory-update/package.py --artifact "$artifact" --apk "$apk" --output "$output" --replace
 printf '%s\n' 'Factory kit ready. Give the complete folder or ZIP to the factory.' \
     'On Windows, double-click Update-MicroDuck.cmd for a full update.' \
-    'Double-click Update-MicroDuck-Quick.cmd to update robotd, mediad, policies/*.onnx and robotd.toml.'
+    'Double-click Update-MicroDuck-Quick.cmd to update robotd, mediad, robotd.toml, policies/*.onnx and the packaged servo-web files.'

@@ -8,13 +8,17 @@ const source = fs.readFileSync(path.join(__dirname, 'board_panel.js'), 'utf8');
 const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const saved = (pitch, roll) => ({pitch_rad:pitch*Math.PI/180, roll_rad:roll*Math.PI/180});
+const status = (extra={}) => ({
+  supported:true, calibration:saved(4.5, -2.25),
+  acceleration_active:false, acceleration_faces:[], acceleration_can_save:false, ...extra,
+});
 const response = (data, status=200) => ({ok:status < 400, status, json:async () => data});
 const board = (bno={}) => ({enabled:true, sensors:{
-  bno085:{status:'live', age_ms:10, accel_age_ms:20, tilt:saved(1.5, 0.25), message:'', ...bno},
+  bno085:{status:'live', age_ms:10, accel_age_ms:20, gyro_age_ms:20, tilt:saved(1.5, 0.25), message:'', ...bno},
   lsm6dsv16x:{status:'starting', message:''}, vl53l5cx:{status:'starting', message:''},
 }, media:{busy:false, audio:{status:'idle'}, camera:{status:'idle'}, files:{}}});
 
-async function page(calibration={supported:true, calibration:saved(4.5, -2.25)}) {
+async function page(calibration=status()) {
   const elements = new Map(), requests = [], timers = [];
   function element() {
     return {textContent:'', hidden:false, disabled:false, style:{}, attributes:{}, listeners:{},
@@ -26,7 +30,7 @@ async function page(calibration={supported:true, calibration:saved(4.5, -2.25)})
     if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   }
-  const state = {board:board(), boardError:null, post:async () => response({supported:true, calibration:saved(0, 0)})};
+  const state = {board:board(), boardError:null, post:async () => response(status({calibration:saved(0, 0)}))};
   vm.runInNewContext(source, {
     document:{getElementById:get, querySelectorAll:() => [], createElement:element},
     AbortSignal:{timeout:() => ({})}, setTimeout:callback => timers.push(callback),
@@ -51,9 +55,11 @@ test('GET displays previously saved pitch and roll and enables recording for fre
   assert.match(ui.get('imuCalibrationSaved').textContent, /俯仰 4\.50° · 横滚 -2\.25°/);
   assert.equal(ui.get('imuCalibration').hidden, false);
   assert.equal(ui.get('imuRecordOffset').disabled, false);
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, false);
+  assert.equal(ui.get('imuStartAcceleration').disabled, false);
+  assert.equal(ui.get('imuCaptureAcceleration').disabled, true);
+  assert.equal(ui.get('imuSaveAcceleration').disabled, true);
   assert.match(ui.get('imuLiveTilt').textContent, /俯仰 1\.50° · 横滚 0\.25°/);
-  assert.match(ui.get('imuAccelerationSaved').textContent, /尚未记录/);
+  assert.match(ui.get('imuAccelerationProgress').textContent, /等待开始芯片校准/);
   assert.equal(ui.requests.filter(request => request.url === '/api/imu/calibration').length, 1);
 });
 
@@ -63,7 +69,7 @@ test('click sends empty JSON, disables duplicate recording and shows saved resul
   ui.state.post = () => new Promise(resolve => { finish = resolve; });
   const recording = ui.click();
   assert.equal(ui.get('imuRecordOffset').disabled, true);
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+  assert.equal(ui.get('imuStartAcceleration').disabled, true);
   assert.match(ui.get('imuRecordOffset').textContent, /正在记录/);
   await ui.click();
   assert.equal(ui.posts().length, 1);
@@ -71,7 +77,7 @@ test('click sends empty JSON, disables duplicate recording and shows saved resul
   assert.equal(options.headers['Content-Type'], 'application/json');
   assert.equal(options.body, '{}');
   assert.deepEqual(JSON.parse(options.body), {});
-  finish(response({supported:true, calibration:saved(-1.25, 3)}));
+  finish(response(status({calibration:saved(-1.25, 3)})));
   await recording;
   assert.match(ui.get('imuCalibrationSaved').textContent, /俯仰 -1\.25° · 横滚 3\.00°/);
   assert.match(ui.get('imuCalibrationResult').textContent, /偏移已保存/);
@@ -79,49 +85,107 @@ test('click sends empty JSON, disables duplicate recording and shows saved resul
   assert.equal(ui.get('imuRecordOffset').textContent, '记录偏移');
 });
 
-test('threshold button precedes tilt and records its independent calibration', async () => {
-  assert.match(html, /<button id="imuCalibrateThreshold" disabled>阈值校准<\/button>\s*<button id="imuRecordOffset" disabled>记录偏移<\/button>/);
+test('chip workflow starts, captures four faces and confirms flash save', async () => {
+  assert.match(html, /<button id="imuStartAcceleration" disabled>开始芯片校准<\/button>/);
+  assert.match(html, /<button id="imuCaptureAcceleration" disabled>采集这一面<\/button>/);
+  assert.match(html, /<button id="imuSaveAcceleration" disabled>保存到芯片<\/button>/);
+  assert.doesNotMatch(html, /阈值校准/);
   const ui = await page();
+  const active = (faces=[], canSave=false) => status({
+    acceleration_active:true, acceleration_faces:faces, acceleration_can_save:canSave,
+  });
+  ui.state.post = async () => response(active());
+  await ui.click('imuStartAcceleration');
+  assert.match(ui.get('imuCalibrationResult').textContent, /校准已开始/);
+  assert.equal(ui.get('imuCaptureAcceleration').disabled, false);
+  assert.equal(ui.get('imuSaveAcceleration').disabled, true);
   let finish;
   ui.state.post = () => new Promise(resolve => { finish = resolve; });
-  const recording = ui.click('imuCalibrateThreshold');
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+  const capture = ui.click('imuCaptureAcceleration');
+  assert.equal(ui.get('imuCaptureAcceleration').disabled, true);
   assert.equal(ui.get('imuRecordOffset').disabled, true);
-  assert.match(ui.get('imuCalibrationResult').textContent, /正在采集静止加速度/);
-  await ui.click();
-  assert.equal(ui.posts().length, 1);
-  assert.deepEqual(JSON.parse(ui.posts()[0].options.body), {kind:'acceleration'});
-  finish(response({supported:true, calibration:{...saved(4.5, -2.25),
-    acceleration:{mean_g:1.114, excess_g:0.114, samples:80, recorded_at:'2026-12-01T00:00:00Z'}}}));
-  await recording;
+  assert.match(ui.get('imuCalibrationResult').textContent, /静止约 2 秒/);
+  await ui.click('imuCaptureAcceleration');
+  assert.equal(ui.posts().length, 2);
+  const faces = ['Z-'];
+  finish(response(active(faces)));
+  await capture;
+  assert.match(ui.get('imuAccelerationProgress').textContent, /已采集 1 面 · Z−/);
+  ui.state.post = async () => response({...active(faces), error:'这一面已采集'}, 409);
+  await ui.click('imuCaptureAcceleration');
+  assert.match(ui.get('imuCalibrationResult').textContent, /采集失败：这一面已采集/);
+  assert.match(ui.get('imuAccelerationProgress').textContent, /已采集 1 面/);
+  for (const face of ['X+', 'X-', 'Y+']) {
+    faces.push(face);
+    ui.state.post = async () => response(active(faces, faces.length >= 4));
+    await ui.click('imuCaptureAcceleration');
+    assert.equal(ui.get('imuSaveAcceleration').disabled, faces.length < 4);
+  }
+  assert.match(ui.get('imuAccelerationProgress').textContent, /已采集 4 面 · X\+、X−、Y\+、Z−/);
+  assert.match(ui.get('imuCalibrationResult').textContent, /可以保存到芯片/);
+  ui.state.post = () => new Promise(resolve => { finish = resolve; });
+  const save = ui.click('imuSaveAcceleration');
+  assert.equal(ui.get('imuSaveAcceleration').disabled, true);
+  assert.match(ui.get('imuCalibrationResult').textContent, /静止约 5 秒/);
+  finish(response(status({acceleration_saved:true})));
+  await save;
+  assert.deepEqual(ui.posts().map(({options}) => JSON.parse(options.body).kind), [
+    'acceleration-start', 'acceleration-face', 'acceleration-face', 'acceleration-face',
+    'acceleration-face', 'acceleration-face', 'acceleration-save',
+  ]);
   assert.match(ui.get('imuCalibrationSaved').textContent, /俯仰 4\.50° · 横滚 -2\.25°/);
-  assert.match(ui.get('imuAccelerationSaved').textContent, /静止平均 1\.114 g · 余量 0\.114 g/);
-  assert.match(ui.get('imuCalibrationResult').textContent, /加速度阈值校准已保存/);
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, false);
+  assert.match(ui.get('imuCalibrationResult').textContent, /已保存到 BNO085/);
+  assert.match(ui.get('imuAccelerationProgress').textContent, /芯片已确认保存/);
+  assert.equal(ui.get('imuSaveAcceleration').disabled, true);
   assert.equal(ui.get('imuRecordOffset').disabled, false);
 });
 
-test('acceleration-only calibration never claims tilt was recorded', async () => {
-  const ui = await page({supported:true, calibration:{...saved(0, 0), tilt_recorded:false,
-    acceleration:{mean_g:1.1, excess_g:0.1, samples:80, recorded_at:'2026-12-01T00:00:00Z'}}});
+test('incomplete, stale or unconfirmed chip state cannot claim a flash save', async () => {
+  const active = status({calibration:null, acceleration_active:true, acceleration_faces:['X+', 'X-', 'Y+', 'Z+'],
+    acceleration_can_save:true});
+  const ui = await page(active);
   assert.match(ui.get('imuCalibrationSaved').textContent, /尚未记录安装偏移/);
-  assert.match(ui.get('imuAccelerationSaved').textContent, /静止平均 1\.100 g/);
+  ui.state.board = board({accel_age_ms:101});
+  await ui.poll();
+  await ui.click('imuSaveAcceleration');
+  assert.equal(ui.posts().length, 0);
+  ui.state.board = board();
+  await ui.poll();
+  ui.state.post = async () => response({...active, error:'芯片确认超时'}, 503);
+  await ui.click('imuSaveAcceleration');
+  assert.match(ui.get('imuCalibrationResult').textContent, /保存到芯片失败：芯片确认超时/);
+  assert.equal(ui.get('imuSaveAcceleration').disabled, false);
+  ui.state.post = async () => response(status());
+  await ui.click('imuSaveAcceleration');
+  assert.match(ui.get('imuCalibrationResult').textContent, /芯片未确认保存/);
+  assert.doesNotMatch(ui.get('imuAccelerationProgress').textContent, /芯片已确认保存/);
 });
 
-test('accelerometer freshness controls threshold recording separately from tilt', async () => {
-  const ui = await page();
-  for (const accel_age_ms of [101, null, undefined]) {
-    ui.state.board = board({accel_age_ms});
+test('fresh accelerometer and gyro data enable chip calibration', async () => {
+  const ui = await page(status({acceleration_active:true}));
+  for (const sample of [{accel_age_ms:101}, {accel_age_ms:null}, {gyro_age_ms:101}, {gyro_age_ms:undefined}]) {
+    ui.state.board = board(sample);
     await ui.poll();
-    assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+    assert.equal(ui.get('imuStartAcceleration').disabled, true);
+    assert.equal(ui.get('imuCaptureAcceleration').disabled, true);
     assert.equal(ui.get('imuRecordOffset').disabled, false);
-    await ui.click('imuCalibrateThreshold');
+    await ui.click('imuCaptureAcceleration');
     assert.equal(ui.posts().length, 0);
   }
   ui.state.board = board({tilt:null});
   await ui.poll();
   assert.equal(ui.get('imuLiveTilt').textContent, '实时机身姿态 · 俯仰 —° · 横滚 —°');
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, false);
+  assert.equal(ui.get('imuCaptureAcceleration').disabled, false);
+});
+
+test('older APIs cannot trigger chip calibration', async () => {
+  const ui = await page({supported:true, calibration:saved(0, 0)});
+  assert.equal(ui.get('imuStartAcceleration').disabled, true);
+  assert.equal(ui.get('imuCaptureAcceleration').disabled, true);
+  assert.equal(ui.get('imuSaveAcceleration').disabled, true);
+  assert.equal(ui.get('imuRecordOffset').disabled, false);
+  await ui.click('imuStartAcceleration');
+  assert.equal(ui.posts().length, 0);
 });
 
 test('failed POST preserves displayed calibration and restores recording button', async () => {
@@ -130,7 +194,7 @@ test('failed POST preserves displayed calibration and restores recording button'
   ui.state.post = async () => response({error:'姿态变化超过 1°'}, 409);
   await ui.click();
   assert.equal(ui.get('imuCalibrationSaved').textContent, before);
-  assert.match(ui.get('imuCalibrationResult').textContent, /记录失败：姿态变化超过 1°/);
+  assert.match(ui.get('imuCalibrationResult').textContent, /记录偏移失败：姿态变化超过 1°/);
   assert.equal(ui.get('imuRecordOffset').disabled, false);
 });
 
@@ -140,7 +204,7 @@ test('stale samples, offline polling and disabled board prevent recording', asyn
     ui.state.board = board(bno);
     await ui.poll();
     assert.equal(ui.get('imuRecordOffset').disabled, true);
-    assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+    assert.equal(ui.get('imuStartAcceleration').disabled, true);
     assert.match(ui.get('imuLiveTilt').textContent, /俯仰 —° · 横滚 —°/);
     await ui.click();
     assert.equal(ui.posts().length, 0);
@@ -151,7 +215,7 @@ test('stale samples, offline polling and disabled board prevent recording', asyn
   ui.state.boardError = new Error('network offline');
   await ui.poll();
   assert.equal(ui.get('imuRecordOffset').disabled, true);
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+  assert.equal(ui.get('imuStartAcceleration').disabled, true);
   assert.match(ui.get('imuLiveTilt').textContent, /俯仰 —° · 横滚 —°/);
   assert.match(ui.get('boardConnection').textContent, /连接中断/);
   ui.state.boardError = null;
@@ -161,7 +225,7 @@ test('stale samples, offline polling and disabled board prevent recording', asyn
   ui.state.board = {enabled:false};
   await ui.poll();
   assert.equal(ui.get('imuRecordOffset').disabled, true);
-  assert.equal(ui.get('imuCalibrateThreshold').disabled, true);
+  assert.equal(ui.get('imuStartAcceleration').disabled, true);
   assert.match(ui.get('imuLiveTilt').textContent, /俯仰 —° · 横滚 —°/);
 });
 

@@ -39,11 +39,10 @@ impl Bno085 {
     pub fn open(cfg: &robotd_params::Imu) -> io::Result<Self> {
         // This reader consumes body→sensor; the configuration supplies sensor→body.
         let nominal = cfg.mounting.sensor_to_body(cfg.driver);
-        let calibration = crate::imu_calibration::load(
+        let [w, x, y, z] = crate::imu_calibration::load_mount(
             std::path::Path::new(crate::imu_calibration::PATH),
             nominal,
         );
-        let [w, x, y, z] = calibration.sensor_to_body;
         let mount = [w, -x, -y, -z];
         if !matches!(cfg.address, 0x4a | 0x4b) {
             return Err(io::Error::new(
@@ -67,7 +66,7 @@ impl Bno085 {
                     file,
                     sequence: [0; 6],
                 };
-                if let Err(error) = sensor.run(mount, calibration.accel_scale, &stopped, &shared) {
+                if let Err(error) = sensor.run(mount, &stopped, &shared) {
                     tracing::error!(%error, "BNO085 reader stopped");
                 }
                 *shared.lock().unwrap() = None;
@@ -201,7 +200,6 @@ impl Sensor {
     fn run(
         &mut self,
         mount: [f64; 4],
-        accel_scale: f64,
         stop: &AtomicBool,
         latest: &Mutex<Sample>,
     ) -> io::Result<()> {
@@ -241,9 +239,8 @@ impl Sensor {
                     packet_sequence += 1;
                     reports::decode(packet_sequence, received_us, &buffer[..length], |report| {
                         match report {
-                            Report::Accelerometer(mut accel) => {
+                            Report::Accelerometer(accel) => {
                                 report_counts[0] += 1;
-                                accel.value = accel.value.map(|value| value * accel_scale);
                                 attitude.observe_accel(accel);
                             }
                             Report::Gyroscope(gyro) => {
@@ -461,7 +458,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let [w, x, y, z] = crate::imu_calibration::load(&path, nominal).sensor_to_body;
+        let [w, x, y, z] = crate::imu_calibration::load_mount(&path, nominal);
         let (sr, cr) = (roll / 2.0).sin_cos();
         let (sp, cp) = (pitch / 2.0).sin_cos();
         let (sy, cy) = (yaw / 2.0).sin_cos();

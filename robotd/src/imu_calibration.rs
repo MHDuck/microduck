@@ -1,4 +1,4 @@
-//! Persistent BNO085 calibration shared with servo-web.
+//! Persistent BNO085 mounting calibration shared with servo-web.
 use std::io;
 use std::path::Path;
 
@@ -16,62 +16,35 @@ struct TiltReference {
     samples: u64,
 }
 
-#[derive(Deserialize)]
-struct AccelerationReference {
-    mean_g: f64,
-    excess_g: f64,
-    recorded_at: String,
-    samples: u64,
-}
-
-pub(super) struct ImuCalibration {
-    pub(super) sensor_to_body: [f64; 4],
-    pub(super) accel_scale: f64,
-}
-
-pub(super) fn load(path: &Path, nominal: [f64; 4]) -> ImuCalibration {
-    let mut result = ImuCalibration {
-        sensor_to_body: nominal,
-        accel_scale: 1.0,
-    };
+pub(super) fn load_mount(path: &Path, nominal: [f64; 4]) -> [f64; 4] {
     let data = match read_file(path) {
         Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return result,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return nominal,
         Err(error) => {
             tracing::info!(
                 path = %path.display(),
                 kind = ?error.kind(),
                 "BNO085 calibration ignored, using defaults"
             );
-            return result;
+            return nominal;
         }
     };
 
     match data.get("tilt_recorded") {
-        Some(Value::Bool(false)) => {}
+        Some(Value::Bool(false)) => nominal,
         None | Some(Value::Bool(true)) => match calibrated_mount(&data, path, nominal) {
-            Ok(effective) => result.sensor_to_body = effective,
+            Ok(effective) => effective,
             Err(error) => {
                 tracing::info!(path = %path.display(), %error,
                     "BNO085 tilt calibration ignored, using zero offset");
+                nominal
             }
         },
-        Some(_) => tracing::info!(path = %path.display(), "BNO085 invalid tilt_recorded flag"),
-    }
-
-    if let Some(record) = data.get("acceleration").filter(|record| !record.is_null()) {
-        match acceleration_scale(record) {
-            Ok(scale) => {
-                result.accel_scale = scale;
-                tracing::info!(path = %path.display(), scale, "BNO085 acceleration calibration loaded");
-            }
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error,
-                    "BNO085 acceleration calibration ignored, using scale 1.0");
-            }
+        Some(_) => {
+            tracing::info!(path = %path.display(), "BNO085 invalid tilt_recorded flag");
+            nominal
         }
     }
-    result
 }
 
 fn read_file(path: &Path) -> io::Result<Value> {
@@ -87,23 +60,6 @@ fn read_file(path: &Path) -> io::Result<Value> {
         ));
     }
     Ok(value)
-}
-
-fn acceleration_scale(data: &Value) -> io::Result<f64> {
-    let record = AccelerationReference::deserialize(data)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if !(0.8..=1.25).contains(&record.mean_g)
-        || !(0.0..=0.25).contains(&record.excess_g)
-        || (record.excess_g - (record.mean_g - 1.0).max(0.0)).abs() > 1e-6
-        || record.samples < 20
-        || record.recorded_at.is_empty()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid static acceleration measurement",
-        ));
-    }
-    Ok(1.0 / (1.0 + record.excess_g))
 }
 
 fn calibrated_mount(data: &Value, path: &Path, nominal: [f64; 4]) -> io::Result<[f64; 4]> {
@@ -187,17 +143,13 @@ mod tests {
     fn absent_file_and_zero_reference_preserve_nominal_mounting() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("offset.json");
-        let absent = load(&path, NOMINAL);
-        assert_eq!(absent.sensor_to_body, NOMINAL);
-        assert_eq!(absent.accel_scale, 1.0);
+        assert_eq!(load_mount(&path, NOMINAL), NOMINAL);
         std::fs::write(&path, record().to_string()).unwrap();
-        let legacy = load(&path, NOMINAL);
-        assert_eq!(legacy.sensor_to_body, NOMINAL);
-        assert_eq!(legacy.accel_scale, 1.0);
+        assert_eq!(load_mount(&path, NOMINAL), NOMINAL);
         let mut value = record();
         value["sensor_to_body"] = json!(NOMINAL.map(|v| -v));
         std::fs::write(&path, value.to_string()).unwrap();
-        assert_eq!(load(&path, NOMINAL).sensor_to_body, NOMINAL);
+        assert_eq!(load_mount(&path, NOMINAL), NOMINAL);
     }
 
     #[test]
@@ -224,17 +176,13 @@ mod tests {
             let mut record = nonzero.clone();
             record[field] = value;
             std::fs::write(&path, record.to_string()).unwrap();
-            assert_eq!(load(&path, NOMINAL).sensor_to_body, NOMINAL, "{field}");
+            assert_eq!(load_mount(&path, NOMINAL), NOMINAL, "{field}");
         }
         for field in ["samples", "recorded_at"] {
             let mut record = nonzero.clone();
             record.as_object_mut().unwrap().remove(field);
             std::fs::write(&path, record.to_string()).unwrap();
-            assert_eq!(
-                load(&path, NOMINAL).sensor_to_body,
-                NOMINAL,
-                "missing {field}"
-            );
+            assert_eq!(load_mount(&path, NOMINAL), NOMINAL, "missing {field}");
         }
         for data in [
             String::new(),
@@ -252,77 +200,46 @@ mod tests {
                 .replace("\"sensor_to_body\":[", "\"sensor_to_body\":[NaN,"),
         ] {
             std::fs::write(&path, &data).unwrap();
-            assert_eq!(load(&path, NOMINAL).sensor_to_body, NOMINAL, "{data:?}");
+            assert_eq!(load_mount(&path, NOMINAL), NOMINAL, "{data:?}");
         }
     }
 
     #[test]
     fn unreadable_reference_preserves_nominal_mounting() {
         let directory = tempfile::tempdir().unwrap();
-        assert_eq!(load(directory.path(), NOMINAL).sensor_to_body, NOMINAL);
-    }
-
-    fn acceleration_record(mean_g: f64, excess_g: f64) -> Value {
-        json!({
-            "mean_g": mean_g,
-            "excess_g": excess_g,
-            "recorded_at": "2026-12-01T12:00:00Z",
-            "samples": 75
-        })
+        assert_eq!(load_mount(directory.path(), NOMINAL), NOMINAL);
     }
 
     #[test]
-    fn acceleration_and_tilt_share_one_file_and_apply_independently() {
+    fn legacy_acceleration_is_ignored_and_mounting_offset_is_kept() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("offset.json");
         let mut value = record();
         value["roll_rad"] = json!(0.1);
         value["pitch_rad"] = json!(0.2);
         std::fs::write(&path, value.to_string()).unwrap();
-        let mount = load(&path, NOMINAL).sensor_to_body;
+        let mount = load_mount(&path, NOMINAL);
         assert_ne!(mount, NOMINAL);
 
-        value["acceleration"] = acceleration_record(1.114, 0.114);
-        std::fs::write(&path, value.to_string()).unwrap();
-        let calibrated = load(&path, NOMINAL);
-        assert_eq!(calibrated.sensor_to_body, mount);
-        assert!((1.114 * calibrated.accel_scale - 1.0).abs() < 1e-12);
-        assert!(2.0 * calibrated.accel_scale > 1.2);
-
-        value["sensor_to_body"] = json!([1.0, 0.0, 0.0, 0.0]);
-        std::fs::write(&path, value.to_string()).unwrap();
-        let different_mount = load(&path, NOMINAL);
-        assert_eq!(different_mount.sensor_to_body, NOMINAL);
-        assert_eq!(different_mount.accel_scale, calibrated.accel_scale);
-
-        value["tilt_recorded"] = json!(false);
-        std::fs::write(&path, value.to_string()).unwrap();
-        let acceleration_only = load(&path, [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(acceleration_only.sensor_to_body, [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(acceleration_only.accel_scale, calibrated.accel_scale);
-    }
-
-    #[test]
-    fn invalid_or_low_acceleration_reference_keeps_unity_scale() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("offset.json");
-        let mut value = record();
-        value["roll_rad"] = json!(0.1);
-        std::fs::write(&path, value.to_string()).unwrap();
-        let mount = load(&path, NOMINAL).sensor_to_body;
-        for acceleration in [
-            acceleration_record(0.95, 0.0),
-            acceleration_record(0.95, -0.05),
-            acceleration_record(1.114, 0.0),
-            acceleration_record(1.4, 0.4),
-            Value::Null,
-            json!({ "mean_g": 1.05, "excess_g": 0.05 }),
-        ] {
+        let old_acceleration = json!({
+            "mean_g": 1.25,
+            "excess_g": 0.25,
+            "recorded_at": "2026-12-01T12:00:00Z",
+            "samples": 75,
+        });
+        for acceleration in [old_acceleration.clone(), json!({ "mean_g": "invalid" })] {
             value["acceleration"] = acceleration;
             std::fs::write(&path, value.to_string()).unwrap();
-            let calibration = load(&path, NOMINAL);
-            assert_eq!(calibration.sensor_to_body, mount);
-            assert_eq!(calibration.accel_scale, 1.0);
+            assert_eq!(load_mount(&path, NOMINAL), mount);
         }
+
+        let acceleration_only = json!({
+            "version": 1,
+            "driver": "bno085",
+            "tilt_recorded": false,
+            "acceleration": old_acceleration,
+        });
+        std::fs::write(&path, acceleration_only.to_string()).unwrap();
+        assert_eq!(load_mount(&path, NOMINAL), NOMINAL);
     }
 }

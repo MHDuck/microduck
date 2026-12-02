@@ -1,6 +1,6 @@
 # MicroDuck 主板 0.10.8
 
-- servo-web 的 BNO085 面板新增「阈值校准」和实时俯仰、横滚。将鸭子放稳后可采集两秒静止加速度，校准静置读数偏高的问题。`robotd` 下次启动时应用本机记录。阈值校准和安装偏移可分别保存，已有记录会保留。启动日志新增 IMU 姿态初始化诊断。
+- servo-web 的 BNO085 面板支持 4–6 面加速度计芯片校准和实时俯仰、横滚。校准结果存到 BNO085 的 Flash，`robotd` 使用芯片输出。升级后旧的单面缩放系数停止生效，已有安装偏移可以继续使用。启动日志新增 IMU 姿态初始化诊断。
 - 更新行走模型 `walk_v2.14` 和起身模型 `standup_v3.4`，加入左踢腿 `kick_left_net`。修复倾倒保护的恢复超时和地面拾取误报。策略保持 61 维观测、14 维动作，嘴部舵机 ID 34 独立控制。
 - Windows 工厂包可双击 `Update-MicroDuck.cmd` 完整更新，以交付新版 servo-web、主板程序、配置和模型。`Update-MicroDuck-Quick.cmd` 精简更新 `robotd`、`mediad`、`robotd.toml` 和策略模型。已安装的客户主板可通过 APP 获取签名 OTA。
 

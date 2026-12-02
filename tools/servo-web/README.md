@@ -3,10 +3,9 @@
 **当前板端版 v0.19.2：[部署命令与硬件配置](DEPLOY.md)。** 调试台默认端口为 8081；调试期间停止 `padd`、`mediad`、`robotd`、`tofd`，避免它们重新接管硬件。工程位于飞特 FORK 仓库的
 `tools/servo-web`，增加 BNO085 I²C 姿态与 3D 跟随、LSM6DSV16X 角速度、VL53L5CX
 8×8 测距、Hello 播放、5 秒录音和 IMX219 检查 / 拍照。保留 v0.16.0 单颗零点及 ID 对调。
-板端 IMU 面板支持“记录偏移”：先发送站姿、等待站稳，再记录约 2 秒新鲜静止数据，
-把当前姿态作为机身水平参考；`robotd` 下次启动统一校正姿态、重力和角速度。
-记录保存在 `/var/lib/robot/imu-calibration/offset.json`，升级保留，不随运行包分发；
-这与只影响网页显示的“归零”独立。详见 [IMU 俯仰/横滚标定](DEPLOY.md#imu-俯仰横滚标定)。
+板端 IMU 面板支持 BNO085 加速度计芯片校准。依次摆稳并采集 4–6 个方向，将结果保存到芯片 Flash。
+「记录偏移」单独保存机身水平参考到 `/var/lib/robot/imu-calibration/offset.json`，由 `robotd` 启动时读取。
+详见 [BNO085 芯片校准和安装偏移](DEPLOY.md#bno085-芯片校准和安装偏移)。
 
 以下为原调试台功能说明；板端安装以 `DEPLOY.md` 为准。
 `scripts/provision-board.sh` 已默认安装并注册本调试服务；初始化完成后用 `sudo systemctl restart servo-web` 开始调试。

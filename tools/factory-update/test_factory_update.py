@@ -26,6 +26,8 @@ packager = load('factory_packager', ROOT / 'package.py')
 
 
 class FactoryTests(unittest.TestCase):
+    QUICK_FILES = ('bin/robotd', 'bin/mediad', 'deploy/robotd.toml', 'policies/custom.onnx')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -35,6 +37,7 @@ class FactoryTests(unittest.TestCase):
         self.release.mkdir(parents=True)
         self.current = self.root / 'daemon/current'
         self.current.symlink_to(self.release)
+        self.installed_web = self.root / 'home/radxa/microduck/tools/servo-web'
         self.config = self.root / 'etc/robotd.toml'
         self.unit_dir = self.root / 'etc/systemd/system'
         self.sysusers_dir = self.root / 'usr/lib/sysusers.d'
@@ -60,7 +63,6 @@ class FactoryTests(unittest.TestCase):
             self.start_patch(patch.object(installer, name, value))
         self.start_patch(patch.object(installer, 'is_immutable', side_effect=lambda p: p in self.locks))
         self.start_patch(patch.object(installer, 'set_immutable', side_effect=self.set_lock))
-        self.start_patch(patch.object(installer, 'servo_targets', return_value={}))
         self.services = self.start_patch(patch.object(installer, 'systemctl', side_effect=self.systemctl))
         self.start_patch(patch.object(installer.subprocess, 'run'))
         original_copy = installer.copy_atomic
@@ -88,11 +90,23 @@ class FactoryTests(unittest.TestCase):
 
     def systemctl(self, *args):
         self.events.append(('systemctl', *args))
+        if 'LoadState' in args:
+            return 'loaded' if self.installed_web.is_dir() else 'not-found'
+        if 'WorkingDirectory' in args:
+            return str(self.installed_web)
         if 'ExecStart' in args:
+            if args[1] == installer.SERVO_WEB:
+                return f'path=/usr/bin/python3 ; argv[]=/usr/bin/python3 {self.installed_web}/server.py ;'
             return f'path={self.current}/bin/robotd ;'
         if 'ActiveState' in args:
             return self.states.get(args[-1], 'inactive')
         return ''
+
+    def quick_upload(self):
+        quick = self.root / 'quick'
+        for name in self.QUICK_FILES:
+            self.write(quick / name, (self.upload / name).read_text())
+        return quick
 
     def test_success_accepts_edits_and_restores_all_original_locks(self):
         original_locks = set(self.locks)
@@ -154,10 +168,7 @@ class FactoryTests(unittest.TestCase):
     def test_quick_update_restores_write_protection_and_restarts_only_related_services(self):
         self.states.update(dict.fromkeys(('robotd.service', 'mediad.service', 'padd.service',
                                          'configd.service', 'updaterd.service', 'servo-web.service'), 'active'))
-        files = ('bin/robotd', 'bin/mediad', 'deploy/robotd.toml', 'policies/custom.onnx')
-        quick = self.root / 'quick'
-        for name in files:
-            self.write(quick / name, (self.upload / name).read_text())
+        quick = self.quick_upload()
         self.write(quick / 'policies/extra.ONNX', 'another model')
         self.write(self.release / 'bin/configd', 'keep configd')
         before_locks = set(self.locks)
@@ -166,7 +177,7 @@ class FactoryTests(unittest.TestCase):
             installer.apply(quick, {}, quick=True)
 
         safe_to_stop.assert_called_once_with('/run/robotd.sock')
-        for name in (*files, 'policies/extra.ONNX'):
+        for name in (*self.QUICK_FILES, 'policies/extra.ONNX'):
             self.assertEqual((self.release / name).read_bytes(), (quick / name).read_bytes())
         self.assertEqual(self.config.read_bytes(), (quick / 'deploy/robotd.toml').read_bytes())
         self.assertEqual((self.release / 'bin/configd').read_text(), 'keep configd')
@@ -178,6 +189,56 @@ class FactoryTests(unittest.TestCase):
             ('start', '--job-mode=ignore-requirements', 'mediad.service'),
             ('start', '--job-mode=ignore-requirements', 'padd.service'),
         ])
+
+    def test_quick_web_updates_installed_and_release_files_and_restores_active_web(self):
+        quick = self.quick_upload()
+        self.states.update({installer.SERVO_WEB: 'active', 'updaterd.service': 'active'})
+        web = Path('tools/servo-web')
+        self.write(self.installed_web / 'server.py', 'old server')
+        self.write(self.release / web / 'server.py', 'old release server')
+        self.locks.update((self.installed_web / 'server.py', self.release / web / 'server.py'))
+        before_locks = set(self.locks)
+        self.write(self.installed_web / 'directions.json', 'custom directions')
+        self.write(self.installed_web / 'data/snapshot.jpg', 'snapshot')
+        self.write(quick / web / 'server.py', 'new server')
+        self.write(quick / web / 'assets/empty', '')
+        self.write(quick / web / 'defaults/directions.json', 'new defaults')
+
+        installer.apply(quick, {}, quick=True)
+
+        for area in (self.release / web, self.installed_web):
+            self.assertEqual((area / 'server.py').read_text(), 'new server')
+            self.assertEqual((area / 'assets/empty').read_bytes(), b'')
+            self.assertEqual((area / 'defaults/directions.json').read_text(), 'new defaults')
+        self.assertEqual((self.installed_web / 'directions.json').read_text(), 'custom directions')
+        self.assertEqual((self.installed_web / 'data/snapshot.jpg').read_text(), 'snapshot')
+        self.assertEqual(self.locks, before_locks)
+        calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
+        self.assertEqual(calls, [('stop', installer.SERVO_WEB),
+                                 ('start', '--job-mode=ignore-requirements', installer.SERVO_WEB)])
+        self.assertLess(self.events.index(('systemctl', 'stop', installer.SERVO_WEB)),
+                        self.events.index(('copy', self.installed_web / 'server.py')))
+
+    def test_quick_web_without_service_only_updates_release_copy(self):
+        quick = self.quick_upload()
+        name = 'tools/servo-web/server.py'
+        self.write(quick / name, 'new server')
+        installer.apply(quick, {}, quick=True)
+        self.assertEqual((self.release / name).read_text(), 'new server')
+        self.assertFalse(self.installed_web.exists())
+        self.assertTrue(all(call.args[0] == 'show' for call in self.services.call_args_list))
+
+    def test_quick_web_rejects_board_local_data_before_stopping_services(self):
+        quick = self.quick_upload()
+        for name in ('directions.json', 'logs/new.log', 'calib/offset.json', 'data/test.jpg',
+                     'poses/example.json', 'offset.json'):
+            source = quick / 'tools/servo-web' / name
+            self.write(source, 'wrongly included board data')
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, 'board-local servo-web data'):
+                installer.apply(quick, {}, quick=True)
+            source.unlink()
+        self.assertTrue(all(call.args[0] == 'show' for call in self.services.call_args_list))
+        self.assertFalse(list(self.backups.iterdir()))
 
     def test_quick_update_rejects_extra_files_before_stopping_services(self):
         with self.assertRaisesRegex(RuntimeError, 'allows only'):

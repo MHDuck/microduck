@@ -25,6 +25,8 @@ LOG_FILE = None
 ROBOTD = 'robotd.service'
 CLIENTS = ('mediad.service', 'padd.service', 'vision-follow.service')
 SERVO_WEB = 'servo-web.service'
+SERVO_WEB_PATH = Path('tools/servo-web')
+SERVO_WEB_LOCAL_DATA = {'directions.json', 'poses', 'calib', 'logs', 'data'}
 PAYLOAD_DIRS = ('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow',
                 'tools', 'scripts', 'systemd', 'docs')
 BINARIES = ('robotd', 'mediad', 'padd', 'updaterd', 'btd', 'configd', 'robotctl',
@@ -161,17 +163,23 @@ def validate_quick_payload(upload, files):
     names = {source.relative_to(upload) for source in files}
     required = {Path('bin/robotd'), Path('bin/mediad'), Path('deploy/robotd.toml')}
     models = {name for name in names if name.parent == Path('policies') and name.suffix.lower() == '.onnx'}
+    web = {name for name in names if SERVO_WEB_PATH in name.parents}
     if required - names:
         raise RuntimeError('Missing quick update files: ' + ', '.join(map(str, sorted(required - names))))
-    if not models or names != required | models:
-        raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, robotd.toml and those models.')
-    for source in files:
-        if not source.stat().st_size:
-            raise RuntimeError(f'Empty quick update file: {source.relative_to(upload)}')
+    if not models or names != required | models | web:
+        raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, robotd.toml, '
+                           'those models, and tools/servo-web runtime files.')
+    if any(name.relative_to(SERVO_WEB_PATH).parts[0].lower() in SERVO_WEB_LOCAL_DATA
+           or name.name.lower() == 'offset.json' for name in web):
+        raise RuntimeError('Quick update preserves board-local servo-web data. Remove it from the package.')
+    for name in sorted(required | models):
+        if not (upload / name).stat().st_size:
+            raise RuntimeError(f'Empty quick update file: {name}')
+    return bool(web)
 
 
 def servo_targets(upload):
-    source_dir = upload / 'tools/servo-web'
+    source_dir = upload / SERVO_WEB_PATH
     if not source_dir.is_dir() or systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') == 'not-found':
         return {}
     directory = Path(systemctl('show', SERVO_WEB, '-p', 'WorkingDirectory', '--value'))
@@ -208,8 +216,7 @@ def apply(upload, updater, *, quick=False):
         raise RuntimeError('robotd.service uses a custom program or configuration path.')
     upload = upload.resolve(strict=True)
     files = payload_files(upload)
-    if quick:
-        validate_quick_payload(upload, files)
+    quick_web = validate_quick_payload(upload, files) if quick else False
     targets = {}
     for source in files:
         name = source.relative_to(upload)
@@ -235,6 +242,8 @@ def apply(upload, updater, *, quick=False):
         targets[CONFIG] = targets[release / 'deploy/robotd.toml']
     units = (ROBOTD, *CLIENTS) if quick else (ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
                                             'tofd.service', *CLIENTS, SERVO_WEB)
+    if quick_web and systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') != 'not-found':
+        units += (SERVO_WEB,)
     states = {unit: systemctl('show', '-p', 'ActiveState', '--value', unit) for unit in units}
     services = [unit for unit, state in states.items()
                 if state in ('active', 'activating', 'reloading', 'refreshing')]
@@ -258,7 +267,8 @@ def apply(upload, updater, *, quick=False):
             if states[ROBOTD] != 'deactivating':
                 wait_until_safe_to_stop(updater.get('robot_socket', '/run/robotd.sock'))
             systemctl('stop', ROBOTD)
-        targets.update(servo_targets(upload))
+        if not quick or quick_web:
+            targets.update(servo_targets(upload))
         for target in targets:
             if target.is_symlink() or (target.exists() and not target.is_file()):
                 raise RuntimeError(f'Unexpected destination: {target}')

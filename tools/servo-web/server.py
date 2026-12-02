@@ -449,12 +449,16 @@ async def imu_calibration_api(request):
         return JSONResponse({"error": "仅接受同源网页操作"}, status_code=403, headers=headers)
     try:
         body = await request.json()
-        if body != {} and body != {"kind": "acceleration"}:
-            raise ValueError('请发送 {} 或 {"kind":"acceleration"}。标定数据来自实机采样')
+        if body not in ({}, {"kind": "acceleration-start"}, {"kind": "acceleration-face"},
+                        {"kind": "acceleration-save"}):
+            raise ValueError("请求了未知的 IMU 标定操作")
     except (ValueError, TypeError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400, headers=headers)
     try:
-        value = await asyncio.to_thread(imu_calibration.calibrate, IMU_SERVICE, body.get("kind", "tilt"))
+        if body:
+            result = await asyncio.to_thread(imu_calibration.calibrate_acceleration, IMU_SERVICE, body["kind"])
+            return JSONResponse({**imu_calibration.status(IMU_SERVICE), **result}, headers=headers)
+        value = await asyncio.to_thread(imu_calibration.calibrate, IMU_SERVICE)
     except imu_calibration.CalibrationError as exc:
         result = imu_calibration.status(IMU_SERVICE)
         result["error"] = str(exc)
@@ -464,6 +468,7 @@ async def imu_calibration_api(request):
         result["error"] = f"IMU 标定未保存：{exc}"
         return JSONResponse(result, status_code=500, headers=headers)
     return JSONResponse({"supported": True, "calibration": value,
+                         **imu_calibration.acceleration_progress(IMU_SERVICE),
                          "message": "IMU 标定已保存，robotd 下次启动时生效"}, headers=headers)
 
 
