@@ -544,6 +544,7 @@ impl Controller {
                         unix_us,
                         inference_us: at.elapsed().as_micros() as u64,
                         observation,
+                        effective_twist: effective.twist,
                         action: result.as_ref().ok().copied(),
                         inference_error: result.as_ref().err().map(ToString::to_string),
                         scale: None,

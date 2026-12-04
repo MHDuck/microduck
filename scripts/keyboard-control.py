@@ -765,7 +765,7 @@ class WalkTestLog:
 
     def read(self, reader):
         ended = False
-        last_roll_sync = None
+        last_motion_sync = None
         try:
             for line in reader:
                 if not line.endswith(b"\n"):
@@ -775,12 +775,13 @@ class WalkTestLog:
                     diagnostic = line.startswith((b'{"type":"standup_status",', b'{"type":"servo_error",',
                                                   b'{"type":"imu_diagnostic",'))
                     # Retain the seconds before a sudden power loss without syncing every control tick.
-                    if line.startswith(b'{"type":"roulade",') or (last_roll_sync is not None and diagnostic):
+                    motion = line.startswith((b'{"type":"roulade",', b'{"type":"roller",'))
+                    if motion or (last_motion_sync is not None and diagnostic):
                         now = time.monotonic()
-                        if last_roll_sync is None or now - last_roll_sync >= 0.5:
+                        if last_motion_sync is None or now - last_motion_sync >= 0.5:
                             self.file.flush()
                             os.fdatasync(self.file.fileno())
-                            last_roll_sync = now
+                            last_motion_sync = now
                     if diagnostic:
                         self.file.flush()
                 ended = line == b'{"type":"stream_end"}\n'
@@ -819,7 +820,7 @@ def main():
     parser.add_argument("--socket", default="/run/robotd.sock",
                         help="默认 socket 的 Enter/退出会重启/停止 robotd；自定义 socket 只请求起身/卸力。")
     parser.add_argument("--log-dir", default="logs", help="电流 CSV 日志目录，默认当前目录下的 logs。")
-    parser.add_argument("--testlog", action="store_true", help="将起身、Walk、前翻滚和舵机/IMU 诊断写入登录用户的 ~/log。")
+    parser.add_argument("--testlog", action="store_true", help="将起身、步行、轮滑、前翻滚和舵机/IMU 诊断写入登录用户的 ~/log。")
     parser.add_argument("--walk-voice", action="store_true",
                         help="启动时开启行走连续发声；运行中按 H 可随时切换。")
     parser.add_argument("--voice-emotions", default=DEFAULT_WALK_EMOTIONS,

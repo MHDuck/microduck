@@ -1,4 +1,4 @@
-//! Opt-in Walk, StandUp and Roulade telemetry. Serialization runs on the IPC task.
+//! Opt-in locomotion, StandUp and Roulade telemetry. Serialization runs on the IPC task.
 
 use std::io;
 use std::path::Path;
@@ -7,9 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use duck_control::io::{IoError, ServoReadFailure};
 use duck_control::model::MOUTH_INDEX;
-use duck_control::policy::Net;
+use duck_control::policy::{JointAlignment, Net};
 use duck_control::{ACTION_LEN, ImuData, JOINT_IDS, JOINT_NAMES, NUM_JOINTS, OBS_LEN, Observation};
 use duck_ipc_proto as proto;
+use robotd_params::Mode;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::io::{BufReader, Lines};
@@ -20,7 +21,8 @@ pub const SUBSCRIBE: &str = "robot.testlog.subscribe";
 pub const BUFFER: usize = 128;
 
 pub struct Capture {
-    walk_model: Option<Arc<Model>>,
+    locomotion_model: Arc<Model>,
+    locomotion_kind: FrameKind,
     stand_model: Option<Arc<Model>>,
     roulade_model: Option<Arc<Model>>,
     pub enabled: bool,
@@ -37,6 +39,7 @@ pub struct Sample {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     Walk,
+    Roller,
     Standup,
     Roulade,
 }
@@ -45,14 +48,29 @@ pub enum FrameKind {
 pub struct Model {
     path: String,
     sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_rad: Option<[f64; NUM_JOINTS]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset_rad: Option<[f64; NUM_JOINTS]>,
 }
 
 impl Capture {
-    pub fn new(walk: Option<&Path>, stand: Option<&Path>, roulade: Option<&Path>) -> Self {
+    pub fn new(
+        mode: Mode,
+        locomotion: &Path,
+        alignment: JointAlignment,
+        stand: Option<&Path>,
+        roulade: Option<&Path>,
+    ) -> Self {
+        let (locomotion_kind, alignment) = match mode {
+            Mode::Walk => (FrameKind::Walk, None),
+            Mode::Roller => (FrameKind::Roller, Some(alignment)),
+        };
         Self {
-            walk_model: walk.map(Model::load),
-            stand_model: stand.map(Model::load),
-            roulade_model: roulade.map(Model::load),
+            locomotion_model: Model::load(locomotion, alignment),
+            locomotion_kind,
+            stand_model: stand.map(|path| Model::load(path, None)),
+            roulade_model: roulade.map(|path| Model::load(path, None)),
             enabled: false,
             standup: false,
             sample: None,
@@ -61,7 +79,7 @@ impl Capture {
 
     pub fn selected(&self, net: Net) -> Option<(Arc<Model>, FrameKind)> {
         let (model, kind) = match net {
-            Net::Walk => (&self.walk_model, FrameKind::Walk),
+            Net::Walk => return Some((Arc::clone(&self.locomotion_model), self.locomotion_kind)),
             Net::Stand if self.standup => (&self.stand_model, FrameKind::Standup),
             Net::Roulade => (&self.roulade_model, FrameKind::Roulade),
             _ => return None,
@@ -71,7 +89,7 @@ impl Capture {
 }
 
 impl Model {
-    fn load(path: &Path) -> Arc<Self> {
+    fn load(path: &Path, alignment: Option<JointAlignment>) -> Arc<Self> {
         Arc::new(Self {
             path: path.display().to_string(),
             sha256: std::fs::read(path).ok().map(|bytes| {
@@ -80,8 +98,45 @@ impl Model {
                     .map(|b| format!("{b:02x}"))
                     .collect()
             }),
+            home_rad: alignment.map(|alignment| alignment.home),
+            offset_rad: alignment.map(|alignment| alignment.offset),
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn locomotion_capture_uses_the_active_mode_and_model_alignment() {
+    let model = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(model.path(), b"test model").unwrap();
+    let alignment = JointAlignment {
+        home: [0.25; NUM_JOINTS],
+        offset: [0.125; NUM_JOINTS],
+    };
+    let capture = Capture::new(
+        robotd_params::Mode::Roller,
+        model.path(),
+        alignment,
+        None,
+        None,
+    );
+    let (meta, kind) = capture.selected(Net::Walk).unwrap();
+    assert!(kind == FrameKind::Roller);
+    assert_eq!(meta.path, model.path().display().to_string());
+    assert_eq!(meta.sha256.as_ref().unwrap().len(), 64);
+    assert_eq!(meta.home_rad, Some(alignment.home));
+    assert_eq!(meta.offset_rad, Some(alignment.offset));
+
+    let capture = Capture::new(
+        robotd_params::Mode::Walk,
+        model.path(),
+        alignment,
+        None,
+        None,
+    );
+    let (meta, kind) = capture.selected(Net::Walk).unwrap();
+    assert!(kind == FrameKind::Walk);
+    assert!(meta.home_rad.is_none() && meta.offset_rad.is_none());
 }
 
 fn serialize_observation<S: Serializer>(
@@ -104,6 +159,7 @@ pub struct Inference {
     pub inference_us: u64,
     #[serde(serialize_with = "serialize_observation")]
     pub observation: Observation,
+    pub effective_twist: [f64; 3],
     pub action: Option<[f32; ACTION_LEN]>,
     pub inference_error: Option<String>,
     pub scale: Option<f64>,
@@ -117,6 +173,7 @@ pub struct Frame {
     pub monotonic_us: u64,
     pub period_us: u64,
     pub model: Arc<Model>,
+    pub drive_mode: &'static str,
     pub policy: &'static str,
     #[serde(flatten)]
     pub inference: Inference,
@@ -132,11 +189,13 @@ pub struct Frame {
     pub write_error: Option<String>,
     pub limits: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub roll_feedback: Option<RouladeFeedback>,
+    pub roll_feedback: Option<MotionFeedback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roller_feedback: Option<MotionFeedback>,
 }
 
-#[derive(Serialize, Clone)]
-pub struct RouladeFeedback {
+#[derive(Serialize, Clone, Copy)]
+pub struct MotionFeedback {
     pub imu_used: ImuData,
     pub imu_before_filter: Option<ImuData>,
     pub imu_sequence: Option<u64>,
@@ -398,6 +457,7 @@ mod imu_tests {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     Walk(Frame),
+    Roller(Frame),
     Standup(Frame),
     Roulade(Frame),
     StandupStatus(StandupStatus),
@@ -407,6 +467,7 @@ pub enum Record {
 
 pub async fn stream(
     id: proto::Id,
+    mode: Mode,
     mut rx: Receiver<Record>,
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut writer: OwnedWriteHalf,
@@ -417,8 +478,8 @@ pub async fn stream(
         "unix_us": unix_us(),
         "pid": std::process::id(),
         "build": proto::build_info!(),
-        "drive_mode": "walk",
-        "streams": ["walk", "standup", "roulade", "standup_status", "servo_error", "imu_diagnostic"],
+        "drive_mode": mode.as_str(),
+        "streams": ["walk", "roller", "standup", "roulade", "standup_status", "servo_error", "imu_diagnostic"],
         "joint_ids": JOINT_IDS,
         "joint_names": JOINT_NAMES,
         "action_joint_ids": JOINT_IDS.into_iter().enumerate()

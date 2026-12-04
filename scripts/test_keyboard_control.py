@@ -236,25 +236,26 @@ class KeyboardControlTests(unittest.TestCase):
             self.assertIn("[robotd 故障] " + summary, output.getvalue())
             self.assertIn(frame, output.getvalue())
 
-    def test_roll_log_syncs_first_frame_and_limits_sync_frequency(self):
+    def test_motion_log_syncs_first_frame_and_limits_sync_frequency(self):
         recorder = object.__new__(keyboard_control.WalkTestLog)
         recorder.file_lock = threading.Lock()
-        lines = [
-            b'{"type":"walk","tick":1}\n',
-            b'{"type":"roulade","tick":2}\n',
-            b'{"type":"roulade","tick":3}\n',
-            b'{"type":"servo_error","tick":4}\n',
-            b'{"type":"stream_end"}\n',
-        ]
-        with tempfile.TemporaryFile() as output:
-            recorder.file = output
-            with patch.object(time, "monotonic", side_effect=(1.0, 1.2, 1.5)), \
-                    patch.object(os, "fdatasync", create=True) as sync:
-                recorder.read(iter(lines))
-                self.assertEqual(sync.call_count, 2)
-                sync.assert_called_with(output.fileno())
-            output.seek(0)
-            self.assertEqual(output.read(), b"".join(lines))
+        for motion in (b"roulade", b"roller"):
+            lines = [
+                b'{"type":"walk","tick":1}\n',
+                b'{"type":"%s","tick":2}\n' % motion,
+                b'{"type":"%s","tick":3}\n' % motion,
+                b'{"type":"servo_error","tick":4}\n',
+                b'{"type":"stream_end"}\n',
+            ]
+            with self.subTest(motion=motion), tempfile.TemporaryFile() as output:
+                recorder.file = output
+                with patch.object(time, "monotonic", side_effect=(1.0, 1.2, 1.5)), \
+                        patch.object(os, "fdatasync", create=True) as sync:
+                    recorder.read(iter(lines))
+                    self.assertEqual(sync.call_count, 2)
+                    sync.assert_called_with(output.fileno())
+                output.seek(0)
+                self.assertEqual(output.read(), b"".join(lines))
 
     def test_checksum_parser_validates_frame_before_naming_a_servo(self):
         def line(frame):

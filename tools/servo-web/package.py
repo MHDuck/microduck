@@ -9,12 +9,25 @@ files = ["server.py", "feetech.py", "imu_bridge.py", "imu_bus.py", "imu_attitude
          "board_sensors.py", "board_media.py", "board_panel.js", "imu_calibration.py", "index.html",
          "requirements.txt", "requirements-board.txt", "deploy-board.sh", "README.md",
          "DEPLOY.md", "NOTICE-board.md"]
-def runtime_files():
+def runtime_files(source=root):
     names = list(files)
     for directory in ("model", "defaults", "assets", "vendor", "licenses"):
-        names.extend(path.relative_to(root).as_posix() for path in (root / directory).rglob("*") if path.is_file())
+        names.extend(path.relative_to(source).as_posix() for path in (source / directory).rglob("*") if path.is_file())
     # IMU offsets belong to one robot, even if copied into an asset/default folder.
     return sorted(name for name in names if Path(name).name != "offset.json")
+
+
+def build_archive(archive, source=root):
+    mirrors = source / "cn-mirrors.sh"
+    if not mirrors.is_file():
+        mirrors = source.parent.parent / "scripts/cn-mirrors.sh"
+    if not mirrors.is_file():
+        mirrors = root.parents[1] / "scripts/cn-mirrors.sh"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(mirrors, arcname="cn-mirrors.sh", recursive=False)
+        for name in runtime_files(source):
+            bundle.add(source / name, arcname=name, recursive=False)
+    return hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
 def main():
@@ -29,11 +42,7 @@ def main():
     output = root / "dist"
     output.mkdir(exist_ok=True)
     archive = output / "servo-web-board.tar.gz"
-    with tarfile.open(archive, "w:gz") as bundle:
-        bundle.add(root.parents[1] / "scripts/cn-mirrors.sh", arcname="cn-mirrors.sh", recursive=False)
-        for name in runtime_files():
-            bundle.add(root / name, arcname=name, recursive=False)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    digest = build_archive(archive)
     (output / "servo-web-board.tar.gz.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
     print(f"{archive}\n{archive.stat().st_size:,} bytes\nSHA256 {digest}")
 

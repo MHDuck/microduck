@@ -1557,15 +1557,19 @@ fn build_controller(
                     limp_fall,
                     "policy loaded"
                 );
+                #[cfg(feature = "testlog")]
+                let capture = testlog::Capture::new(
+                    policy_cfg.mode,
+                    &paths.walk,
+                    policy.joint_alignment(duck_control::policy::Net::Walk),
+                    paths.stand.as_deref(),
+                    paths.roulade.as_deref(),
+                );
                 let controller = Controller::new(policy, tuning, skills);
                 #[cfg(feature = "testlog")]
                 let controller = {
                     let mut controller = controller;
-                    controller.testlog = Some(testlog::Capture::new(
-                        (policy_cfg.mode == Mode::Walk).then_some(paths.walk.as_path()),
-                        paths.stand.as_deref(),
-                        paths.roulade.as_deref(),
-                    ));
+                    controller.testlog = Some(capture);
                     controller
                 };
                 Some(controller)
@@ -3578,28 +3582,31 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
         #[cfg(feature = "testlog")]
         if let Some((sample, sensors)) = policy_log {
-            let roll_feedback = (sample.kind == testlog::FrameKind::Roulade).then(|| {
-                let imu = safety.imu();
-                let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
-                testlog::RouladeFeedback {
-                    imu_used: sensors.imu,
-                    imu_before_filter: if imu_read == Some(true) {
-                        imu.unfiltered_sample()
-                    } else {
-                        None
-                    },
-                    imu_sequence: imu.sample_sequence(),
-                    imu_stale_run: imu.stale().run,
-                    servo_fresh: fresh.is_some(),
-                    servo_supply_current_a: fresh.as_ref().and_then(|s| s.input_current_a),
-                    cached_battery_v: (battery_v > 0.0).then_some(battery_v),
-                }
-            });
+            use testlog::FrameKind;
+            let feedback =
+                matches!(sample.kind, FrameKind::Roulade | FrameKind::Roller).then(|| {
+                    let imu = safety.imu();
+                    let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+                    testlog::MotionFeedback {
+                        imu_used: sensors.imu,
+                        imu_before_filter: if imu_read == Some(true) {
+                            imu.unfiltered_sample()
+                        } else {
+                            None
+                        },
+                        imu_sequence: imu.sample_sequence(),
+                        imu_stale_run: imu.stale().run,
+                        servo_fresh: fresh.is_some(),
+                        servo_supply_current_a: fresh.as_ref().and_then(|s| s.input_current_a),
+                        cached_battery_v: (battery_v > 0.0).then_some(battery_v),
+                    }
+                });
             let frame = testlog::Frame {
                 tick: state.ticks.load(Ordering::Relaxed),
                 monotonic_us: tick_start.duration_since(state.started).as_micros() as u64,
                 period_us: period.as_micros() as u64,
                 model: sample.model,
+                drive_mode: policy_cfg.mode.as_str(),
                 policy: policy_label,
                 inference: sample.inference,
                 requested_twist: snapshot.command.twist,
@@ -3617,12 +3624,14 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     .map(|limit| limit_name(*limit))
                     .chain(forward_limited.then_some("tof_obstacle"))
                     .collect(),
-                roll_feedback,
+                roll_feedback: feedback.filter(|_| sample.kind == FrameKind::Roulade),
+                roller_feedback: feedback.filter(|_| sample.kind == FrameKind::Roller),
             };
             let _ = state.testlog_tx.send(match sample.kind {
-                testlog::FrameKind::Walk => testlog::Record::Walk(frame),
-                testlog::FrameKind::Standup => testlog::Record::Standup(frame),
-                testlog::FrameKind::Roulade => testlog::Record::Roulade(frame),
+                FrameKind::Walk => testlog::Record::Walk(frame),
+                FrameKind::Roller => testlog::Record::Roller(frame),
+                FrameKind::Standup => testlog::Record::Standup(frame),
+                FrameKind::Roulade => testlog::Record::Roulade(frame),
             });
         }
 
@@ -4104,7 +4113,9 @@ async fn handle(
             && request.jsonrpc == proto::JSONRPC_VERSION
             && let Some(id) = request.id.clone()
         {
-            return testlog::stream(id, state.testlog_tx.subscribe(), lines, write_half).await;
+            let mode = mode_of(state.mode.load(Ordering::Relaxed));
+            return testlog::stream(id, mode, state.testlog_tx.subscribe(), lines, write_half)
+                .await;
         }
 
         let call = request.as_call();
@@ -5206,6 +5217,7 @@ mod tests {
                         standup_frames += 1;
                     }
                     testlog::Record::Walk(_) => panic!("unexpected Walk frame"),
+                    testlog::Record::Roller(_) => panic!("unexpected Roller frame"),
                     testlog::Record::Roulade(_) => panic!("unexpected Roulade frame"),
                     testlog::Record::ServoError(_) | testlog::Record::ImuDiagnostic(_) => {}
                 }

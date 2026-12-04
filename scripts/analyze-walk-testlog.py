@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report StandUp outcomes and compare Walk and Roulade ONNX output with joint feedback."""
+"""Report StandUp outcomes and compare Walk, Roller and Roulade ONNX output with joint feedback."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -27,7 +27,7 @@ def load(path):
                 if (record["schema"], record["observation_len"], record["action_len"]) != (1, 61, 14):
                     raise ValueError("不支持的日志版本或 ONNX 张量维度")
                 sessions.append((record, []))
-            elif kind in ("walk", "standup", "roulade"):
+            elif kind in ("walk", "roller", "standup", "roulade"):
                 if not sessions or len(record["observation"]) != 61 or (
                     record["action"] is not None and len(record["action"]) != 14
                 ):
@@ -189,18 +189,18 @@ def report_standup(sessions, events):
     return len(events) or 1
 
 
-def report_roulade(sessions):
+def report_motion(sessions, kind, title, feedback):
     total = 0
     for header, frames in sessions:
-        frames = [frame for frame in frames if frame["type"] == "roulade"]
+        frames = [frame for frame in frames if frame["type"] == kind]
         if not frames:
             continue
         total += len(frames)
-        print(f"\n## 前翻滚 · robotd {header['pid']}")
+        print(f"\n## {title} · robotd {header['pid']}")
         for path, digest in sorted({(f["model"]["path"], f["model"]["sha256"] or "未知") for f in frames}):
             print(f"- 模型 {path}，SHA-256 {digest}")
         for label, matches in (
-            ("无新舵机反馈", [f for f in frames if not f["roll_feedback"]["servo_fresh"]]),
+            ("无新舵机反馈", [f for f in frames if not f[feedback]["servo_fresh"]]),
             ("IMU 缺样或复用", [f for f in frames if not f["imu_fresh"]]),
             ("推理错误", [f for f in frames if f["inference_error"]]),
             ("非有限输入或输出", [f for f in frames if None in f["observation"] or None in (f["action"] or ())]),
@@ -212,8 +212,8 @@ def report_roulade(sessions):
                 timespec="milliseconds") if first is not None else "—"
             print(f"- {label} {len(matches)} / {len(frames)} 帧，首次 {stamp}。")
         pairs = [(a, b) for a, b in zip(frames, frames[1:])
-                 if b["tick"] == a["tick"] + 1 and b["roll_feedback"]["servo_fresh"]]
-        fresh = [f for f in frames if f["roll_feedback"]["servo_fresh"]]
+                 if b["tick"] == a["tick"] + 1 and b[feedback]["servo_fresh"]]
+        fresh = [f for f in frames if f[feedback]["servo_fresh"]]
         print("| 舵机 | 峰值绝对电流 (mA) | 下发目标到下一拍实测误差 P95 (rad) |")
         print("| --- | ---: | ---: |")
         for slot, ident in enumerate(header["joint_ids"]):
@@ -225,10 +225,11 @@ def report_roulade(sessions):
 
 
 def report(sessions, events, standup_events, hardware_events):
-    print("# Walk、起身与前翻滚诊断")
+    print("# Walk、轮滑、起身与前翻滚诊断")
     report_hardware(sessions, hardware_events)
     diagnosed = report_standup(sessions, standup_events)
-    roll_samples = report_roulade(sessions)
+    roll_samples = report_motion(sessions, "roulade", "前翻滚", "roll_feedback")
+    roller_samples = report_motion(sessions, "roller", "轮滑", "roller_feedback")
     print("\n## Walk 闭环")
     print("相邻拍指标均为绝对变化的 P95；角度用 rad，原始 ONNX 动作用模型单位。"
           "舵机反馈在本拍下发之前读取，因此用下一拍反馈计算跟踪误差。")
@@ -265,7 +266,7 @@ def report(sessions, events, standup_events, hardware_events):
             print(f"拍间隔中位数 {median(periods) / 1000:.2f} ms，最长 {max(periods) / 1000:.2f} ms，限制事件 {dict(limits)}。")
         for twist, pairs in sorted(groups.items(), key=lambda item: len(item[1]), reverse=True):
             compare(header, twist, pairs)
-    return samples or roll_samples or diagnosed or len(hardware_events)
+    return samples or roll_samples or roller_samples or diagnosed or len(hardware_events)
 
 
 def replay(path, sessions):
@@ -299,7 +300,7 @@ def main():
     try:
         sessions, events, standup_events, hardware_events = load(args.log)
         if not report(sessions, events, standup_events, hardware_events):
-            parser.exit(1, "日志没有硬件诊断、起身诊断或 Walk / 前翻滚推理帧。\n")
+            parser.exit(1, "日志没有硬件诊断、起身诊断或 Walk / 轮滑 / 前翻滚推理帧。\n")
         if args.model:
             replay(args.model, sessions)
     except (OSError, ValueError, KeyError, ImportError) as error:
