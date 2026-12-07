@@ -234,8 +234,10 @@ boundary matters more than hardening the dispatcher.**
 `configd` needs root for a narrow reason: NM's connection-modify and logind's `Reboot` are both
 polkit-gated, there is **no polkit on this image**, and systemd denies both to a session-less
 non-root caller. The alternative was installing a JS policy engine to authorise two calls. Unlike
-`robotd` it touches no hardware, so its unit sandboxes it properly — `ProtectSystem=strict`, one
-writable path, `AF_UNIX` only, empty `CapabilityBoundingSet`. `CAP_SYS_BOOT` is deliberately absent:
+`robotd` it opens no hardware devices. The unit uses `ProtectSystem=strict` and `AF_UNIX`.
+Its writable paths cover the persistent configuration/model library, local sockets and
+`/etc/robot`. The model worker uses its sole capability, `CAP_LINUX_IMMUTABLE`, to restore
+existing write protection around an atomic model configuration change. `CAP_SYS_BOOT` is deliberately absent:
 logind performs the reboot and `configd` only asks, so a capability there would permit the unclean
 `reboot(2)` this design exists to avoid.
 

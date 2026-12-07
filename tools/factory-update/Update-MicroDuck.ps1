@@ -27,7 +27,7 @@ try {
         Get-Item -LiteralPath $installer
         if ($Quick) {
             Write-Host '精简更新模式'
-            foreach ($name in @('bin/robotd', 'bin/mediad', 'deploy/robotd.toml')) {
+            foreach ($name in @('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service', 'deploy/robotd.toml')) {
                 $path = Join-Path $PSScriptRoot $name
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少精简更新文件 $name。" }
                 Get-Item -LiteralPath $path

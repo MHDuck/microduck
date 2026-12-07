@@ -126,6 +126,10 @@ def package(artifact, apk, output, *, replace=False):
         version = tomllib.loads((stage / 'version.toml').read_text(encoding='utf-8'))['version']
         if not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError(f'Expected a stable release version, got {version}')
+        for name in ('bin/mediad', 'bin/configd', 'systemd/configd.service'):
+            source = stage / name
+            if not source.is_file() or not source.stat().st_size:
+                raise ValueError(f'Missing board file for APP model management: {name}')
         for name in ('Install-Board.py', 'Update-MicroDuck.ps1', 'Update-MicroDuck.cmd', 'Update-MicroDuck-Quick.cmd',
                      'MicroDuck.SshSession.exe', 'README.txt'):
             shutil.copyfile(TEMPLATE / name, stage / name)

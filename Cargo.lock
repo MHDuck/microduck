@@ -2498,6 +2498,7 @@ dependencies = [
  "clap",
  "duck-detect",
  "duck-ipc-proto",
+ "futures-util",
  "glib",
  "gstreamer",
  "gstreamer-app",

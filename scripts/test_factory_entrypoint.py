@@ -40,9 +40,11 @@ class FactoryEntrypointTests(unittest.TestCase):
             'version.toml': b'version = "9.8.7"\n',
             'bin/robotd': b'fixture robotd',
             'bin/mediad': b'fixture mediad',
+            'bin/configd': b'fixture configd',
             'policies/rollerswalk_v1.0.onnx': b'fixture ONNX',
             'deploy/robotd.toml': b'[policy]\nmode = "walk"\n',
             'systemd/robotd.service': b'[Service]\nExecStart=/opt/robot/daemon/current/bin/robotd\n',
+            'systemd/configd.service': b'[Service]\nExecStart=/opt/robot/daemon/current/bin/configd\n',
             'scripts/keyboard-control.py': b'# fixture keyboard\n',
             'speech/prepare.py': b'# replaced by the factory helper\n',
             'speech/catalog.json': b'{"default":"factory-test"}',
@@ -142,6 +144,14 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         self.assertFalse(self.builder_log.exists())
         self.assert_inputs_preserved()
         self.assertTrue(self.archive.is_file())
+
+    def test_missing_model_service_unit_blocks_factory_package(self):
+        del self.payload['systemd/configd.service']
+        self.write_artifact()
+        result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('systemd/configd.service', result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_old_artifact_with_mixed_keyword_files_is_rejected_before_factory_build(self):
         self.payload['speech/keywords_raw.txt'] = b'word @word\n'

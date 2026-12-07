@@ -36,4 +36,14 @@ secret*
 /tools/board-console/dist/
 /vision_follow/wheels/
 
-/APP
+# Version the Android client and the model worker embedded in configd. Keep local
+# companion packages, build products and third-party downloads out of releases.
+/APP/*
+!/APP/.gitignore
+!/APP/README.md
+!/APP/android/
+!/APP/tests/
+!/APP/board/
+/APP/board/*
+!/APP/board/duck_app_server.py
+!/APP/board/test_duck_app_server.py

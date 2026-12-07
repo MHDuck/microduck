@@ -20,12 +20,14 @@
 pub mod audio_http;
 pub mod config;
 pub mod diagnostics;
+mod model_http;
 pub mod orientation;
 pub mod producer;
 pub mod route;
 pub mod session;
 pub mod upstream;
 pub mod web;
+mod web_api;
 
 /// The GStreamer pipeline and the datachannel. Linux only — see the crate manifest for why the
 /// gate is by target rather than by feature.

@@ -1,0 +1,31 @@
+MicroDuck includes the following unmodified third-party software and model:
+
+Vosk Android 0.3.75 — Alpha Cephei Inc.
+https://github.com/alphacep/vosk-api — Apache License 2.0 (Apache-2.0.txt).
+
+vosk-model-small-cn-0.22 — Alpha Cephei Inc.
+https://alphacephei.com/vosk/models — Apache License 2.0 (Apache-2.0.txt).
+
+vosk-model-small-en-us-0.15 — Alpha Cephei Inc.
+https://alphacephei.com/vosk/models — Apache License 2.0 (Apache-2.0.txt).
+
+Java Native Access (JNA) 5.18.1 — JNA contributors.
+https://github.com/java-native-access/jna — dual licensed; MicroDuck uses the Apache License 2.0 option. See JNA.txt and Apache-2.0.txt.
+
+The prebuilt native libraries also include the following components.
+Their original copyright and license notices are reproduced in the named files:
+
+libffi, as bundled in JNA 5.18.1 — libffi.txt.
+https://github.com/java-native-access/jna/tree/5.18.1/native/libffi
+
+OpenBLAS 0.3.20 — OpenBLAS.txt.
+https://github.com/OpenMathLib/OpenBLAS/tree/v0.3.20
+
+CLAPACK 3.2.1 and its libf2c runtime — CLAPACK.txt and libf2c.txt.
+https://github.com/alphacep/clapack/tree/v3.2.1
+
+Kaldi, Vosk Android branch — Kaldi.txt and Apache-2.0.txt.
+https://github.com/alphacep/kaldi/tree/vosk-android
+
+OpenFST, Alpha Cephei fork — OpenFST.txt and Apache-2.0.txt.
+https://github.com/alphacep/openfst

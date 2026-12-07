@@ -19,6 +19,7 @@ description = "Camera, mic, WebRTC — and the remote gateway"
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 sounds = { path = "../sounds" }
 base64 = "0.22"
+futures-util = "0.3.33"
 serde.workspace = true
 # `[media]` and `[detect]` in /etc/robot/robotd.toml — what this daemon streams, and what it looks
 # for. The same crate `robotd` parses that file with and the same one `robotctl configure` edits it

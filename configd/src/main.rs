@@ -13,8 +13,11 @@ use configd::power;
 use configd::store::Store;
 use configd::{pad, units};
 use duck_ipc_proto as proto;
+use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+mod models;
 
 /// Owner and group read/write, nothing for others — the same as every other socket here. This
 /// is the first layer of access control: reaching the socket at all requires the group.
@@ -156,6 +159,7 @@ struct Service {
     pads: Arc<dyn Pads>,
     store: Store,
     policy: PeerPolicy,
+    models: models::ModelRequests,
     /// Read once at startup rather than per call: it comes from the SoC's fuses by way of the
     /// bootloader, so it cannot change while this process is running.
     serial: Option<String>,
@@ -229,6 +233,13 @@ async fn main() -> ExitCode {
         net,
         pads,
         store: Store::new(args.state_dir.join("config.json"), default_name),
+        models: models::ModelRequests::new(
+            args.allow_user
+                .iter()
+                .any(|user| user == "mediad")
+                .then(|| resolve_uid("mediad"))
+                .flatten(),
+        ),
         serial,
         policy: PeerPolicy {
             owner_uid: unsafe { libc::getuid() },
@@ -349,22 +360,36 @@ async fn handle(service: Arc<Service>, stream: UnixStream) -> std::io::Result<()
     // request would be a syscall for an answer that is already known.
     let peer = stream.peer_cred().ok();
     let (read_half, mut write_half) = stream.into_split();
-    let mut lines = BufReader::new(read_half).lines();
+    let mut reader = BufReader::new(read_half);
+    let mut line = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+    loop {
+        // Existing idle clients may wait indefinitely between calls. Once a header
+        // starts it has a deadline and can occupy at most MAX_LINE bytes.
+        if reader.fill_buf().await?.is_empty() {
+            return Ok(());
         }
+        line.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            (&mut reader)
+                .take(MAX_LINE as u64 + 1)
+                .read_until(b'\n', &mut line),
+        )
+        .await??;
         if line.len() > MAX_LINE {
             let response = proto::Response::err(
                 None,
                 proto::Error::new(proto::code::INVALID_REQUEST, "request too large"),
             );
             write_line(&mut write_half, &response).await?;
+            return Ok(());
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
 
-        let request: proto::Request = match serde_json::from_str(&line) {
+        let request: proto::Request = match serde_json::from_slice(&line) {
             Ok(request) => request,
             Err(e) => {
                 let response = proto::Response::err(
@@ -372,10 +397,35 @@ async fn handle(service: Arc<Service>, stream: UnixStream) -> std::io::Result<()
                     proto::Error::new(proto::code::PARSE_ERROR, e.to_string()),
                 );
                 write_line(&mut write_half, &response).await?;
+                // A valid JSON object can still have a bad RPC field (e.g. an
+                // array id). If it names the model method, discard its whole frame.
+                if serde_json::from_slice::<serde_json::Value>(&line)
+                    .is_ok_and(|raw| raw["method"] == "models.request")
+                {
+                    return Ok(());
+                }
                 continue;
             }
         };
 
+        // A model request owns the rest of the connection, including malformed calls
+        // and notifications. Never interpret a rejected upload as additional RPCs.
+        if request.method == "models.request" {
+            if request.id.is_some() {
+                let result = service
+                    .models
+                    .receive(
+                        &service,
+                        peer.as_ref(),
+                        &request,
+                        &mut reader,
+                        &mut write_half,
+                    )
+                    .await?;
+                models::write_reply(&mut write_half, request.id, result).await?;
+            }
+            return Ok(());
+        }
         // Notifications get no reply, per the spec.
         let Some(id) = request.id.clone() else {
             continue;
@@ -387,7 +437,6 @@ async fn handle(service: Arc<Service>, stream: UnixStream) -> std::io::Result<()
         };
         write_line(&mut write_half, &response).await?;
     }
-    Ok(())
 }
 
 async fn dispatch(
@@ -589,22 +638,142 @@ async fn shutdown() {
 mod tests {
     use super::*;
 
+    fn service_for_test(dir: &std::path::Path, owner_uid: u32) -> Service {
+        Service {
+            net: Arc::new(FakeNet::new()),
+            pads: Arc::new(FakePads::new()),
+            store: Store::new(dir.join("config.json"), "test"),
+            models: models::ModelRequests::new(None),
+            serial: None,
+            policy: PeerPolicy {
+                owner_uid,
+                allow_uids: Vec::new(),
+                allow_gids: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn model_size_and_pin_failures_are_bounded_before_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(service_for_test(dir.path(), unsafe { libc::getuid() }));
+        for (op, length, pin, status) in [
+            ("unknown", 2, "", 400),
+            ("apply", 8193, "000000", 413),
+            ("upload", 45 * 1024 * 1024, "000000", 413),
+            ("delete", 2, "123456", 401),
+            ("delete", 2, "123456", 401),
+            ("delete", 2, "123456", 401),
+            ("delete", 2, "123456", 401),
+            ("delete", 2, "123456", 401),
+            ("delete", 2, "000000", 429),
+        ] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle(Arc::clone(&service), server));
+            let header = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"models.request","params":{ "op":op, "length":length, "pin":pin }});
+            client
+                .write_all(format!("{header}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            client.read_to_string(&mut line).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["result"]["status"], status);
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn models_reject_before_body_and_never_dispatch_trailing_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(service_for_test(dir.path(), unsafe { libc::getuid() }));
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle(service, server));
+        client.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models.request\",\"params\":{\"op\":\"apply\",\"length\":2,\"pin\":\"123456\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"system.pairingPin\"}\n").await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply.lines().count(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["result"]["status"], 401);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn models_admit_exact_body_once_and_reject_short_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Arc::new(service_for_test(dir.path(), unsafe { libc::getuid() }));
+        service.store.set_pairing_pin("123456").unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle(service, server));
+        let (read, mut write) = client.into_split();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models.request\",\"params\":{\"op\":\"upload\",\"length\":3,\"pin\":\"123456\"}}\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("READY"));
+        write.write_all(b"{}").await.unwrap();
+        write.shutdown().await.unwrap();
+        let reply: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"]["status"], 400);
+        assert!(lines.next_line().await.unwrap().is_none());
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn generic_mutation_permission_does_not_grant_model_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let uid = client.peer_cred().unwrap().uid();
+        if uid == 0 {
+            return;
+        } // root always has model access
+        let mut service = service_for_test(dir.path(), uid.wrapping_add(1));
+        service.policy.allow_uids.push(uid);
+        let task = tokio::spawn(handle(Arc::new(service), server));
+        let (read, mut write) = client.into_split();
+        write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"models.request\",\"params\":{\"op\":\"list\",\"length\":2}}\n").await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(
+            &BufReader::new(read)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["status"], 403);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_parse_error_keeps_the_connection_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let service = service_for_test(dir.path(), client.peer_cred().unwrap().uid());
+        let task = tokio::spawn(handle(Arc::new(service), server));
+        let (read, mut write) = client.into_split();
+        write
+            .write_all(
+                b"invalid JSON\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.pairingPin\"}\n",
+            )
+            .await
+            .unwrap();
+        write.shutdown().await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        let first: proto::Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(first.error.unwrap().code, proto::code::PARSE_ERROR);
+        let second: proto::Response =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(second.result.is_some());
+        task.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn robot_restart_requires_an_authorized_peer() {
         let dir = tempfile::tempdir().unwrap();
         let (peer, _other) = UnixStream::pair().unwrap();
         let credentials = peer.peer_cred().unwrap();
-        let service = Service {
-            net: Arc::new(FakeNet::new()),
-            pads: Arc::new(FakePads::new()),
-            store: Store::new(dir.path().join("config.json"), "test"),
-            serial: None,
-            policy: PeerPolicy {
-                owner_uid: credentials.uid().wrapping_add(1),
-                allow_uids: Vec::new(),
-                allow_gids: Vec::new(),
-            },
-        };
+        let service = service_for_test(dir.path(), credentials.uid().wrapping_add(1));
         for peer in [None, Some(&credentials)] {
             let response = dispatch(
                 &service,

@@ -119,22 +119,30 @@ def set_immutable(path, enabled):
     subprocess.run(['chattr', '+i' if enabled else '-i', str(path)], check=True)
 
 
-def restore_files(targets, saved, previously_immutable, replacing):
+def restore_files(targets, saved):
     failures = []
     for target in reversed(targets):
         try:
-            if replacing:
-                if target.exists() and is_immutable(target):
-                    set_immutable(target, False)
-                if target in saved:
-                    copy = saved[target]
-                    copy_atomic(target, copy, stat.S_IMODE(copy.stat().st_mode))
-                else:
-                    target.unlink(missing_ok=True)
-            if target in previously_immutable and not is_immutable(target):
-                set_immutable(target, True)
+            if target.exists() and is_immutable(target):
+                set_immutable(target, False)
+            if target in saved:
+                copy = saved[target]
+                copy_atomic(target, copy, stat.S_IMODE(copy.stat().st_mode))
+            else:
+                target.unlink(missing_ok=True)
         except Exception as error:
             failures.append(f'{target}: {error}')
+    if failures:
+        raise RuntimeError('\n'.join(failures))
+
+
+def restore_protection(paths):
+    failures = []
+    for path in paths:
+        try:
+            set_immutable(path, True)
+        except Exception as error:
+            failures.append(f'Could not restore +i on {path}: {error}')
     if failures:
         raise RuntimeError('\n'.join(failures))
 
@@ -161,14 +169,15 @@ def payload_files(upload):
 
 def validate_quick_payload(upload, files):
     names = {source.relative_to(upload) for source in files}
-    required = {Path('bin/robotd'), Path('bin/mediad'), Path('deploy/robotd.toml')}
+    required = {Path('bin/robotd'), Path('bin/mediad'), Path('bin/configd'),
+                Path('systemd/configd.service'), Path('deploy/robotd.toml')}
     models = {name for name in names if name.parent == Path('policies') and name.suffix.lower() == '.onnx'}
     web = {name for name in names if SERVO_WEB_PATH in name.parents}
     if required - names:
         raise RuntimeError('Missing quick update files: ' + ', '.join(map(str, sorted(required - names))))
     if not models or names != required | models | web:
-        raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, robotd.toml, '
-                           'those models, and tools/servo-web runtime files.')
+        raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, configd, '
+                           'configd.service, robotd.toml, those models, and tools/servo-web runtime files.')
     if any(name.relative_to(SERVO_WEB_PATH).parts[0].lower() in SERVO_WEB_LOCAL_DATA
            or name.name.lower() == 'offset.json' for name in web):
         raise RuntimeError('Quick update preserves board-local servo-web data. Remove it from the package.')
@@ -240,7 +249,7 @@ def apply(upload, updater, *, quick=False):
         if CONFIG.is_symlink():
             raise RuntimeError(f'Unexpected configuration symlink: {CONFIG}')
         targets[CONFIG] = targets[release / 'deploy/robotd.toml']
-    units = (ROBOTD, *CLIENTS) if quick else (ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
+    units = (ROBOTD, 'configd.service', *CLIENTS) if quick else (ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
                                             'tofd.service', *CLIENTS, SERVO_WEB)
     if quick_web and systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') != 'not-found':
         units += (SERVO_WEB,)
@@ -300,8 +309,7 @@ def apply(upload, updater, *, quick=False):
             created_speech_link = release / 'speech/.venv'
         if any((upload / 'systemd/sysusers.d').glob('*.conf')):
             subprocess.run(['systemd-sysusers'], check=True)
-        if not quick:
-            systemctl('daemon-reload')
+        systemctl('daemon-reload')
         report(f'[5/7] Restoring immutable protection on {len(previously_immutable)} targets')
         for target in previously_immutable:
             report(f'chattr +i {target}')
@@ -309,15 +317,23 @@ def apply(upload, updater, *, quick=False):
         report('[6/7] Restarting services that were running before the update')
         restart_failures = resume_services(services)
     except Exception as error:
-        report(f'Update failed: {error}; restoring previous files, protection and service state')
         try:
-            if replacing and services:
-                systemctl('stop', *reversed(services))
-            restore_files(targets, saved, previously_immutable, replacing)
+            try:
+                try:
+                    report(f'Update failed: {error}; restoring previous files, protection and service state')
+                except OSError:
+                    pass  # A full log filesystem must still allow recovery.
+                if replacing:
+                    if services:
+                        systemctl('stop', *reversed(services))
+                    restore_files(targets, saved)
+            finally:
+                # Even stopping a service or copying a backup can fail. Protect each
+                # original target independently before deciding whether to restart.
+                restore_protection(previously_immutable)
             if created_speech_link is not None:
                 created_speech_link.unlink(missing_ok=True)
-            if not quick:
-                systemctl('daemon-reload')
+            systemctl('daemon-reload')
             failures = resume_services(services)
             if failures:
                 raise RuntimeError('\n'.join(failures))

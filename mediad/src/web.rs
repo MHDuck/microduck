@@ -91,6 +91,7 @@ pub async fn serve(host: &str, port: u16, page: String, diagnostics: Diagnostics
 /// Diagnostics remain reachable without a camera or a WebRTC connection.
 fn router(page: String, diagnostics: Diagnostics) -> Router {
     Router::new()
+        .merge(crate::model_http::router(proto::socket::CONFIG.into()))
         .merge(crate::audio_http::router(
             sounds::audio_library::Library::default(),
         ))

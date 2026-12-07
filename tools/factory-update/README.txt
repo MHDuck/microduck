@@ -6,8 +6,8 @@ MicroDuck Windows 更新工具
 仅输入一次主板密码，SSH 和 sudo 共用。需要 Windows PowerShell 5.1、OpenSSH 客户端。
 首次连接时会自动保存该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 
-精简更新发送 bin/robotd、bin/mediad、deploy/robotd.toml、policies 目录中的全部 .onnx 文件，以及包内的 tools/servo-web。
-请保留这三个文件和至少一个 ONNX 文件。工具会恢复更新前正在运行的 robotd、mediad、padd、vision-follow 和随本次更新的 servo-web。
+精简更新发送 bin/robotd、bin/mediad、bin/configd、systemd/configd.service、deploy/robotd.toml、policies 目录中的全部 .onnx 文件，以及包内的 tools/servo-web。
+请保留这五个文件和至少一个 ONNX 文件。工具会重新加载 systemd，恢复更新前正在运行的 robotd、configd、mediad、padd、vision-follow 和随本次更新的 servo-web。
 也可运行 .\Update-MicroDuck.ps1 -Quick。
 
 使用前请先给新 Duck 写入项目标准系统镜像，并确认主板已能通过 SSH 登录。

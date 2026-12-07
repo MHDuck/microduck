@@ -58,14 +58,20 @@ ExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd,mediad
 # raw device access — configd can be locked down properly because it touches no hardware.
 User=root
 Group=robot
+# Preserve the normal root:root ownership when replacing an immutable robotd.toml.
+SupplementaryGroups=root
 
 Restart=always
 RestartSec=2s
+# configd stops accepting sockets on SIGTERM and Tokio waits for its model worker.
+# Give an in-progress apply time to restart robotd or restore its previous configuration.
+KillMode=mixed
+TimeoutStopSec=240s
 
 # A narrow root. Everything here is deliberate:
 #   - ProtectSystem=strict makes the whole filesystem read-only except ReadWritePaths.
-#   - The state dir is the ONLY writable path: it holds the robot's name and must survive an
-#     update and a rollback, which is why it is under /var/lib and not in a release directory.
+#   - The state dir holds the name and the model library across daemon releases.
+#     Applying a model atomically replaces its configuration in /etc/robot.
 #   - AF_NETLINK is absent: configd asks NetworkManager over D-Bus (a unix socket) and never
 #     touches an interface itself.
 #   - CAP_SYS_BOOT is NOT granted, because logind performs the reboot; configd only asks. A
@@ -74,7 +80,7 @@ RestartSec=2s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/robot/config /run
+ReadWritePaths=/var/lib/robot/config /run -/etc/robot
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
@@ -85,7 +91,7 @@ RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_LINUX_IMMUTABLE
 StateDirectory=robot/config
 
 # stderr → journal; level via RUST_LOG. The startup identity line is at `warn` so it survives

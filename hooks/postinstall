@@ -120,12 +120,37 @@ fi
 # Overwritten rather than merged, matching what `install.sh` does: the unit file belongs to the
 # release, and the supported way to customise one is a drop-in under
 # /etc/systemd/system/<unit>.d/, which this does not touch.
+install_unit() (
+    src=$1
+    dest=$2
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        attrs=$(lsattr -d -- "$dest")
+        case ${attrs%% *} in
+            *i*)
+                staged=$(mktemp "${dest}.XXXXXX")
+                restore_unit() {
+                    status=$?
+                    chattr +i -- "$dest" || status=1
+                    rm -f -- "$staged" || status=1
+                    exit "$status"
+                }
+                trap restore_unit EXIT
+                trap 'exit 1' HUP INT TERM
+                install -m 644 "$src" "$staged"
+                chattr -i -- "$dest"
+                mv -f -- "$staged" "$dest"
+                exit 0
+                ;;
+        esac
+    fi
+    install -m 644 "$src" "$dest"
+)
+
 units=""
 for unit in systemd/*.service systemd/*.timer; do
     [ -f "$unit" ] || continue
     name="$(basename "$unit")"
-    install -m 644 "$unit" "${UNIT_DIR}/${name}" \
-        || { echo "postinstall: cannot install ${name}" >&2; exit 1; }
+    install_unit "$unit" "${UNIT_DIR}/${name}"
     units="${units} ${name}"
 done
 
@@ -138,7 +163,7 @@ if ! command -v systemctl >/dev/null 2>&1; then
     exit 0
 fi
 
-systemctl daemon-reload || echo "postinstall: daemon-reload failed" >&2
+systemctl daemon-reload
 
 # Enable — and start — every unit the release ships.
 #

@@ -39,8 +39,10 @@ class PackageRefreshTests(unittest.TestCase):
         version = artifact.read_text(encoding='utf-8')
         (output / 'version.toml').write_text(f'version = "{version}"\n', encoding='utf-8')
         (output / 'speech').mkdir()
-        (output / 'bin').mkdir()
-        (output / 'bin' / 'robotd').write_text(version, encoding='utf-8')
+        for name in ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service'):
+            path = output / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(version, encoding='utf-8')
 
     def package(self, **kwargs):
         packager.package(self.artifact, self.apk, self.output, **kwargs)

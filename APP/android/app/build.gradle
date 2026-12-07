@@ -1,0 +1,20 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'cn.microduck.controller'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'cn.microduck.controller'
+        minSdk 28
+        targetSdk 36
+        versionCode 21
+        versionName '0.1.20'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging { jniLibs { useLegacyPackaging = true } }
+}
+dependencies {
+    implementation files('../third_party/vosk-android-0.3.75.aar', '../third_party/jna-5.18.1.aar')
+}

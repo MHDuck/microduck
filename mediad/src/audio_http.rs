@@ -8,13 +8,14 @@ use axum::Router;
 use axum::body::to_bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sounds::audio_library::{Library, MAX_AUDIO_BYTES};
+
+use crate::web_api::{ApiError, ApiResult, allow_mutation, bad, json_response};
 
 const BODY_LIMIT: usize = MAX_AUDIO_BYTES.div_ceil(3) * 4 + 8192;
 
@@ -33,32 +34,6 @@ pub fn router(library: Library) -> Router {
             library,
             uploads: Arc::new(tokio::sync::Semaphore::new(2)),
         })
-}
-
-type ApiResult = Result<Response, ApiError>;
-
-struct ApiError(StatusCode, String);
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        json_response(self.0, json!({"error": self.1}))
-    }
-}
-
-fn json_response(status: StatusCode, value: Value) -> Response {
-    (
-        status,
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        value.to_string(),
-    )
-        .into_response()
-}
-
-fn bad(error: impl std::fmt::Display) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, error.to_string())
 }
 
 fn add_listing(mut response: Value, library: &Library) -> Value {
@@ -95,36 +70,6 @@ struct Upload {
     data_base64: String,
     replace_id: Option<String>,
     tag: Option<String>,
-}
-
-/// Native HTTP requests have no Origin. Browser mutations must originate from this daemon and
-/// use JSON, so a form or another website cannot replace files on a robot in the visitor's LAN.
-fn allow_mutation(headers: &HeaderMap) -> Result<(), ApiError> {
-    if let Some(site) = headers.get("sec-fetch-site") {
-        let site = site.to_str().map_err(bad)?;
-        if site != "same-origin" && site != "none" {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "拒绝跨站音频修改请求".into(),
-            ));
-        }
-    }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let origin = origin.to_str().map_err(bad)?;
-        let host = headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        if host.is_empty()
-            || (origin != format!("http://{host}") && origin != format!("https://{host}"))
-        {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "拒绝跨站音频修改请求".into(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 async fn upload(State(state): State<AudioState>, request: Request) -> ApiResult {
@@ -221,27 +166,8 @@ async fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web_api::request;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn request(
-        address: std::net::SocketAddr,
-        method: &str,
-        path: &str,
-        headers: &str,
-        body: &str,
-    ) -> (u16, Value) {
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: robot:8080\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (status, serde_json::from_str(body).unwrap())
-    }
 
     fn encoded_wav() -> String {
         // Eight mono PCM16 frames at 8 kHz.

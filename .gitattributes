@@ -3,3 +3,5 @@ Get-Walk-TestLog.bat text eol=crlf
 hooks/* text eol=lf
 scripts/robot-rescue text eol=lf
 scripts/robot-boot-check text eol=lf
+# Preserve upstream license notices as bundled with the Android libraries.
+APP/android/app/src/main/assets/licenses/*.txt -text whitespace=-trailing-space

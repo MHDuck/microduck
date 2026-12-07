@@ -53,6 +53,27 @@ class DeploymentTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def test_ota_unit_recovers_immutable_protection_if_replacement_fails(self):
+        release = self.root / "release"
+        source = self.write(release / "systemd/configd.service", "[Install]\n# new unit\n")
+        unit = self.write(self.root / "units/configd.service", "# old unit\n")
+        hook = self.write(release / "postinstall", (ROOT / "hooks/postinstall").read_text()
+                          .replace("UNIT_DIR=/etc/systemd/system", 'UNIT_DIR="$REMOTE/../units"'))
+        self.fake("lsattr", "print('----i-------- ' + sys.argv[-1])")
+        self.fake("chattr", "")
+        self.fake("systemctl", "")
+        self.fake("mv", "sys.exit(1) if os.environ.get('FAIL_UNIT_MV') else os.execv('/bin/mv', sys.argv)")
+        for failed in (True, False):
+            with self.subTest(failed=failed):
+                self.log.unlink(missing_ok=True)
+                result = subprocess.run(["sh", str(hook)], cwd=release, capture_output=True, text=True,
+                                        env={**self.env, "FAIL_UNIT_MV": "1" if failed else ""})
+                self.assertEqual(result.returncode == 0, not failed, result.stderr)
+                changes = [args[1] for args in self.calls() if args[0] == "chattr"]
+                self.assertEqual(changes, ["-i", "+i"])
+                self.assertEqual(unit.read_text(), "# old unit\n" if failed else source.read_text())
+                self.assertEqual(list(unit.parent.iterdir()), [unit])
+
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 

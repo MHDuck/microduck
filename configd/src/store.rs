@@ -108,10 +108,16 @@ impl Store {
 
     /// The pairing PIN, or the factory default.
     pub fn pairing_pin(&self) -> String {
-        self.read()
-            .ok()
-            .and_then(|config| config.pairing_pin)
-            .unwrap_or_else(|| DEFAULT_PIN.to_owned())
+        self.checked_pairing_pin()
+            .unwrap_or_else(|_| DEFAULT_PIN.to_owned())
+    }
+
+    /// Privileged model writes fail closed when the identity file is unreadable.
+    pub fn checked_pairing_pin(&self) -> std::io::Result<String> {
+        Ok(self
+            .read()?
+            .pairing_pin
+            .unwrap_or_else(|| DEFAULT_PIN.to_owned()))
     }
 
     /// Store a PIN. Six digits, leading zeros kept.

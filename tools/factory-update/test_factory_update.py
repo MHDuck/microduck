@@ -26,7 +26,8 @@ packager = load('factory_packager', ROOT / 'package.py')
 
 
 class FactoryTests(unittest.TestCase):
-    QUICK_FILES = ('bin/robotd', 'bin/mediad', 'deploy/robotd.toml', 'policies/custom.onnx')
+    QUICK_FILES = ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
+                   'deploy/robotd.toml', 'policies/custom.onnx')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -48,6 +49,7 @@ class FactoryTests(unittest.TestCase):
         self.write(self.config, 'value = "old"\n')
         for name in ('robotd', 'mediad', 'configd'):
             self.write(self.upload / 'bin' / name, 'new ' + name)
+        self.write(self.upload / 'systemd/configd.service', 'new configd unit')
         self.write(self.upload / 'deploy/robotd.toml', 'value = "manually edited"\n')
         self.write(self.upload / 'policies/custom.onnx', 'manually changed ONNX')
         self.write(self.upload / 'tools/servo-web/server.py', '# current servo web')
@@ -146,6 +148,46 @@ class FactoryTests(unittest.TestCase):
         starts = [call.args[-1] for call in self.services.call_args_list if call.args[0] == 'start']
         self.assertEqual(starts, ['configd.service'])
 
+    def test_quick_and_full_relock_targets_even_when_restoring_a_backup_fails(self):
+        unit = self.unit_dir / 'configd.service'
+        for path in (unit, self.release / 'bin/configd', self.release / 'bin/mediad'):
+            self.write(path, 'previous')
+            self.locks.add(path)
+        initial_locks = self.locks.copy()
+        original_copy = installer.copy_atomic
+
+        def persistent_disk_error(path, source, mode):
+            if path == unit:
+                raise OSError('persistent unit write failure')
+            original_copy(path, source, mode)
+
+        with patch.object(installer, 'copy_atomic', side_effect=persistent_disk_error):
+            for quick in (False, True):
+                with self.subTest(quick=quick):
+                    payload = self.quick_upload() if quick else self.upload
+                    with self.assertRaisesRegex(RuntimeError, 'Restore failed: .*persistent unit write failure'):
+                        installer.apply(payload, {}, quick=quick)
+                    self.assertEqual(self.locks, initial_locks)
+
+    def test_rollback_service_stop_failure_still_restores_protection(self):
+        self.states['configd.service'] = 'active'
+        initial_locks = self.locks.copy()
+        stop_count = 0
+
+        def systemctl(*args):
+            nonlocal stop_count
+            if args == ('stop', 'configd.service'):
+                stop_count += 1
+                if stop_count == 2:
+                    raise RuntimeError('cannot stop for rollback')
+            return self.systemctl(*args)
+
+        with patch.object(installer, 'systemctl', side_effect=systemctl), \
+                patch.object(installer, 'copy_atomic', side_effect=OSError('write failed')):
+            with self.assertRaisesRegex(RuntimeError, 'Restore failed: cannot stop for rollback'):
+                installer.apply(self.upload, {})
+        self.assertEqual(self.locks, initial_locks)
+
     def test_configd_only_package_preserves_files_omitted_by_user(self):
         partial = self.root / 'partial'
         self.write(partial / 'bin/configd', 'new configd only')
@@ -170,7 +212,7 @@ class FactoryTests(unittest.TestCase):
                                          'configd.service', 'updaterd.service', 'servo-web.service'), 'active'))
         quick = self.quick_upload()
         self.write(quick / 'policies/extra.ONNX', 'another model')
-        self.write(self.release / 'bin/configd', 'keep configd')
+        self.write(self.release / 'bin/configd', 'old configd')
         before_locks = set(self.locks)
 
         with patch.object(installer, 'wait_until_safe_to_stop') as safe_to_stop:
@@ -180,12 +222,14 @@ class FactoryTests(unittest.TestCase):
         for name in (*self.QUICK_FILES, 'policies/extra.ONNX'):
             self.assertEqual((self.release / name).read_bytes(), (quick / name).read_bytes())
         self.assertEqual(self.config.read_bytes(), (quick / 'deploy/robotd.toml').read_bytes())
-        self.assertEqual((self.release / 'bin/configd').read_text(), 'keep configd')
+        self.assertEqual((self.unit_dir / 'configd.service').read_text(), 'new configd unit')
         self.assertEqual(self.locks, before_locks)
         calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
         self.assertEqual(calls, [
-            ('stop', 'padd.service', 'mediad.service'), ('stop', 'robotd.service'),
+            ('stop', 'padd.service', 'mediad.service', 'configd.service'), ('stop', 'robotd.service'),
+            ('daemon-reload',),
             ('start', '--job-mode=ignore-requirements', 'robotd.service'),
+            ('start', '--job-mode=ignore-requirements', 'configd.service'),
             ('start', '--job-mode=ignore-requirements', 'mediad.service'),
             ('start', '--job-mode=ignore-requirements', 'padd.service'),
         ])
@@ -214,7 +258,7 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual((self.installed_web / 'data/snapshot.jpg').read_text(), 'snapshot')
         self.assertEqual(self.locks, before_locks)
         calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
-        self.assertEqual(calls, [('stop', installer.SERVO_WEB),
+        self.assertEqual(calls, [('stop', installer.SERVO_WEB), ('daemon-reload',),
                                  ('start', '--job-mode=ignore-requirements', installer.SERVO_WEB)])
         self.assertLess(self.events.index(('systemctl', 'stop', installer.SERVO_WEB)),
                         self.events.index(('copy', self.installed_web / 'server.py')))
@@ -226,7 +270,8 @@ class FactoryTests(unittest.TestCase):
         installer.apply(quick, {}, quick=True)
         self.assertEqual((self.release / name).read_text(), 'new server')
         self.assertFalse(self.installed_web.exists())
-        self.assertTrue(all(call.args[0] == 'show' for call in self.services.call_args_list))
+        self.assertEqual([call.args for call in self.services.call_args_list if call.args[0] != 'show'],
+                         [('daemon-reload',)])
 
     def test_quick_web_rejects_board_local_data_before_stopping_services(self):
         quick = self.quick_upload()
