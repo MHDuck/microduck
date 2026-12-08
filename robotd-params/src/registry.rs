@@ -437,6 +437,11 @@ pub const REGISTRY: &[Entry] = &[
         Kind::Integer,
         "Minimum time to block forward walking after confirmation, in milliseconds",
     ),
+    entry(
+        "tof.obstacle_mouth_open_ms",
+        Kind::Integer,
+        "Time to command the beak open for an obstacle warning, in milliseconds (0 disables the gesture)",
+    ),
     // ── [theremin] ───────────────────────────────────────────────────────────
     feature(
         "theremin.enabled",

@@ -1800,6 +1800,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         confirm_time: Duration::from_millis(params.tof.obstacle_confirm_ms),
     });
     let obstacle_hold = Duration::from_millis(params.tof.obstacle_hold_ms);
+    let obstacle_mouth_open = Duration::from_millis(params.tof.obstacle_mouth_open_ms);
     // Walking and the theremin share one depth reader, even when audio is disabled.
     let mut depth = (stop_on_obstacle || theremin_enabled).then(|| {
         theremin::Theremin::spawn(
@@ -1810,7 +1811,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     });
     let mut obstacle_stop = ObstacleStop::default();
     let mut was_blocked_forward = false;
-    let mut alarm_mouth_until = None;
+    let mut obstacle_alarm_started_at = None;
     // How far the beak is open for the chorale, slewed across ticks — see where it is written.
     let mut chorale_mouth = 0.0f64;
     // And how the head sways while singing, applied to the next tick's command.
@@ -3286,12 +3287,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && !safety.fallen();
         let blocked_forward = can_warn && forward_limited;
         if blocked_forward && !was_blocked_forward {
-            alarm_mouth_until = Some(tick_start + Duration::from_millis(350));
+            obstacle_alarm_started_at = Some(tick_start);
             if let Some(voice) = voice.as_mut() {
                 voice.play_obstacle_alarm();
             }
         } else if !can_warn {
-            alarm_mouth_until = None;
+            obstacle_alarm_started_at = None;
         }
         was_blocked_forward = blocked_forward;
 
@@ -3550,7 +3551,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 duck_control::model::mouth_target(if open { 1.0 } else { 0.0 });
         }
 
-        if alarm_mouth_until.is_some_and(|until| tick_start < until) {
+        if obstacle_alarm_started_at
+            .is_some_and(|start| tick_start.saturating_duration_since(start) < obstacle_mouth_open)
+        {
             targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(1.0);
         }
 

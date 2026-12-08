@@ -360,6 +360,8 @@ pub struct TofParams {
     pub obstacle_confirm_ms: u64,
     /// Minimum time to block forward walking after an obstacle is confirmed, in milliseconds.
     pub obstacle_hold_ms: u64,
+    /// Time to command the beak open for an obstacle warning, in milliseconds (0 disables it).
+    pub obstacle_mouth_open_ms: u64,
 }
 
 impl Default for TofParams {
@@ -371,6 +373,7 @@ impl Default for TofParams {
             obstacle_min_zones: 10,
             obstacle_confirm_ms: 300,
             obstacle_hold_ms: 3000,
+            obstacle_mouth_open_ms: 350,
         }
     }
 }
@@ -1572,6 +1575,7 @@ mod tests {
         assert_eq!(p.tof.obstacle_min_zones, 10);
         assert_eq!(p.tof.obstacle_confirm_ms, 300);
         assert_eq!(p.tof.obstacle_hold_ms, 3000);
+        assert_eq!(p.tof.obstacle_mouth_open_ms, 350);
     }
 
     #[test]
@@ -1621,19 +1625,23 @@ mod tests {
             assert_eq!(params.tof.obstacle_min_zones, zones);
             assert_eq!(params.tof.obstacle_confirm_ms, 1500);
             assert_eq!(params.tof.obstacle_hold_ms, 3000);
+            assert_eq!(params.tof.obstacle_mouth_open_ms, 350);
         }
     }
 
     #[test]
-    fn tof_obstacle_hold_can_be_configured_or_disabled() {
+    fn tof_obstacle_durations_can_be_configured_or_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        for hold_ms in [1500, 0] {
+        for (hold_ms, mouth_open_ms) in [(1500, 700), (0, 350), (3000, 0)] {
             let path = write(
                 dir.path(),
-                &format!("[tof]\nobstacle_hold_ms = {hold_ms}\n"),
+                &format!(
+                    "[tof]\nobstacle_hold_ms = {hold_ms}\nobstacle_mouth_open_ms = {mouth_open_ms}\n"
+                ),
             );
             let params = Params::load(&path, true).unwrap();
             assert_eq!(params.tof.obstacle_hold_ms, hold_ms);
+            assert_eq!(params.tof.obstacle_mouth_open_ms, mouth_open_ms);
         }
     }
 
