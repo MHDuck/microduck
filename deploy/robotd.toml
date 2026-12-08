@@ -360,8 +360,8 @@ obstacle_min_zones = 10
 obstacle_confirm_ms = 300
 # 从障碍确认起至少禁止前进的时长，单位为毫秒。设为 0 可取消最短保持时间。
 obstacle_hold_ms = 3000
-# 取消注释可调整避障张嘴指令的保持时间，单位为毫秒。设为 0 时用停车和警告声提示。
-# obstacle_mouth_open_ms = 350
+# 避障张嘴指令的保持时间，单位为毫秒。设为 0 时用停车和警告声提示。
+obstacle_mouth_open_ms = 2000
 
 [theremin]
 # The ToF theremin: a hand's distance in front of the beak becomes a note, and the mouth
