@@ -47,8 +47,8 @@ window.__servoSupported=false;window.__servoActive=false;window.__servoFresh=tru
 window.__servoIds=[20,21,22,23,24,30,31,32,33,34,10,11,12,13,14];window.__servoPositions=window.__servoIds.map((id,index)=>id===34?.1:(index-7)*.04);window.__servoTargets={};window.__servoEnabled={};
 window.__jointState=()=>({accepted:true,active:window.__servoActive,lease_ms:1500,fresh:window.__servoFresh,joints:window.__servoIds.map((id,index)=>({id,index,name:'servo-'+id,min:id===34?0:id===20?-.5:-.7,max:id===34?.6:id===20?.5:.7,position:window.__servoPositions[index],target:window.__servoTargets[id]??window.__servoPositions[index],enabled:!!window.__servoEnabled[id]}))});
 window.__health={healthy:true,imu:{ready:true},torque_off:false,battery:{percent:85,volts:7.6},motors:{max_c:38,hottest:'左腿'},cpu_temp_c:45};
-window.__policy='stand';window.__rpcDelay={};
-window.__robotState=()=>({t:performance.now()/1000,policy:window.__policy,safety:{limp:false},move:{requested:[0,0,0],applied:[0,0,0]},joints:[...window.__servoPositions]});
+window.__policy='stand';window.__rpcDelay={};window.__timedMotions=false;
+window.__robotState=()=>({t:performance.now()/1000,policy:window.__policy,safety:{limp:false,gravity:[0,0,-1]},move:{requested:[0,0,0],applied:[0,0,0]},joints:[...window.__servoPositions]});
 window.__emitPolicy=(policy,t,remaining)=>{window.__policy=policy;const state=window.__robotState();if(t!==undefined)state.t=t;if(remaining!==undefined)state.safety.fall={recovery_active:true,recovery_remaining_s:remaining};window.__cameraChannel.onmessage({data:JSON.stringify({jsonrpc:'2.0',method:'robot.state',params:state})+'\\n'});return state.t;};
 window.__models={items:[],slots:{walk:{path:'/walk.onnx'},stand:{path:'/stand.onnx'},sitstand:{path:'/sit.onnx'},ground_pick:{path:'/pick.onnx'},kick_left:{path:'/left.onnx'},kick_right:{path:'/right.onnx'},roulade:{path:'/roll.onnx'}},training:'ui-test-61-14',rollback_available:false};
 window.__status=()=>({ok:true,name:'橙子鸭',serial:window.__deviceSerial,simulated:true,mode:{mode:window.__driveMode},telemetry_stale:false,health:window.__health,state:window.__robotState(),network:{ssid:'Duck Home',ip4:'192.168.1.2'},voice:{enabled:window.__voice,running:window.__voice},control:{stop_latched:window.__stopLatched},models:window.__models});
@@ -80,6 +80,8 @@ else if(r.method==='net.status')result=window.__netStatus||{state:'connected',ss
 else if(r.method==='robot.speech'){if(typeof r.params.enabled==='boolean')window.__voice=r.params.enabled;result={accepted:true,available:true,enabled:window.__voice,state:window.__voice?'on':'off'};}
 else if(r.method==='robot.vision')error={code:-32601,message:'vision is unavailable'};
 else if(r.method==='app.control'){if(r.params.kind==='stop')window.__stopLatched=true;if(r.params.kind==='release')window.__stopLatched=false;result={ok:true,control:{stop_latched:window.__stopLatched}};}
+else if(r.method==='robot.do'&&window.__timedMotions&&['handstand','hop_stable'].includes(r.params.skill))setTimeout(()=>window.__emitPolicy(r.params.skill==='handstand'?'handstand_setup':'hop_stable'),20);
+else if(r.method==='robot.stop'&&window.__timedMotions)setTimeout(()=>window.__emitPolicy('stand'),15);
 else if(r.method==='robot.stop'&&window.__autoPosture)setTimeout(()=>window.__emitPolicy(window.__policy),15);
 else if(r.method==='robot.do'&&window.__autoPosture&&r.params.skill==='sit_toggle'){const target=window.__policy==='sit'?'stand':'sit';setTimeout(()=>window.__emitPolicy(target),30);}
 else if(r.method==='robot.audio'){
@@ -184,6 +186,43 @@ async function waitFor(expression, message, timeout = 4500) {
     await sleep(50);
   }
   assert.fail(message);
+}
+
+async function timedMotionCases() {
+  const titles = () => evaluate(`Array.from(document.querySelectorAll('#actionGrid strong'), element=>element.textContent)`);
+  const doCalls = () => evaluate(`window.__rpcCalls.filter(call=>call.method==='robot.do').map(call=>call.params.skill)`);
+  const clickAction = name => evaluate(`[...document.querySelectorAll('#actionGrid button')].find(button=>button.querySelector('strong').textContent==='${name}').click()`);
+  const buttonHidden = () => evaluate(`document.getElementById('stopTimedMotion').hidden`);
+  await evaluate(`document.querySelector('#actionPagination button:last-child').click()`);
+  assert.deepEqual(await titles(), ['翻滚'], 'An old 8080 board must keep its five standard actions');
+  assert.equal(await buttonHidden(), true);
+
+  await evaluate(`window.__models.slots.handstand={path:'/handstand.onnx'};
+    window.__models.slots.hop_stable={path:'/hop_stable.onnx'};
+    window.__voice=false;window.__timedMotions=true;
+    document.getElementById('lanConnect').click();`);
+  await waitFor(`!document.getElementById('stopTimedMotion').hidden`, '8080 board must advertise available extra motions');
+  await evaluate(`document.querySelector('#actionPagination button:last-child').click();window.__rpcCalls=[];`);
+  assert.deepEqual(await titles(), ['翻滚', '倒立', '跳跃']);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('#modelSlot option')].map(option=>option.value).filter(slot=>['handstand','hop_stable'].includes(slot))`), []);
+
+  await clickAction('倒立');
+  await waitFor(`document.getElementById('timedMotionStatus').textContent.includes('头朝下')`, 'Handstand setup instructions follow board telemetry');
+  await waitFor(`window.__rpcCalls.filter(call=>call.method==='robot.move').length>=2`, 'A neutral heartbeat must maintain the action');
+  assert.deepEqual(await doCalls(), ['handstand']);
+  assert.ok(await evaluate(`window.__rpcCalls.filter(call=>call.method==='robot.move').every(call=>Object.values(call.params).every(value=>value===0))`));
+  await evaluate(`window.__emitPolicy('handstand')`);
+  assert.match(await evaluate(`document.getElementById('timedMotionStatus').textContent`), /倒立中/);
+  await evaluate(`document.getElementById('stopTimedMotion').click()`);
+  await waitFor(`window.__rpcCalls.filter(call=>call.method==='robot.stop').length===1&&document.getElementById('timedMotionStatus').hidden`, 'Nearby Stop cancels handstand');
+
+  await clickAction('跳跃');
+  await waitFor(`document.getElementById('timedMotionStatus').textContent.includes('跳跃中')`, 'Jump state follows board telemetry');
+  assert.deepEqual(await doCalls(), ['handstand', 'hop_stable']);
+  await evaluate(`window.dispatchEvent(new Event('blur'))`);
+  await waitFor(`window.__rpcCalls.filter(call=>call.method==='robot.stop').length===2`, 'Leaving the foreground cancels hop');
+  assert.deepEqual(await evaluate(`window.__errors`), []);
+  console.log('PASS: APP 8080 handstand/hop buttons, model capability, neutral heartbeat, live status, Stop, and background cancellation.');
 }
 
 async function rollerCases() {
@@ -696,6 +735,7 @@ async function reconnectCases() {
     await sleep(500);
     assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '已连接');
     assert.equal(await evaluate(`document.getElementById('voiceToggle').checked`), true);
+    if (process.env.DUCK_TEST_TIMED_MOTIONS_ONLY === '1') { await timedMotionCases(); return; }
     if (process.env.DUCK_TEST_ROLLER_ONLY === '1') { await rollerCases(); return; }
     if (process.env.DUCK_TEST_MODELS_ONLY === '1') { await modelLibraryCases(); return; }
     if (process.env.DUCK_TEST_AUDIO_ONLY === '1') { await audioLibraryCases(); return; }

@@ -240,6 +240,13 @@
       </select>
       <button id="play">play</button>
     </div>
+    <div class="row">
+      <button data-motion="handstand" disabled>倒立</button>
+      <button data-motion="hop_stable" disabled>跳跃</button>
+      <button id="stop-motion" disabled>停止动作</button>
+    </div>
+    <p id="motion-status" role="status" aria-live="polite">连接后读取动作模型。</p>
+    <p class="hint">先在步行模式原地站稳。按倒立后请在 5 秒内托稳并翻转鸭子。跳跃前请留出前方空间。</p>
     <p class="hint">One request is one skill; holding <b>play</b> on <b>wheee</b> keeps the ride
       going, and letting go releases it.</p>
   </section>
@@ -704,13 +711,16 @@ function startTelemetry() {
   call("media.video", {}, true).then(onVideoInfo).catch(() => {});
   // 2 Hz: enough to watch a robot, and decimation is server-side and per-subscriber, so this costs
   // the robot a twenty-fifth of what a digital twin at 50 Hz would.
-  call("robot.subscribe", { hz: 2 }, true).catch(() => {});
+  call("robot.subscribe", { hz: 2 }, true).then(setMotionModels).catch(() => {});
   poll();
   healthTimer = setInterval(poll, 2000);
   statsTimer = setInterval(readStats, 1000);
 }
 
 function stopTelemetry() {
+  motionModels = {};
+  motionState = null;
+  finishExtraMotion(extraMotion ? "控制已断开，动作保活已停止。" : "连接后读取动作模型。");
   resetFeatures();
   if (modeSwitchPending) finishModeSwitch("连接已断开，无法确认模式切换结果；重新连接后检查状态。", true);
   for (const button of document.querySelectorAll("button[data-drive-mode]")) button.disabled = true;
@@ -736,6 +746,7 @@ async function poll() {
   try {
     mode = await call("robot.mode", {}, true);
     $("t-mode").textContent = mode.mode || "–";
+    renderMotionButtons();
   } catch { /* logged by `call` */ }
   try {
     const health = await call("robot.health", {}, true);
@@ -764,6 +775,8 @@ async function poll() {
 
 function onState(state) {
   if (!state) return;
+  motionState = { state, received: performance.now() };
+  updateExtraMotion(state.policy);
   if (standUpPending) {
     if (state.policy === "standup" || state.safety?.fall?.recovery_active) {
       sawStandUp = true;
@@ -865,11 +878,26 @@ function refreshTwist() {
   twist.vyaw = padTwist.vyaw || fromKeys.vyaw;
 
   const moving = twist.vx || twist.vy || twist.vyaw;
-  if (moving) { sending = true; return; }
+  if (moving) {
+    if (extraMotion) cancelExtraMotion("已转为手动控制。");
+    sending = true;
+    return;
+  }
   if (sending) { sending = false; tell("robot.move", { vx: 0, vy: 0, vyaw: 0 }); }
 }
 
 setInterval(() => {
+  if (extraMotion) {
+    const now = performance.now();
+    if (now - motionState.received > MOTION_STATE_MAX_AGE) {
+      cancelExtraMotion("实时状态已过期，已请求停止动作。");
+    } else if (now >= extraMotion.until || (!extraMotion.started && now >= extraMotion.startBy)) {
+      cancelExtraMotion("未收到动作确认，请检查机器人状态。");
+    } else {
+      tell("robot.move", ZERO_TWIST);
+    }
+    return;
+  }
   if (sending && !standUpPending && !restartPending && !modeSwitchPending) tell("robot.move", { vx: twist.vx, vy: twist.vy, vyaw: twist.vyaw });
 }, 1000 / INTENT_HZ);
 
@@ -886,7 +914,11 @@ addEventListener("keydown", (event) => {
 });
 addEventListener("keyup", (event) => { keys.delete(event.key.toLowerCase()); refreshTwist(); });
 // A key held while the page loses focus would otherwise stay held for as long as the tab is away.
-addEventListener("blur", () => { keys.clear(); refreshTwist(); });
+addEventListener("blur", () => {
+  if (extraMotion) cancelExtraMotion("控制页失去焦点，已请求停止。");
+  keys.clear();
+  refreshTwist();
+});
 
 // A pad is a pointer inside a box: the fraction of the way from the centre to each edge, clamped,
 // with the knob drawn where the finger is so a stick that is not centred is visible rather than
@@ -1131,6 +1163,98 @@ for (const name of Object.keys(features)) $(`${name}-switch`).onclick = () => se
 let standUpPending = false, sawStandUp = false, standUpTimer = null, standUpGeneration = 0;
 let restartPending = false;
 let modeSwitchPending = false, modeSwitchGeneration = 0;
+const ZERO_TWIST = { vx: 0, vy: 0, vyaw: 0 };
+const MOTION_NAMES = { handstand: "倒立", hop_stable: "跳跃" };
+const MOTION_STATE_MAX_AGE = 1500;
+let extraMotion = null, motionModels = {}, motionState = null;
+
+function renderMotionButtons() {
+  for (const button of document.querySelectorAll("button[data-motion]")) {
+    button.disabled = !open() || Boolean(extraMotion)
+      || $("t-mode").textContent !== "walk" || !motionModels[button.dataset.motion];
+  }
+  $("stop-motion").disabled = !open() || !extraMotion;
+}
+
+function setMotionModels(models) {
+  motionModels = models?.accepted === false || models?.unavailable ? {} : (models || {});
+  if (!extraMotion) {
+    $("motion-status").textContent = Object.keys(MOTION_NAMES).some(skill => motionModels[skill])
+      ? "在步行模式站稳后可执行动作。" : "当前固件或模式未提供倒立和跳跃模型。";
+  }
+  renderMotionButtons();
+}
+
+function finishExtraMotion(message, failed = false) {
+  extraMotion = null;
+  $("motion-status").textContent = message;
+  $("motion-status").className = failed ? "bad" : "";
+  renderMotionButtons();
+}
+
+function cancelExtraMotion(message) {
+  finishExtraMotion(message);
+  call("robot.stop", {}, true).then(result => {
+    if (result?.accepted !== true) throw new Error(result?.reason || "停止请求被拒绝");
+  }).catch(error => {
+    if (open() && !extraMotion) finishExtraMotion(`停止未确认：${error.message || error}`, true);
+  });
+}
+
+function updateExtraMotion(policy) {
+  const motion = extraMotion;
+  if (!motion) return;
+  if (policy === motion.skill || (motion.skill === "handstand" && policy === "handstand_setup")) {
+    motion.started = true;
+    $("motion-status").textContent = policy === "handstand_setup"
+      ? "请在 5 秒准备时间内托稳并翻转鸭子。" : `${MOTION_NAMES[motion.skill]}中……`;
+  } else if (policy === "motion_hold") {
+    finishExtraMotion("动作已停止，请托稳并扶正鸭子。");
+  } else if (policy === "protection") {
+    finishExtraMotion("保护触发，动作已停止。", true);
+  } else if (motion.started) {
+    finishExtraMotion("动作已结束。");
+  }
+}
+
+async function startExtraMotion(skill) {
+  if (!open() || extraMotion || standUpPending || restartPending || modeSwitchPending
+      || $("t-mode").textContent !== "walk" || !motionModels[skill]) return;
+  const now = performance.now();
+  const state = motionState?.state;
+  const gz = state?.safety?.gravity?.[2];
+  const applied = state?.move?.applied;
+  if (!state || now - motionState.received > MOTION_STATE_MAX_AGE || !["stand", "walk"].includes(state.policy)
+      || state.safety?.fallen || !Number.isFinite(gz) || gz > -0.8
+      || !Array.isArray(applied) || applied.length !== 3
+      || applied.some(value => !Number.isFinite(value) || Math.abs(value) > 0.05) || sending) {
+    finishExtraMotion("请先在步行模式原地站稳，等待状态更新。", true);
+    return;
+  }
+  const motion = { skill, started: false, startBy: now + 1500, until: now + (skill === "handstand" ? 36000 : 2500) };
+  extraMotion = motion;
+  $("motion-status").className = "";
+  $("motion-status").textContent = `正在请求${MOTION_NAMES[skill]}……`;
+  renderMotionButtons();
+  try {
+    const neutral = await call("robot.move", ZERO_TWIST, true);
+    if (extraMotion !== motion) return;
+    if (neutral?.accepted !== true) throw new Error(neutral?.reason || "无法确认零速指令");
+    const result = await call("robot.do", { skill });
+    if (extraMotion !== motion) return;
+    if (result?.accepted !== true) throw new Error(result?.reason || "动作请求被拒绝");
+  } catch (error) {
+    if (extraMotion === motion) finishExtraMotion(`动作请求失败：${error.message || error}`, true);
+  }
+}
+
+for (const button of document.querySelectorAll("button[data-motion]")) {
+  button.onclick = () => startExtraMotion(button.dataset.motion);
+}
+$("stop-motion").onclick = () => {
+  if (extraMotion) cancelExtraMotion(extraMotion.skill === "handstand"
+    ? "已请求停止动作，请托稳并扶正鸭子。" : "已请求停止动作。");
+};
 
 function finishModeSwitch(message, failed = false) {
   modeSwitchPending = false;
@@ -1149,6 +1273,7 @@ async function setDriveMode(target) {
   const generation = ++modeSwitchGeneration;
   const current = () => modeSwitchPending && generation === modeSwitchGeneration;
   modeSwitchPending = true;
+  if (extraMotion) finishExtraMotion("动作保活已停止，正在切换模式。");
   keys.clear();
   sending = looking = false;
   lookAt = null;
@@ -1181,6 +1306,7 @@ async function setDriveMode(target) {
         if (!current()) return;
         if (models.unavailable) throw new Error(models.unavailable);
         $("t-mode").textContent = mode.mode;
+        setMotionModels(models);
         finishModeSwitch(`已切换到${label}，ONNX=${models.walk || "未上报"}。`);
         return;
       }
@@ -1263,6 +1389,7 @@ async function standUp() {
   const generation = ++standUpGeneration;
   const current = () => standUpPending && generation === standUpGeneration;
   standUpPending = true;
+  if (extraMotion) cancelExtraMotion("已请求停止动作，正在起身。");
   sawStandUp = false;
   keys.clear();
   sending = looking = false;
@@ -1299,6 +1426,7 @@ for (const button of document.querySelectorAll("button[data-call]")) {
     // On `stop` and `shutdown` only. A confirm on either is what keeps `stop` from reading as an
     // emergency stop: an e-stop is a thing you hit, and this is a request the robot may refuse.
     if (confirmation && !confirm(confirmation)) return;
+    if (extraMotion) finishExtraMotion("已停止动作保活。");
     if (button.dataset.call === "robot.relax" && standUpPending) finishStandUp("起身已取消，正在请求卸力。");
     const params = button.dataset.params ? JSON.parse(button.dataset.params) : {};
     call(button.dataset.call, params).catch(() => {});
@@ -1306,7 +1434,7 @@ for (const button of document.querySelectorAll("button[data-call]")) {
 }
 
 $("do").onclick = () => {
-  if (!modeSwitchPending) call("robot.do", { skill: $("skill").value }).catch(() => {});
+  if (!modeSwitchPending && !extraMotion) call("robot.do", { skill: $("skill").value }).catch(() => {});
 };
 
 // `wheee` is the held ride: `hold: true` keeps it going and the hold decays on its own if the trues

@@ -66,6 +66,59 @@ class StandUpButtons(unittest.IsolatedAsyncioTestCase):
         }""")
         await self.page.evaluate('poll()')
 
+    async def test_extra_motion_buttons_send_rpcs_keep_alive_and_stop(self):
+        await self.mock_modes()
+        await self.page.evaluate("""() => {
+          setMotionModels({handstand: 'handstand.onnx', hop_stable: 'hop_stable.onnx'});
+          window.idle = () => onState({policy: 'stand', safety: {gravity: [0, 0, -1]}, move: {applied: [0, 0, 0]}});
+          window.idle();
+        }""")
+        await self.page.locator('[data-motion="handstand"]').click()
+        await self.page.wait_for_function("window.calls.some(c => c.method === 'robot.do')")
+        self.assertEqual(await self.page.evaluate("window.calls.filter(c => ['robot.move', 'robot.do'].includes(c.method))"), [
+            {"method": "robot.move", "params": {"vx": 0, "vy": 0, "vyaw": 0}},
+            {"method": "robot.do", "params": {"skill": "handstand"}},
+        ])
+        await self.page.evaluate("onState({policy: 'handstand_setup'})")
+        self.assertIn("翻转鸭子", await self.page.locator('#motion-status').text_content())
+        await self.page.wait_for_function("window.sent.some(c => c.method === 'robot.move')")
+        await self.page.locator('#stop-motion').click()
+        self.assertTrue(await self.page.evaluate("window.calls.some(c => c.method === 'robot.stop')"))
+        self.assertFalse(await self.page.evaluate("Boolean(extraMotion)"))
+        sent = await self.page.evaluate("window.sent.length")
+        await self.page.wait_for_timeout(220)
+        self.assertEqual(await self.page.evaluate("window.sent.length"), sent)
+
+        await self.page.evaluate("window.idle()")
+        await self.page.locator('[data-motion="hop_stable"]').click()
+        await self.page.wait_for_function("window.calls.some(c => c.params.skill === 'hop_stable')")
+        await self.page.evaluate("onState({policy: 'hop_stable'}); window.idle()")
+        self.assertIn("动作已结束", await self.page.locator('#motion-status').text_content())
+        self.assertTrue(await self.page.locator('#stop-motion').is_disabled())
+
+    async def test_extra_motion_requires_a_model_and_stationary_policy(self):
+        await self.mock_modes()
+        button = self.page.locator('[data-motion="hop_stable"]')
+        self.assertTrue(await button.is_disabled())
+        await self.page.evaluate("""() => {
+          setMotionModels({hop_stable: 'hop_stable.onnx'});
+          onState({policy: 'walk', safety: {gravity: [0, 0, -1]}, move: {applied: [0.3, 0, 0]}});
+        }""")
+        await button.click()
+        self.assertIn("原地站稳", await self.page.locator('#motion-status').text_content())
+        await self.page.evaluate("onState({policy: 'stand', safety: {gravity: [0, 0, -0.5]}, move: {applied: [0, 0, 0]}})")
+        await button.click()
+        self.assertIn("原地站稳", await self.page.locator('#motion-status').text_content())
+        self.assertFalse(await self.page.evaluate("window.calls.some(c => c.method === 'robot.do')"))
+
+        await self.page.evaluate("onState({policy: 'stand', safety: {gravity: [0, 0, -1]}, move: {applied: [0, 0, 0]}})")
+        await button.click()
+        await self.page.wait_for_function("window.calls.some(c => c.params.skill === 'hop_stable')")
+        await self.page.evaluate("onState({policy: 'hop_stable'}); motionState.received -= 2000")
+        await self.page.wait_for_function("!extraMotion")
+        self.assertIn("状态已过期", await self.page.locator('#motion-status').text_content())
+        self.assertTrue(await self.page.evaluate("window.calls.some(c => c.method === 'robot.stop')"))
+
     async def test_mode_switch_waits_for_actual_mode_and_clears_motion(self):
         await self.mock_modes()
         await self.page.evaluate("keys.add('w'); twist.vx = padTwist.vx = 0.3; sending = looking = true")

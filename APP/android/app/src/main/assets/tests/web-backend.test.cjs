@@ -101,6 +101,97 @@ test('manual/release/stop/head/mouth/actions use the existing semantic RPCs', as
   ]);
 });
 
+function timedSkillFixture() {
+  const rtc = new FakeRTC();
+  const backend = new DuckWebBackend(rtc);
+  backend.mode = { mode: 'walk' };
+  backend.health = { healthy: true, imu: { ready: true }, torque_off: false };
+  backend.models = { handstand: 'handstand.onnx', hop_stable: 'hop_stable.onnx' };
+  const state = (t, policy = 'stand', gz = -1) => rtc.notify('robot.state', {
+    t, policy, safety: { gravity: [0, 0, gz] }, move: { applied: [0, 0, 0] }
+  });
+  state(1);
+  return { rtc, backend, state };
+}
+
+test('the 8080 model library keeps timed skill availability from robot.subscribe', () => {
+  const { backend } = timedSkillFixture();
+  backend.modelLibrary = { slots: { walk: { id: 'walk', path: 'configured.onnx' } } };
+  assert.equal(backend.modelStatus().slots.walk.path, 'configured.onnx');
+  assert.equal(backend.modelStatus().slots.handstand.path, 'handstand.onnx');
+  assert.equal(backend.modelStatus().slots.hop_stable.path, 'hop_stable.onnx');
+  backend.models = {};
+  assert.equal(backend.modelStatus().slots.handstand.path, null);
+  backend.close();
+});
+
+test('8080 timed skills dispatch once, heartbeat only while active and stop on explicit request', async t => {
+  const { rtc, backend, state } = timedSkillFixture();
+  t.after(() => backend.close());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const neutral = { vx: 0, vy: 0, vyaw: 0 };
+  assert.deepEqual((await backend.control({ kind: 'action', action: 'handstand' })).motion,
+    { accepted: true, action: 'handstand' });
+  state(2, 'handstand_setup');
+  await backend.control({ kind: 'release' });
+  t.mock.timers.tick(100);
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(rtc.calls, [['robot.speech', {}], ['robot.move', neutral],
+    ['robot.do', { skill: 'handstand' }], ['robot.move', neutral], ['robot.move', neutral]]);
+  await backend.control({ kind: 'stop' });
+  t.mock.timers.tick(200);
+  assert.deepEqual(rtc.calls.at(-1), ['robot.stop', {}]);
+  assert.equal(rtc.calls.length, 6);
+
+  state(3);
+  await backend.control({ kind: 'action', action: 'hop_stable' });
+  state(4, 'hop_stable');
+  state(5);
+  t.mock.timers.tick(200);
+  assert.deepEqual(rtc.calls.slice(6), [['robot.speech', {}], ['robot.move', neutral],
+    ['robot.do', { skill: 'hop_stable' }]]);
+});
+
+test('8080 timed skills refuse old firmware, wrong posture and stop while a request is pending', async t => {
+  const { rtc, backend, state } = timedSkillFixture();
+  t.after(() => backend.close());
+  delete backend.models.hop_stable;
+  await assert.rejects(backend.control({ kind: 'action', action: 'hop_stable' }), /动作模型/);
+  state(2, 'stand', 1);
+  await assert.rejects(backend.control({ kind: 'action', action: 'handstand' }), /站稳/);
+  state(3);
+  const rpc = rtc.rpc.bind(rtc);
+  let respond;
+  rtc.rpc = (method, params) => method === 'robot.move'
+    ? new Promise(resolve => { respond = resolve; }) : rpc(method, params);
+  const pending = backend.control({ kind: 'action', action: 'handstand' });
+  const cancelled = assert.rejects(pending, /已取消/);
+  while (!respond) await Promise.resolve();
+  await backend.control({ kind: 'stop' });
+  respond({ accepted: true });
+  await cancelled;
+  assert(!rtc.calls.some(([method]) => method === 'robot.do'));
+});
+
+test('8080 timed motion stops refreshing on stale telemetry and link loss', async t => {
+  const { rtc, backend } = timedSkillFixture();
+  t.after(() => backend.close());
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  await backend.control({ kind: 'action', action: 'handstand' });
+  t.mock.timers.tick(1600);
+  await Promise.resolve();
+  assert.deepEqual(rtc.calls.map(call => call[0]), ['robot.speech', 'robot.move', 'robot.do', 'robot.stop']);
+  assert.equal(backend.timedSkill, null);
+
+  rtc.calls = [];
+  rtc.notify('robot.state', { t: 2, policy: 'stand', safety: { gravity: [0, 0, -1] }, move: { applied: [0, 0, 0] } });
+  await backend.control({ kind: 'action', action: 'hop_stable' });
+  rtc.isOpen = () => false;
+  t.mock.timers.tick(100);
+  assert.deepEqual(rtc.calls.map(call => call[0]), ['robot.speech', 'robot.move', 'robot.do']);
+  assert.equal(backend.timedSkill, null);
+});
+
 test('standup retains explicit enable while init uses its independent existing RPC', async () => {
   const rtc = new FakeRTC(); const backend = new DuckWebBackend(rtc);
   await backend.control({ kind: 'enable' }); await backend.control({ kind: 'init' }); await backend.control({ kind: 'relax' });

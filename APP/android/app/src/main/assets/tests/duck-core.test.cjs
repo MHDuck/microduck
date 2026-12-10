@@ -10,6 +10,10 @@ test('system status labels require confirmed torque-off and translate known poli
   assert.equal(C.policyLabel({ policy: 'held' }, { torque_off: true }), '已卸力');
   assert.equal(C.policyLabel({ policy: 'held' }, { torque_off: 'true' }), '待命');
   assert.equal(C.policyLabel({ policy: 'sit' }, {}), '坐姿');
+  assert.equal(C.policyLabel({ policy: 'handstand_setup' }, {}), '等待翻转');
+  assert.equal(C.policyLabel({ policy: 'handstand' }, {}), '倒立中');
+  assert.equal(C.policyLabel({ policy: 'hop_stable' }, {}), '跳跃中');
+  assert.equal(C.policyLabel({ policy: 'motion_hold' }, {}), '动作已停，待扶正');
   assert.equal(C.policyLabel({ policy: 'disabled' }, {}), '未启用');
   assert.equal(C.policyLabel({ policy: 'limp' }, {}), '状态未知');
   assert.equal(C.policyLabel({ policy: 'future_mode' }, {}), '状态未知');
@@ -35,11 +39,14 @@ test('BLE results deduplicate by address and freeze in descending RSSI order', (
 test('saved layout rejects unknown actions and repairs duplicate/incomplete order', () => {
   const result = C.settings({ actionOrder: ['roulade', 'bad', 'roulade'], hiddenActions: ['bad', 'kick_left', 'kick_left'], actionsPerPage: -1 });
   assert.equal(result.actionOrder[0], 'roulade');
-  assert.equal(result.actionOrder.length, 5);
-  assert.equal(new Set(result.actionOrder).size, 5);
+  assert.equal(result.actionOrder.length, 7);
+  assert.equal(new Set(result.actionOrder).size, 7);
+  assert.deepEqual(result.actionOrder.slice(-2), ['handstand', 'hop_stable']);
   assert.deepEqual(result.hiddenActions, ['kick_left']);
   assert.equal(result.actionsPerPage, 4);
-  assert.equal(C.settings(null).actionOrder.length, 5);
+  assert.equal(C.settings(null).actionOrder.length, 7);
+  assert.equal(Object.hasOwn(C.SLOTS, 'handstand'), false);
+  assert.equal(Object.hasOwn(C.SLOTS, 'hop_stable'), false);
   assert.equal(C.settings(null).connectionMode, 'web');
   assert.equal(C.settings({ connectionMode: 'service' }).connectionMode, 'service');
   assert.equal(C.settings({ connectionMode: 'invalid' }).connectionMode, 'web');

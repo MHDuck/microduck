@@ -267,6 +267,7 @@
         || state.status?.mode?.switching === true || (driveMode === mode && !modeUnavailable);
       $(id).setAttribute('aria-pressed', String(state.online && driveMode === mode));
     }
+    $('stopTimedMotion').disabled = $('stopMotion').disabled;
     renderPhoneSpeech();
   }
   function renderConnection() {
@@ -1055,6 +1056,7 @@
   function suspendControls() {
     state.foreground = false;
     cancelStandUp('APP 已离开前台，已停止等待起身结果；回到前台后请检查鸭子状态。');
+    webBackend?.stopSkill();
     webBackend?.cancelMouth();
     servos.release('APP 已离开前台，已取消所有舵机勾选。');
     resetPads();
@@ -1064,6 +1066,7 @@
   document.addEventListener('visibilitychange', () => { if (document.hidden) suspendControls(); else { state.foreground = true; renderEnabled(); } });
   $('zeroMotion').onclick = () => busy($('zeroMotion'), async () => { resetPads(); await rearmManual(); });
   $('stopMotion').onclick = () => busy($('stopMotion'), async () => { cancelStandUp('已停止等待起身结果，正在请求停止运动。'); resetPads(); await servos.release(); const result = await post('/api/control', { kind: 'stop' }); acceptControl(result.control); await refreshStatus(); toast('运动已停止；语音保持监听'); });
+  $('stopTimedMotion').onclick = () => $('stopMotion').click();
   function standUpMessage(message, failed = false) {
     $('standUpStatus').textContent = message;
     $('standUpStatus').style.color = failed ? 'var(--red)' : '';
@@ -1386,8 +1389,27 @@
     catch (error) { throw new Error(`本次速度已调整，但保存失败：${explain(error)}`); }
     toast('速度已保存，重新推动摇杆生效');
   });
+  function hasTimedMotion(action) {
+    return state.online && state.mode === 'web' && Boolean(state.models.slots?.[action.slot]?.path);
+  }
+  function renderTimedMotion(robot) {
+    const text = ({
+      handstand_setup: '请在 5 秒内托稳鸭子并翻转至头朝下。',
+      handstand: '倒立中，请保持支撑。',
+      hop_stable: '跳跃中。',
+      motion_hold: '动作已停，请托稳并扶正。'
+    })[robot?.policy];
+    const message = state.online && typeof text === 'string' ? text : '';
+    const status = $('timedMotionStatus');
+    status.hidden = !message;
+    if (status.textContent !== message) status.textContent = message;
+    $('stopTimedMotion').hidden = !message && !C.ACTIONS.some(action => action.webMotion && hasTimedMotion(action));
+  }
   function renderActions() {
-    const actions = state.settings.actionOrder.filter(id => !state.settings.hiddenActions.includes(id)).map(id => C.ACTIONS.find(a => a.id === id));
+    const actions = state.settings.actionOrder
+      .filter(id => !state.settings.hiddenActions.includes(id))
+      .map(id => C.ACTIONS.find(a => a.id === id))
+      .filter(action => !action.webMotion || hasTimedMotion(action));
     const pages = Math.max(1, Math.ceil(actions.length / state.settings.actionsPerPage));
     state.actionPage = Math.min(state.actionPage, pages - 1);
     const list = $('actionGrid'); list.replaceChildren();
@@ -1396,12 +1418,15 @@
       const slot = state.models.slots && state.models.slots[action.slot];
       const available = Boolean(slot && (slot.id || slot.path));
       const item = button(list, '', 'action-button', async () => {
-        resetPads(); await post('/api/control', { kind: 'action', action: action.id }); await refreshStatus();
+        resetPads();
+        const result = await post('/api/control', { kind: 'action', action: action.id });
+        if (result.motion?.accepted === true) toast(`已请求${action.name}。`);
+        await refreshStatus();
       });
       const icon = document.createElement('span'); icon.className = 'action-icon'; icon.textContent = action.icon;
       const label = document.createElement('span');
       const title = document.createElement('strong'); title.textContent = action.name;
-      const subtitle = document.createElement('small'); subtitle.textContent = state.online ? available ? '点击运行' : '未配置模型' : '连接后可用';
+      const subtitle = document.createElement('small'); subtitle.textContent = state.online ? available ? action.hint || '点击运行' : '未配置模型' : '连接后可用';
       label.append(title, subtitle); item.append(icon, label); item.disabled = !state.online || !available || servos.locked || state.powerBusy || Boolean(standUpTask) || Boolean(state.modelTask);
     }
     const pagination = $('actionPagination'); pagination.replaceChildren();
@@ -1415,7 +1440,7 @@
     $('actionsPerPage').value = String(state.settings.actionsPerPage);
     state.settings.actionOrder.forEach((id, index) => {
       const action = C.ACTIONS.find(item => item.id === id);
-      const row = infoRow(list, action.name, C.SLOTS[action.slot]);
+      const row = infoRow(list, action.name, C.SLOTS[action.slot] || '板载动作');
       const tools = document.createElement('div'); tools.className = 'layout-tools'; row.append(tools);
       for (const [label, delta] of [['↑', -1], ['↓', 1]]) {
         const item = button(tools, label, '', async () => {
@@ -1668,7 +1693,7 @@
     notification: (method, params) => {
       if (method === 'media.video') videoInfo(params);
       else if (method === 'media.detections' && state.camera) renderDetections(params);
-      else if (method === 'robot.state') { servos.observe(params); observeStandUp(params); observeMouth(params); }
+      else if (method === 'robot.state') { servos.observe(params); observeStandUp(params); observeMouth(params); renderTimedMotion(params); }
     }
   });
   function setCamera(enabled) {
@@ -1707,6 +1732,7 @@
     const stale = Boolean(status && status.telemetry_stale);
     const health = !stale && status && status.health || {};
     const robot = status && status.state || {};
+    renderTimedMotion(stale ? null : robot);
     const battery = health.battery || {};
     const batteryPercent = number(battery.percent, 0, '%'); const boardTemp = number(health.cpu_temp_c, 0, '°C');
     $('miniBattery').textContent = batteryPercent; $('systemBattery').textContent = batteryPercent;

@@ -543,6 +543,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extra_motions_reach_robotd_over_the_web_control_channel() {
+        for skill in ["handstand", "hop_stable"] {
+            let dir = tempfile::tempdir().unwrap();
+            let reply = r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#;
+            let mut robot_seen = fake_daemon(dir.path(), "robotd.sock", vec![reply.into()]);
+            let mut h = harness(sockets_in(dir.path()), dir);
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"robot.do","params":{{"skill":"{skill}"}}}}"#
+            );
+            h.from_peer.send(request.clone()).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(robot_seen.recv().await.unwrap(), request);
+            assert_eq!(received, reply);
+        }
+    }
+
+    #[tokio::test]
     async fn robot_restart_uses_configd_and_preserves_its_rpc_reply() {
         for reply in [
             r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#,

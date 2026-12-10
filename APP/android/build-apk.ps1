@@ -61,7 +61,7 @@ foreach ($modelName in @('speech-model-cn', 'speech-model-en')) {
 $resources = Join-Path $buildDir 'resources.zip'
 Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('compile','--dir',(Join-Path $sourceDir 'res'),'-o',$resources)
 $unsigned = Join-Path $buildDir 'unsigned.apk'
-Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('link','--debug-mode','-o',$unsigned,'--manifest',(Join-Path $sourceDir 'AndroidManifest.xml'),'-I',$androidJar,'--java',$generated,'--min-sdk-version','28','--target-sdk-version','36','--version-code','21','--version-name','0.1.20',$resources)
+Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('link','--debug-mode','-o',$unsigned,'--manifest',(Join-Path $sourceDir 'AndroidManifest.xml'),'-I',$androidJar,'--java',$generated,'--min-sdk-version','28','--target-sdk-version','36','--version-code','22','--version-name','0.1.21',$resources)
 $javaSources = @(Get-ChildItem -LiteralPath (Join-Path $sourceDir 'java'),$generated -Recurse -Filter '*.java' | ForEach-Object { $_.FullName })
 Run-Checked $javac (@('-encoding','UTF-8','--release','17','-classpath',((@($androidJar) + $dependencyJars) -join ';'),'-d',$classes) + $javaSources)
 $classJar = Join-Path $buildDir 'classes.jar'
@@ -90,10 +90,10 @@ if (-not (Test-Path -LiteralPath $key)) {
     New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
     Run-Checked (Join-Path $Jdk 'bin\keytool.exe') @('-genkeypair','-keystore',$key,'-alias','microduck-dev','-storepass','android','-keypass','android','-keyalg','RSA','-keysize','2048','-validity','10000','-dname','CN=MicroDuck Development')
 }
-$apk = Join-Path $buildDir 'MicroDuck-0.1.20.apk'
+$apk = Join-Path $buildDir 'MicroDuck-0.1.21.apk'
 Run-Checked $java @('-jar',(Join-Path $sdkTools 'lib\apksigner.jar'),'sign','--ks',$key,'--ks-key-alias','microduck-dev','--ks-pass','pass:android','--key-pass','pass:android','--out',$apk,$aligned)
 Run-Checked $java @('-jar',(Join-Path $sdkTools 'lib\apksigner.jar'),'verify','--verbose',$apk)
-$destination = Join-Path $outputDir 'MicroDuck-0.1.20.apk'
+$destination = Join-Path $outputDir 'MicroDuck-0.1.21.apk'
 Copy-Item -LiteralPath $apk -Destination $destination -Force
 Get-FileHash -LiteralPath $apk -Algorithm SHA256 | Format-List
 Write-Output "APK: $destination"

@@ -6,6 +6,9 @@
   'use strict';
   const SLOTS = ['walk', 'stand', 'sitstand', 'ground_pick', 'kick_left', 'kick_right', 'roulade'];
   const ACTIONS = ['ground_pick', 'kick_left', 'kick_right', 'sit_toggle', 'roulade'];
+  const TIMED_SKILLS = ['handstand', 'hop_stable'];
+  const UPRIGHT_POLICIES = ['stand', 'walk'];
+  const NEUTRAL_MOVE = { vx: 0, vy: 0, vyaw: 0 };
   const TAGS = ['alarm', 'greet', 'inquire', 'peck', 'chirp', 'coo', 'laugh', 'wheee'];
   const HEAD = ['neck_pitch', 'head_pitch', 'head_yaw', 'head_roll'];
   const UNSUPPORTED = {
@@ -24,6 +27,7 @@
     requireValue(typeof value === 'number' && Number.isFinite(value) && value >= lo && value <= hi, `${name}超出有效范围`);
     return value;
   }
+  function documentHidden() { return typeof document !== 'undefined' && document.hidden; }
   function modelPath(value) {
     return typeof value === 'string' && value.trim() && value.trim().toLowerCase() !== 'none' ? value : null;
   }
@@ -47,6 +51,7 @@
       this.controlState = { manual_active: false, stop_latched: false, velocity: [0, 0, 0], maintenance: false };
       this.manualUntil = 0;
       this.motionEpoch = 0;
+      this.timedSkill = null;
       this.standUpVersion = 0; this.standUpActive = false;
       this.voiceVersion = 0;
       this.voiceChanging = false;
@@ -102,7 +107,7 @@
     async standUp(options = {}) {
       requireValue(!this.powerPending, '电源操作已提交，控制已暂停');
       requireValue(!this.standUpActive, '起身请求正在处理，请勿重复点击');
-      this.cancelManual(); this.cancelMouth();
+      this.cancelManual(); this.stopSkill(); this.cancelMouth();
       const version = ++this.standUpVersion;
       this.standUpActive = true;
       try {
@@ -191,7 +196,7 @@
     async setPosture(target, options = {}) {
       requireValue(!this.powerPending, '电源操作已提交，控制已暂停');
       requireValue(!this.standUpActive, '姿态请求正在处理，请勿重复触发');
-      this.cancelManual(); this.cancelMouth();
+      this.cancelManual(); this.stopSkill(); this.cancelMouth();
       const version = ++this.standUpVersion;
       this.standUpActive = true;
       try {
@@ -229,6 +234,16 @@
       // Repeating an old robot timestamp must not make telemetry look live.
       if (Number.isFinite(value.t) && value.t !== this.lastRobotTime) {
         this.lastRobotTime = value.t; this.stateAt = Date.now();
+        const skill = this.timedSkill;
+        if (skill?.sent) {
+          if (value.policy === skill.name || skill.name === 'handstand' && value.policy === 'handstand_setup') {
+            skill.observed = true;
+          } else if (skill.observed) {
+            this.clearSkill(false);
+          } else if (!UPRIGHT_POLICIES.includes(value.policy)) {
+            this.stopSkill();
+          }
+        }
       }
     }
 
@@ -249,9 +264,13 @@
     }
 
     modelStatus() {
-      if (this.modelLibrary) return { ...this.modelLibrary, unavailable: this.models.unavailable || null };
-      const slots = {};
-      for (const slot of SLOTS) slots[slot] = { id: null, path: modelPath(this.models[slot]) };
+      const slots = { ...this.modelLibrary?.slots };
+      for (const slot of [...SLOTS, ...TIMED_SKILLS]) {
+        if (TIMED_SKILLS.includes(slot) || !(slot in slots)) {
+          slots[slot] = { id: null, path: modelPath(this.models[slot]) };
+        }
+      }
+      if (this.modelLibrary) return { ...this.modelLibrary, slots, unavailable: this.models.unavailable || null };
       return { ok: true, items: [], slots, training: null, rollback_available: false,
         unavailable: this.models.unavailable || null, reason: this.modelLibraryReason, capabilities: { ...this.capabilities } };
     }
@@ -365,7 +384,7 @@
         requireValue(!this.powerPending, '电源操作已提交，控制暂停；请等待鸭子重启或开机后重新连接');
         if (path === '/api/system/power') {
           requireValue(['reboot', 'shutdown'].includes(body.action), '电源操作无效');
-          this.cancelStandUp(); this.cancelManual(); this.powerPending = true; this.mouthVersion++;
+          this.cancelStandUp(); this.cancelManual(); this.stopSkill(); this.powerPending = true; this.mouthVersion++;
           if (this.capabilities.voice) {
             const version = ++this.voiceVersion;
             const speech = await this.call('robot.speech', { enabled: false });
@@ -386,7 +405,7 @@
           requireValue(typeof body.enabled === 'boolean', '语音开关必须为布尔值');
           if (!this.capabilities.voice) unsupported(this.voice.reason || '当前板端不支持语音控制');
           requireValue(!this.voiceChanging, '语音开关正在切换，请稍后操作');
-          this.cancelStandUp(); this.cancelManual();
+          this.cancelStandUp(); this.cancelManual(); this.stopSkill();
           const version = ++this.voiceVersion;
           this.voiceChanging = true;
           try {
@@ -458,11 +477,83 @@
       unsupported('当前网页模式没有此接口');
     }
 
+    clearSkill(cancelled = true) {
+      const skill = this.timedSkill;
+      if (skill) {
+        skill.cancelled = cancelled;
+        clearTimeout(skill.timer);
+      }
+      this.timedSkill = null;
+      return skill;
+    }
+
+    stopSkill() {
+      if (this.clearSkill()?.sent && this.rtc.isOpen()) {
+        this.call('robot.stop').catch(() => {});
+      }
+    }
+
+    async startTimedSkill(name) {
+      requireValue(!documentHidden(), '请返回 APP 前台再执行动作');
+      requireValue(!this.models.unavailable && modelPath(this.models[name]), '板端尚未提供此动作模型');
+      requireValue(this.mode.mode === 'walk' && !this.mode.switching, '请先切换到步行模式');
+      requireValue(!this.voiceChanging, '语音开关正在切换，请稍后操作');
+      const skill = { name, sent: false, observed: false, timer: null };
+      this.timedSkill = skill;
+      const check = () => requireValue(this.timedSkill === skill && this.rtc.isOpen()
+        && !documentHidden() && !this.powerPending, '动作已取消');
+      try {
+        const voiceVersion = this.voiceVersion;
+        this.setVoice(await this.feature('speech'), voiceVersion);
+        check();
+        requireValue(!this.voice.enabled, '请先关闭板载语音控制');
+        const { policy, move, safety } = this.state;
+        const gravityZ = safety?.gravity?.[2];
+        const upright = Date.now() - this.stateAt <= 1000 && UPRIGHT_POLICIES.includes(policy)
+          && !safety?.fallen && !safety?.limp && Number.isFinite(gravityZ) && gravityZ <= -.8;
+        requireValue(upright && this.health.healthy === true && this.health.imu?.ready === true
+          && this.health.torque_off === false && move?.applied?.length === 3
+          && move.applied.every(value => typeof value === 'number' && Math.abs(value) <= .05),
+        '请先起身并保持原地站稳，再执行动作');
+        await this.call('robot.move', NEUTRAL_MOVE);
+        check();
+        skill.sent = true;
+        const startedAt = Date.now();
+        const deadline = startedAt + (name === 'handstand' ? 36000 : 1800);
+        const keepAlive = async () => {
+          if (this.timedSkill !== skill) return;
+          const now = Date.now();
+          if (!this.rtc.isOpen() || documentHidden() || now >= deadline || now - this.stateAt > 1500
+            || !skill.observed && now - startedAt >= 1500) {
+            this.stopSkill();
+            return;
+          }
+          try { await this.call('robot.move', NEUTRAL_MOVE); }
+          catch (_) { if (this.timedSkill === skill) this.stopSkill(); return; }
+          if (this.timedSkill === skill) skill.timer = setTimeout(keepAlive, 100);
+        };
+        const pending = this.call('robot.do', { skill: name });
+        skill.timer = setTimeout(keepAlive, 100);
+        const result = await pending;
+        requireValue(result.accepted === true, '板端未确认动作请求');
+        requireValue(this.rtc.isOpen() && !skill.cancelled, '动作已取消');
+        return { accepted: true, action: name };
+      } catch (error) {
+        if (this.timedSkill === skill) this.stopSkill();
+        throw error;
+      }
+    }
+
     async control(body) {
       requireValue(body && typeof body === 'object', '控制请求无效');
       requireValue(!this.powerPending, '电源操作已提交，控制已暂停');
       const kind = body.kind;
-      if (['stop', 'relax'].includes(kind)) { this.cancelStandUp(); this.cancelMouth(); }
+      if (kind === 'action') requireValue(!this.timedSkill, '当前动作尚未完成，请先停止');
+      if (['stop', 'relax'].includes(kind)) {
+        this.clearSkill(); this.cancelStandUp(); this.cancelMouth();
+      } else if (['manual', 'enable', 'init', 'posture', 'mode'].includes(kind)) {
+        this.stopSkill();
+      }
       requireValue(!this.standUpActive || ['stop', 'relax', 'release'].includes(kind), '起身请求正在处理，请稍后操作');
       if (kind === 'mode') requireValue(['walk', 'roller'].includes(body.mode), '运动模式无效');
       if (['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
@@ -527,7 +618,11 @@
         requireValue(!this.powerPending && version === this.mouthVersion, '嘴部指令已取消');
         await this.call('robot.mouth', { open });
       } else if (kind === 'action') {
-        requireValue(ACTIONS.includes(body.action), '网页模式只支持已存在的五种动作');
+        requireValue(ACTIONS.includes(body.action) || TIMED_SKILLS.includes(body.action), '网页模式不支持此动作');
+        if (TIMED_SKILLS.includes(body.action)) {
+          const motion = await this.startTimedSkill(body.action);
+          return { ok: true, motion, control: { ...this.controlState }, capabilities: { ...this.capabilities } };
+        }
         await this.call('robot.do', { skill: body.action });
       } else unsupported('当前网页模式不支持此控制类型');
       return { ok: true, control: { ...this.controlState, manual_active: this.manualUntil > Date.now(), stop_latched: false }, capabilities: { ...this.capabilities } };
@@ -537,7 +632,7 @@
     cancelMouth() { this.mouthVersion++; }
     cancelPendingAudio() { this.audioVersion++; }
     cancelStandUp() { this.standUpVersion++; this.standUpActive = false; }
-    dispose() { this.cancelStandUp(); this.cancelManual(); this.audioVersion++; this.libraryVersion++; this.modelLibraryVersion++; this.mouthVersion++; this.voiceVersion++; if (this.unsubscribe) this.unsubscribe(); this.unsubscribe = null; }
+    dispose() { this.stopSkill(); this.cancelStandUp(); this.cancelManual(); this.audioVersion++; this.libraryVersion++; this.modelLibraryVersion++; this.mouthVersion++; this.voiceVersion++; if (this.unsubscribe) this.unsubscribe(); this.unsubscribe = null; }
     close() { this.dispose(); }
   }
   return { DuckWebBackend };

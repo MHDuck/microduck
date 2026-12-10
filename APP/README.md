@@ -2,6 +2,12 @@
 
 安卓 9（API 28）及以上，中文深色四页界面。应用名 `MicroDuck`，包名 `cn.microduck.controller`。
 
+## 0.1.21 倒立与跳跃
+
+APP 的「网页控制 · 8080」和浏览器的 8080 控制页都可触发这两个动作。步行模式原地站稳后，点「倒立」，在 5 秒内托稳并翻转鸭子。IMU 确认头朝下后开始，最长 30 秒。点「跳跃」执行向前跳跃，动作 1 秒并收尾 0.3 秒。用停止按钮取消。
+
+实机测试需安装新版 APK，并通过个人更新入口同步部署新版 `robotd`、`mediad`、`robotd.toml` 及两个 ONNX 模型。
+
 ## 0.1.20 保留 ONNX 原文件名
 
 手机安装 `dist/MicroDuck-0.1.20.apk`（versionCode 21），板端更新包含新版模型管理程序的 `configd`。通过 8080 上传 `walk_v2.14.onnx` 并应用到步行槽后，`/etc/robot/robotd.toml` 中的 `walk` 路径为 `/var/lib/robot/config/web-models/models/<模型ID>/walk_v2.14.onnx`。同名但内容不同的文件分别保存在各自的目录里。

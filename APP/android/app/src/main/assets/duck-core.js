@@ -10,10 +10,13 @@
     { id: 'ground_pick', slot: 'ground_pick', name: '低头啄食', icon: '⌄' },
     { id: 'kick_left', slot: 'kick_left', name: '向左踢腿', icon: '↖' },
     { id: 'kick_right', slot: 'kick_right', name: '向右踢腿', icon: '↗' },
-    { id: 'roulade', slot: 'roulade', name: '翻滚', icon: '↻' }
+    { id: 'roulade', slot: 'roulade', name: '翻滚', icon: '↻' },
+    { id: 'handstand', slot: 'handstand', name: '倒立', icon: '↧', webMotion: true, hint: '按下后托稳翻转' },
+    { id: 'hop_stable', slot: 'hop_stable', name: '跳跃', icon: '↟', webMotion: true, hint: '原地站稳后向前跳' }
   ];
   const SLOTS = { walk: '行走', roller: '轮滑', stand: '站立', sitstand: '坐下 / 站起', ground_pick: '啄食', kick_left: '左踢腿', kick_right: '右踢腿', roulade: '翻滚' };
-  const POLICY_NAMES = { joints: '舵机调节', walk: '行走', stand: '站立', standup: '起身中', protection: '保护中', sitstand: '坐站切换', sit: '坐姿', held: '待命', disabled: '未启用', ground_pick: '啄食', kick_left: '左踢腿', kick_right: '右踢腿', roulade: '翻滚' };
+  const POLICY_NAMES = { joints: '舵机调节', walk: '行走', stand: '站立', standup: '起身中', protection: '保护中', sitstand: '坐站切换', sit: '坐姿', held: '待命', disabled: '未启用', ground_pick: '啄食', kick_left: '左踢腿', kick_right: '右踢腿', roulade: '翻滚',
+    handstand_setup: '等待翻转', handstand: '倒立中', hop_stable: '跳跃中', motion_hold: '动作已停，待扶正' };
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
   const speed = (value, max) => Number.isFinite(value) && value >= 0.01 && value <= max ? value : 0.1;
   const bounded = (value, min, max, fallback) => Number.isFinite(value) && value >= min && value <= max ? value : fallback;
