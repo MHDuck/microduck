@@ -2338,6 +2338,15 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     || live.twist_age > Duration::from_millis(params.safety.deadman_ms)
                     || live.command.twist.iter().any(|v| v.abs() > 0.05)
             };
+            // The current frame still decides whether it is safe to start. While the
+            // handstand is engaged, a repeated frame can use the existing coast window.
+            let coasting_handstand = (controller.in_handstand()
+                || controller.preparing_handstand())
+                && sensors.is_some()
+                && safety.imu_ready()
+                && imu_read_errors == 0
+                && (fresh.is_none()
+                    || (1..=u64::from(COAST_TICKS)).contains(&safety.imu_stale().run));
             controller.update_motion(
                 tick_start,
                 motion_gravity,
@@ -2346,12 +2355,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     || power_request.is_some()
                     || shutdown_sit.is_some()
                     || mode_change.is_some()
-                    || motion_gravity.is_none(),
+                    || (motion_gravity.is_none() && !coasting_handstand),
                 obstacle_blocks_forward,
             );
         }
+        let in_handstand = controller.as_ref().is_some_and(Controller::in_handstand);
         let in_tilting_skill = (was_in_tilting_skill
-            || controller.as_ref().is_some_and(Controller::motion_tilts))
+            || controller.as_ref().is_some_and(Controller::motion_tilts) && !in_handstand)
             && intents.enabled()
             && bringup == Bringup::Ready
             && stand_up_until.is_none()
@@ -2384,7 +2394,15 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 .is_some_and(Controller::allows_fall_recovery);
         if let Some(fresh) = fresh.as_ref() {
             if imu_read_errors == 0 && !reset_fall_detection {
-                safety.observe(fresh, period);
+                if in_handstand {
+                    safety.observe_handstand(fresh, period);
+                    if safety.fallen() && params.safety.fall_protection {
+                        // Upright stand-up cannot recover a fall from a deliberate inversion.
+                        safety.latch_fall_protection();
+                    }
+                } else {
+                    safety.observe(fresh, period);
+                }
             }
             // Only once the orientation filter has converged: seeding the anchor from a
             // quaternion that is still swinging would put the world origin somewhere the
@@ -5208,6 +5226,112 @@ mod tests {
         state.shutdown.store(true, Ordering::Relaxed);
         task.await.unwrap();
         result.expect("unrecoverable falls must latch at the configured deadline");
+    }
+
+    #[tokio::test]
+    async fn handstand_protects_against_a_fall_relative_to_inversion() {
+        let Some(model) = std::env::var_os("MICRODUCK_STANDUP_VERIFY_MODEL") else {
+            return;
+        };
+        // Simulate upright, inverted, a repeated inverted sample, and a sideways fall.
+        struct HandstandImu(Arc<AtomicU8>);
+        impl ImuIo for HandstandImu {
+            fn read(&mut self) -> duck_control::io::Result<ImuData> {
+                let gravity = match self.0.load(Ordering::Relaxed) {
+                    1 | 2 => [0.0, 0.0, 1.0],
+                    3 => [0.0, 1.0, 0.0],
+                    _ => [0.0, 0.0, -1.0],
+                };
+                Ok(ImuData {
+                    gravity,
+                    ..ImuData::default()
+                })
+            }
+
+            fn ready(&self) -> bool {
+                true
+            }
+
+            fn stale(&self) -> duck_control::io::ImuStale {
+                duck_control::io::ImuStale {
+                    run: u64::from(self.0.load(Ordering::Relaxed) == 2),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let mut params = Params::default();
+        params.policy.walk = Some(model.clone().into());
+        params.policy.stand = Some(model.into());
+        let policies = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../policies");
+        params.policy.handstand = Some(policies.join("handstand.onnx"));
+        params.policy.sitstand = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some("none".into());
+        params.safety.fall_protection = true;
+        params.safety.fall_angle_deg = Some(60.0);
+        params.safety.fall_hold_s = Some(0.2);
+
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut frames = state.state_tx.subscribe();
+        let attitude = Arc::new(AtomicU8::new(0));
+        let intents = Arc::new(Intents::new());
+        intents.request_stand_up();
+        let period = params.period();
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            HandstandImu(attitude.clone()),
+            state.clone(),
+            intents.clone(),
+            params,
+            period,
+            noop_poweroff(),
+        ));
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            while frames.recv().await.unwrap().policy != "stand" {}
+            intents.set_twist([0.0; 3]);
+            intents.request_skill(proto::Skill::Handstand);
+            while frames.recv().await.unwrap().policy != "handstand_setup" {}
+            attitude.store(1, Ordering::Relaxed);
+            while frames.recv().await.unwrap().policy != "handstand" {}
+
+            // A valid inversion survives beyond the ordinary upright fall debounce,
+            // including one repeated sample.
+            attitude.store(2, Ordering::Relaxed);
+            assert_eq!(frames.recv().await.unwrap().policy, "handstand");
+            attitude.store(1, Ordering::Relaxed);
+            for _ in 0..12 {
+                intents.set_twist([0.0; 3]);
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame.policy, "handstand");
+                assert!(!frame.safety.fallen);
+                assert_eq!(frame.safety.fall.unwrap().elapsed_ms, 0);
+            }
+
+            attitude.store(3, Ordering::Relaxed);
+            loop {
+                intents.set_twist([0.0; 3]);
+                let frame = frames.recv().await.unwrap();
+                let fall = frame.safety.fall.unwrap();
+                if frame.policy == "protection" {
+                    assert_eq!(fall.elapsed_ms, 200);
+                    assert!(frame.safety.fallen);
+                    assert!(state.torque_off.load(Ordering::Relaxed));
+                    assert!(!fall.recovery_active);
+                    break;
+                }
+                assert_eq!(frame.policy, "handstand");
+                assert!(!frame.safety.fallen);
+                assert!(fall.elapsed_ms < 200);
+            }
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.expect("stable inversion must run and a sustained sideways fall must protect");
     }
 
     #[tokio::test]

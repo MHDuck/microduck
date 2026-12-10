@@ -331,6 +331,15 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     /// fallen, and one upright sample clears the accumulator. Without the debounce, the
     /// impulse from a firm footfall reads as a fall.
     pub fn observe(&mut self, sensors: &Sensors, dt: Duration) {
+        self.observe_fall(sensors.imu.gravity[2], dt, false);
+    }
+
+    /// Keep the same tilt and debounce limits, measured from head-down instead of upright.
+    pub fn observe_handstand(&mut self, sensors: &Sensors, dt: Duration) {
+        self.observe_fall(sensors.imu.gravity[2], dt, true);
+    }
+
+    fn observe_fall(&mut self, gravity_z: f64, dt: Duration, inverted: bool) {
         // An orientation filter that has not converged does not get a vote.
         //
         // The SFLP filter needs a few seconds of samples before its quaternion means
@@ -356,14 +365,16 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             return;
         }
 
-        let down = sensors.imu.gravity[2] > self.config.fall_gravity_z;
+        let gravity_on_reference = if inverted { -gravity_z } else { gravity_z };
+        let down = gravity_on_reference > self.config.fall_gravity_z;
         if down {
             let previous = self.falling_for;
             self.falling_for = self.falling_for.saturating_add(dt);
             if self.falling_for >= self.config.fall_debounce {
                 if !self.fallen {
                     tracing::warn!(
-                        gravity_z = sensors.imu.gravity[2],
+                        gravity_z,
+                        inverted,
                         elapsed_ms = self.falling_for.as_millis(),
                         fall_protection = self.config.fall_protection,
                         standup_recovery = self.standup_active,
@@ -373,7 +384,8 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                 self.fallen = true;
             } else if previous.is_zero() || self.falling_for.as_secs() > previous.as_secs() {
                 tracing::warn!(
-                    gravity_z = sensors.imu.gravity[2],
+                    gravity_z,
+                    inverted,
                     threshold_z = self.config.fall_gravity_z,
                     elapsed_ms = self.falling_for.as_millis(),
                     required_ms = self.config.fall_debounce.as_millis(),
@@ -385,7 +397,8 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         } else {
             if !self.falling_for.is_zero() || self.fallen {
                 tracing::warn!(
-                    gravity_z = sensors.imu.gravity[2],
+                    gravity_z,
+                    inverted,
                     elapsed_ms = self.falling_for.as_millis(),
                     protection = ?self.protection,
                     "fall angle recovered; timer reset"

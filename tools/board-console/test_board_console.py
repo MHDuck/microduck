@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from board_client import Board, HERE, KEYBOARD, KEYBOARD_MENU_END, PASSWORD, board_address, servo_archive, validate_onnx
-from board_console import ENTER_KEY, TESTLOG_DIR, Console, control_key, diagnostic_keyboard, local_directory
+from board_console import ENTER_KEY, TESTLOG_DIR, Console, diagnostic_keyboard, local_directory
 
 
 class KeyboardChannel:
@@ -62,22 +62,14 @@ class KeyboardChannel:
 
 
 class BoardConsoleTests(unittest.TestCase):
-    def test_addresses_and_control_keys(self):
+    def test_addresses(self):
         self.assertEqual(board_address(" radxa@RADXA.local "), "radxa.local")
         self.assertEqual(board_address("192.168.3.9"), "192.168.3.9")
         with self.assertRaises(ValueError):
             board_address("other@192.168.3.9")
-        self.assertEqual(control_key("W", "W", 1), b"w")
-        self.assertEqual(control_key("w", "", 0), b"w")
-        self.assertEqual(control_key("Return", "\r", 0), b"\n")
-        self.assertEqual(control_key("KP_Enter", "\r", 0), b"\n")
-        self.assertEqual(control_key("space", " ", 0), b" ")
-        self.assertEqual(control_key("Escape", "\x1b", 0), b"\x1b")
-        self.assertIsNone(control_key("Up", "", 0))
-        self.assertIsNone(control_key("w", "\x17", 4))
 
     @unittest.skipUnless(sys.platform == "win32", "checks Windows Tk bindings")
-    def test_keyboard_input_routes_keys_and_single_commits_only_while_focused(self):
+    def test_keyboard_input_forwards_text_and_control_bytes_while_focused(self):
         window = tk.Tk()
         self.addCleanup(window.destroy)
         window.withdraw()
@@ -96,22 +88,24 @@ class BoardConsoleTests(unittest.TestCase):
         self.assertIn("key_press", window.bind_class(key_tag, "<KeyPress>"))
         self.assertEqual(entry.bindtags()[:3], (key_tag, str(entry), entry.winfo_class()))
         self.assertIn("keyboard_blur", entry.bind("<FocusOut>"))
-        self.assertTrue(entry.bind("<<Paste>>"))
-        self.assertTrue(entry.bind("<<PasteSelection>>"))
+        self.assertIn("keyboard_paste", window.bind_class(key_tag, "<<Paste>>"))
 
         with patch.object(window, "focus_get", return_value=entry):
-            for key in (*"wasdqe", "space"):
-                event = SimpleNamespace(keysym=key, char="", state=0, widget=entry)
+            for char in ("W", "n", "u", "?", "7", " ", "\t", "\x08", "\x17", "\x1b"):
+                event = SimpleNamespace(keysym=char, char=char, widget=entry)
                 self.assertEqual(console.key_press(event), "break")
-            self.assertEqual([console.keys.get_nowait() for _ in range(7)],
-                             [b"w", b"a", b"s", b"d", b"q", b"e", b" "])
+                self.assertEqual(console.keys.get_nowait(), char.encode("utf-8"))
+            self.assertFalse(console.stop.is_set())
             entry.insert(0, "Ｗ")
-            entry.insert(0, "wa")
-            entry.insert(0, "中文")
-            self.assertEqual(console.keys.get_nowait(), b"w")
+            entry.insert(0, "wa中文")
+            with patch.object(entry, "clipboard_get", return_value="ABC\r\n中文"):
+                self.assertEqual(console.keyboard_paste(SimpleNamespace(widget=entry)), "break")
+            self.assertEqual(console.keys.get_nowait(), "Ｗ".encode("utf-8"))
+            self.assertEqual(console.keys.get_nowait(), "wa中文".encode("utf-8"))
+            self.assertEqual(console.keys.get_nowait(), "ABC\r\n中文".encode("utf-8"))
             self.assertTrue(console.keys.empty())
             self.assertEqual(entry.get(), "")
-            self.assertEqual(console.key_receipt.get(), "本机收到 W · 8 次")
+            self.assertEqual(console.key_count, 13)
             console.append("\r指令 VX=+0.10 VY=+0.00\n")
             self.assertEqual(console.keyboard_status.get(), "板端 指令 VX=+0.10 VY=+0.00")
 
@@ -125,13 +119,15 @@ class BoardConsoleTests(unittest.TestCase):
         console.keyboard_blur(None)
         with patch.object(window, "focus_get", return_value=console.log_view):
             for widget in (entry, console.log_view, console.enter_button):
-                event = SimpleNamespace(keysym="w", char="", state=0, widget=widget)
+                event = SimpleNamespace(keysym="w", char="w", widget=widget)
                 self.assertIsNone(console.key_press(event))
             entry.insert(0, "Ｗ")
-            self.assertEqual(list(console.keys.queue), [b" "])
+            self.assertEqual(list(console.keys.queue), [ENTER_KEY, b" "])
 
-        escape = SimpleNamespace(keysym="Escape", char="", state=0, widget=console.log_view)
+        escape = SimpleNamespace(keysym="Escape", char="\x1b", widget=console.log_view)
         self.assertEqual(console.key_press(escape), "break")
+        self.assertEqual(list(console.keys.queue), [ENTER_KEY, b" ", b"\x1b"])
+        console.request_stop()
         self.assertTrue(console.stop.is_set())
         self.assertEqual(str(entry.cget("state")), "disabled")
 
@@ -145,42 +141,35 @@ class BoardConsoleTests(unittest.TestCase):
                 transport = SimpleNamespace(open_session=lambda **_: channel)
                 board.ssh = SimpleNamespace(get_transport=lambda: transport)
                 output = []
-                keys.put(b"w")
+                raw_input = "W?7 Ｗ中文\t".encode("utf-8")
+                keys.put(raw_input)
                 board.run("python3 -u keyboard-control.py", sudo=True, log=output.append,
                           timeout=2, keys=keys, stop=stop, ready=lambda: keys.put(ENTER_KEY))
                 self.assertEqual(PASSWORD, "   ")
                 self.assertEqual(channel.pty, "vt100")
                 self.assertIn("stty -echo", channel.command)
                 expected = [b"   \n"] if password_required else []
-                self.assertEqual(channel.sent, expected + [b"w", b"\n", b"\x1b"])
+                self.assertEqual(channel.sent, expected + [raw_input, b"\r", b"\x1b"])
                 self.assertNotIn("microduck-sudo", "".join(output))
 
-    def test_standup_click_waits_for_focus_change_and_uses_current_session(self):
+    def test_standup_click_queues_the_same_carriage_return_as_enter(self):
         console = Console.__new__(Console)
-        console.window = MagicMock()
         console.keyboard_input = MagicMock()
         console.key_receipt = MagicMock()
         console.key_count = 0
-        console.append = MagicMock()
         console.stop = Event()
         console.keys = Queue()
         console.keyboard_ready = False
         console.request_standup()
-        console.window.after_idle.assert_not_called()
+        self.assertTrue(console.keys.empty())
 
         console.keyboard_ready = True
         console.keys.put(b"w")
         console.request_standup()
         console.keyboard_input.focus_set.assert_called_once()
-        callback, keys = console.window.after_idle.call_args.args
-        console.keyboard_blur(None)
-        callback(keys)
-        self.assertEqual(keys.get_nowait(), b" ")
-        self.assertEqual(keys.get_nowait(), b"\n")
-
-        console.keys = Queue()
-        callback(keys)
-        self.assertTrue(keys.empty())
+        self.assertEqual(console.keys.get_nowait(), b"w")
+        self.assertEqual(console.keys.get_nowait(), ENTER_KEY)
+        self.assertEqual(ENTER_KEY, b"\r")
         self.assertTrue(console.keys.empty())
 
     def test_start_keyboard_stops_servo_web_before_opening_pty(self):

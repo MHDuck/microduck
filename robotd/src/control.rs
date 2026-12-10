@@ -326,6 +326,14 @@ impl Controller {
             || matches!(self.sit, Sit::Rising { .. })
     }
 
+    pub fn in_handstand(&self) -> bool {
+        matches!(self.motion, Some(Motion::Handstand(_)))
+    }
+
+    pub fn preparing_handstand(&self) -> bool {
+        matches!(self.motion, Some(Motion::HandstandSetup(_)))
+    }
+
     pub fn motion_tilts(&self) -> bool {
         matches!(
             self.motion,
@@ -350,7 +358,7 @@ impl Controller {
             Motion::HandstandSetup(_) if gravity_z.is_some_and(|z| z.is_finite() && z >= 0.5) => {
                 Some(Motion::Handstand(now + HANDSTAND_DURATION))
             }
-            Motion::Handstand(until) if now >= until || is_upright => hold,
+            Motion::Handstand(until) if now >= until => hold,
             Motion::Hop { until, .. } if now >= until || obstacle => hold,
             Motion::Hop { until, .. } => Some(Motion::Hop {
                 until,

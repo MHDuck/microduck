@@ -11,7 +11,6 @@ import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import unicodedata
 import webbrowser
 
 from board_client import (
@@ -36,8 +35,7 @@ DAEMON_BUILDS = LOCAL_DIR / "target/native/aarch64-unknown-linux-gnu/release"
 TESTLOG_DIR = Path("target/native-testlog/aarch64-unknown-linux-gnu/release")
 POLICY_SLOTS = ("walk", "roller", "stand", "sitstand", "ground_pick", "kick_left", "kick_right", "roulade")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-KEYS = "wasdqetclbijklygzvxrfmph"
-ENTER_KEY = b"\n"
+ENTER_KEY = b"\r"
 SERVO_INACTIVE = (
     "if systemctl is-active --quiet servo-web.service; then "
     'echo "请先停止 servo-web，它正在占用舵机总线。"; exit 1; fi; '
@@ -53,22 +51,6 @@ done
 printf '%s\n' "$report"
 exit 1
 """
-
-
-def control_key(keysym, char, state):
-    key = keysym.lower()
-    if key == "escape" or (state & 0x4 and key == "c"):
-        return b"\x1b"
-    if state & (0x4 | 0x8 | 0x20000):
-        return None
-    if key in ("return", "kp_enter"):
-        return ENTER_KEY
-    if key == "space" or char == " ":
-        return b" "
-    for letter in (key, char.lower()):
-        if len(letter) == 1 and letter in KEYS:
-            return letter.encode("ascii")
-    return None
 
 
 def diagnostic_keyboard(binary):
@@ -235,8 +217,6 @@ class Console:
         self.keyboard_input = ttk.Entry(input_row, width=16, validate="key",
                                         validatecommand=(window.register(self.keyboard_commit), "%d", "%S"))
         self.keyboard_input.pack(side="left")
-        self.keyboard_input.bind("<<Paste>>", lambda _: "break")
-        self.keyboard_input.bind("<<PasteSelection>>", lambda _: "break")
         self.keyboard_input.bind("<FocusOut>", self.keyboard_blur)
         self.key_receipt = tk.StringVar(value="启动键盘控制后点此输入框")
         ttk.Label(input_row, textvariable=self.key_receipt).pack(side="left", padx=8)
@@ -258,6 +238,7 @@ class Console:
 
         # Intercept input before Tk can insert it or click a button with Space.
         window.bind_class(key_tag, "<KeyPress>", self.key_press)
+        window.bind_class(key_tag, "<<Paste>>", self.keyboard_paste)
         bind_keyboard(window)
         self.update_buttons()
         self.window.after(60, self.poll)
@@ -507,53 +488,52 @@ class Console:
     def request_standup(self):
         if self.keyboard_accepts_input():
             self.keyboard_input.focus_set()
-            # Let a focus change clear pending motion keys before queuing Enter.
-            self.window.after_idle(self.send_enter, self.keys)
-
-    def send_enter(self, keys):
-        if keys is self.keys and self.keyboard_accepts_input():
             self.queue_key(ENTER_KEY)
-            self.append("已提交回车，等待板端响应。\n")
 
     def key_press(self, event):
         if not self.keyboard_accepts_input():
             return None
-        key = control_key(event.keysym, event.char, event.state)
-        if key is None:
-            return None
-        if key == ENTER_KEY and event.widget is self.enter_button:
+        if event.keysym in ("Return", "KP_Enter") and event.widget is self.enter_button:
             self.request_standup()
             return "break"
-        if key not in (b" ", b"\x1b") and (event.widget is not self.keyboard_input
-                                            or self.window.focus_get() is not self.keyboard_input):
-            return None
-        self.queue_key(key)
-        return "break"
+        if event.widget is self.keyboard_input and self.window.focus_get() is self.keyboard_input:
+            if event.keysym in ("Return", "KP_Enter"):
+                self.queue_key(ENTER_KEY)
+                return "break"
+            if event.char:
+                self.queue_key(event.char.encode("utf-8"))
+                return "break"
+        elif event.char in (" ", "\x1b", "\x03"):
+            self.queue_key(event.char.encode("utf-8"))
+            return "break"
+        return None
+
+    def keyboard_paste(self, event):
+        if event.widget is self.keyboard_input and self.keyboard_accepts_input():
+            try:
+                text = self.keyboard_input.clipboard_get()
+            except tk.TclError:
+                return "break"
+            self.keyboard_commit("1", text)
+            return "break"
+        return None
 
     def keyboard_commit(self, action, text):
-        if (action == "1" and len(text) == 1 and self.keyboard_accepts_input()
+        if (action == "1" and text and self.keyboard_accepts_input()
                 and self.window.focus_get() is self.keyboard_input):
-            key = control_key("", unicodedata.normalize("NFKC", text), 0)
-            if key is not None:
-                self.queue_key(key)
+            self.queue_key(text.encode("utf-8"))
         return False
 
     def queue_key(self, key):
         self.key_count += 1
-        label = {ENTER_KEY: "Enter", b" ": "空格", b"\x1b": "Esc"}.get(key, key.decode("ascii").upper())
+        text = key.decode("utf-8")
+        label = {ENTER_KEY: "Enter", b" ": "空格", b"\x1b": "Esc"}.get(key, repr(text))
         self.key_receipt.set(f"本机收到 {label} · {self.key_count} 次")
-        if key == b"\x1b":
-            self.request_stop()
-        else:
-            self.keys.put(key)
+        self.keys.put(key)
 
     def keyboard_blur(self, _):
         if self.keyboard_ready and not self.stop.is_set():
-            try:
-                while True:
-                    self.keys.get_nowait()
-            except Empty:
-                self.keys.put(b" ")
+            self.keys.put(b" ")
 
     def request_stop(self):
         if self.stop and not self.stop.is_set():
