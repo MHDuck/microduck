@@ -343,6 +343,8 @@ pub mod method {
     pub const ROBOT_SPEECH: &str = "robot.speech";
     pub const ROBOT_VISION: &str = "robot.vision";
     pub const ROBOT_JOINTS: &str = "robot.joints";
+    /// Set all HD1910 servos' current positions to the official zero after unloading.
+    pub const ROBOT_CALIBRATE_SERVOS: &str = "robot.calibrateServos";
 
     // ── power to the joints ──────────────────────────────────────────────────
     //
@@ -650,6 +652,8 @@ pub enum Call {
     RobotVision(FeatureParams),
     /// Exclusive, leased single-joint adjustment through the control loop.
     RobotJoints(JointsParams),
+    /// Request only. Answers when the control loop has verified calibration.
+    RobotCalibrateServos,
     /// Power the joints and ramp to the home pose. No policy needed.
     RobotInit,
     /// Cut power to the joints. The robot collapses if nothing holds it.
@@ -799,6 +803,7 @@ impl Call {
             Call::RobotSpeech(_) => method::ROBOT_SPEECH,
             Call::RobotVision(_) => method::ROBOT_VISION,
             Call::RobotJoints(_) => method::ROBOT_JOINTS,
+            Call::RobotCalibrateServos => method::ROBOT_CALIBRATE_SERVOS,
             Call::RobotInit => method::ROBOT_INIT,
             Call::RobotRelax => method::ROBOT_RELAX,
             Call::RobotDo(_) => method::ROBOT_DO,
@@ -835,7 +840,7 @@ impl Call {
         }
     }
 
-    /// Does this change the robot's software?
+    /// Does this make a persistent change or control system power?
     ///
     /// `updaterd` authorises exactly these against the caller's uid/gid; read-only calls
     /// are ungated, so support can inspect a robot it is not allowed to change.
@@ -855,6 +860,7 @@ impl Call {
                 | Call::SystemReboot
                 | Call::SystemRestartRobot
                 | Call::SystemSetPairingPin(_)
+                | Call::RobotCalibrateServos
                 // Powering the machine off is at least as disruptive as rebooting it.
                 | Call::RobotShutdown
                 // Bonding a pad to this robot changes what may drive it, which is the most
@@ -937,6 +943,7 @@ impl Call {
             | Call::RobotChorale(_)
             | Call::RobotSetMode(_)
             | Call::RobotShutdown => (Robot, Prompt),
+            Call::RobotCalibrateServos => (Robot, Operation),
             Call::RobotSubscribe(_) => (Robot, Stream),
             // `btd` asking what to put on the air. The answering connection carries the beacon
             // stream down and `chorale.heard` notifications up.
@@ -1047,6 +1054,7 @@ impl Call {
             | Call::RobotStop
             | Call::RobotInit
             | Call::RobotRelax
+            | Call::RobotCalibrateServos
             | Call::RobotShutdown
             | Call::RobotMode => Value::Object(serde_json::Map::new()),
             Call::NetStatus
@@ -1099,6 +1107,16 @@ impl Call {
             method::ROBOT_SPEECH => Call::RobotSpeech(decode(params)?),
             method::ROBOT_VISION => Call::RobotVision(decode(params)?),
             method::ROBOT_JOINTS => Call::RobotJoints(decode(params)?),
+            method::ROBOT_CALIBRATE_SERVOS => match params {
+                None | Some(Value::Null) => Call::RobotCalibrateServos,
+                Some(Value::Object(params)) if params.is_empty() => Call::RobotCalibrateServos,
+                _ => {
+                    return Err(Error::new(
+                        code::INVALID_PARAMS,
+                        "calibration takes no parameters",
+                    ));
+                }
+            },
             method::ROBOT_INIT => Call::RobotInit,
             method::ROBOT_RELAX => Call::RobotRelax,
             method::ROBOT_DO => Call::RobotDo(decode(params)?),
@@ -1241,6 +1259,7 @@ pub mod test_support {
             }),
             Call::RobotVision(FeatureParams::default()),
             Call::RobotJoints(JointsParams::default()),
+            Call::RobotCalibrateServos,
             Call::RobotRelax,
             Call::RobotDo(DoParams {
                 skill: Skill::GroundPick,
@@ -4021,6 +4040,20 @@ mod tests {
     }
 
     #[test]
+    fn servo_calibration_accepts_the_parameterless_web_request() {
+        let request: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"robot.calibrateServos"}"#)
+                .unwrap();
+        assert_eq!(request.as_call().unwrap(), Call::RobotCalibrateServos);
+        assert_eq!(
+            Call::RobotCalibrateServos.destination(),
+            Some((Service::Robot, Lane::Operation))
+        );
+        let params = serde_json::json!({"id": 34, "position": 2048});
+        assert!(Call::parse(method::ROBOT_CALIBRATE_SERVOS, Some(&params)).is_err());
+    }
+
+    #[test]
     fn feature_switches_query_without_mutation_and_require_boolean_values() {
         assert_eq!(
             serde_json::from_str::<FeatureParams>("{}").unwrap().enabled,
@@ -4196,7 +4229,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            51,
+            52,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -4426,7 +4459,7 @@ mod tests {
     /// Only the calls that replace software are authorised. A read-only call caught here
     /// would lock support out of a robot it is meant to be able to inspect.
     #[test]
-    fn only_software_changing_calls_are_mutating() {
+    fn mutating_calls_include_servo_eeprom_changes() {
         let mutating: Vec<&'static str> = every_call()
             .iter()
             .filter(|call| call.is_mutating())
@@ -4441,6 +4474,7 @@ mod tests {
                 method::RESET_TO_GOLDEN,
                 method::SELECT,
                 method::PIN,
+                method::ROBOT_CALIBRATE_SERVOS,
                 // Powering the machine off is as consequential as rebooting it.
                 method::ROBOT_SHUTDOWN,
                 method::NET_CONNECT,

@@ -8,7 +8,8 @@ use duck_control::model::{
     JOINT_IDS, JOINT_NAMES, MOUTH_CLOSED, MOUTH_INDEX, MOUTH_OPEN, NUM_JOINTS,
 };
 use duck_control::safety::Safety;
-use duck_ipc_proto::{Call, JointStatus, JointsOp, JointsParams, JointsResult};
+use duck_ipc_proto::{Call, IntentResult, JointStatus, JointsOp, JointsParams, JointsResult};
+use tokio::sync::oneshot;
 
 pub const LEASE: Duration = Duration::from_millis(1500);
 const FRESH: Duration = Duration::from_millis(200);
@@ -21,8 +22,15 @@ struct Session {
     seen: Instant,
     entered: bool,
 }
+
+enum Calibration {
+    Pending(oneshot::Sender<IntentResult>),
+    Running,
+}
+
 struct Inner {
     session: Option<Session>,
+    calibration: Option<Calibration>,
     sample: Option<([f64; NUM_JOINTS], Instant)>,
     desired: [Option<f64>; NUM_JOINTS],
     written: [Option<f64>; NUM_JOINTS],
@@ -36,6 +44,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             session: None,
+            calibration: None,
             sample: None,
             desired: [None; NUM_JOINTS],
             written: [None; NUM_JOINTS],
@@ -61,7 +70,19 @@ fn range(index: usize) -> (f64, f64) {
 }
 impl Inner {
     fn active(&self) -> bool {
+        self.adjusting() || self.calibration.is_some()
+    }
+    fn adjusting(&self) -> bool {
         self.session.is_some() || self.powered.iter().any(|on| *on)
+    }
+    fn take_calibration(&mut self) -> Option<oneshot::Sender<IntentResult>> {
+        match self.calibration.take() {
+            Some(Calibration::Pending(reply)) => Some(reply),
+            state => {
+                self.calibration = state;
+                None
+            }
+        }
     }
     fn fresh(&self, now: Instant) -> bool {
         self.sample
@@ -113,7 +134,43 @@ impl Joints {
         self.inner.lock().unwrap().active()
     }
     pub fn cancel(&self) {
-        self.inner.lock().unwrap().stop(None);
+        let mut s = self.inner.lock().unwrap();
+        s.stop(None);
+        if let Some(reply) = s.take_calibration() {
+            let _ = reply.send(IntentResult::refused(
+                "收到停止、卸力或关机请求，校零未开始",
+            ));
+        }
+    }
+    pub fn calibrating(&self) -> bool {
+        self.inner.lock().unwrap().calibration.is_some()
+    }
+    pub fn request_calibration(&self) -> Result<oneshot::Receiver<IntentResult>, &'static str> {
+        let mut s = self.inner.lock().unwrap();
+        if s.active() {
+            return Err("舵机正在调节、卸力或校零，请等待结束");
+        }
+        let (reply, result) = oneshot::channel();
+        s.calibration = Some(Calibration::Pending(reply));
+        Ok(result)
+    }
+    pub fn run_calibration(&self, run: impl FnOnce() -> IntentResult) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        let Some(reply) = s.take_calibration() else {
+            return false;
+        };
+        if reply.is_closed() {
+            return false;
+        }
+        s.sample = None;
+        s.error = None;
+        s.calibration = Some(Calibration::Running);
+        drop(s);
+
+        let result = run();
+        self.inner.lock().unwrap().calibration = None;
+        let _ = reply.send(result);
+        true
     }
     pub fn blocks(&self, call: &Call) -> bool {
         self.active()
@@ -274,7 +331,7 @@ impl Joints {
                 s.session.as_mut().unwrap().entered = true;
             }
         }
-        s.active()
+        s.adjusting()
     }
 
     pub fn tick<T: RobotIo, U: ImuIo>(

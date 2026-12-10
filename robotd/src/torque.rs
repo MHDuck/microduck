@@ -120,6 +120,11 @@ impl<T: RobotIo> RobotIo for ReportedIo<T> {
         Ok(())
     }
 
+    fn calibrate_servos(&mut self) -> Result<()> {
+        let result = self.io.calibrate_servos();
+        self.observe(result, "calibrate_servos", None)
+    }
+
     fn set_joint_torque(&mut self, joint: usize, on: bool) -> Result<()> {
         self.off.store(false, Ordering::SeqCst);
         let Some(known) = self.known_off.get_mut(joint) else {

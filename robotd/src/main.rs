@@ -716,6 +716,12 @@ impl RobotState {
                 reason: Some("the robot is walking".into()),
             };
         }
+        if self.joints.calibrating() {
+            return proto::SafeToRestartResult {
+                safe: false,
+                reason: Some("servo calibration in progress".into()),
+            };
+        }
         proto::SafeToRestartResult {
             safe: true,
             reason: None,
@@ -1080,6 +1086,12 @@ impl RobotIo for BusIo {
         match self {
             BusIo::Ft(b) => b.set_torque(on),
             BusIo::Dxl(b) => b.set_torque(on),
+        }
+    }
+    fn calibrate_servos(&mut self) -> duck_control::io::Result<()> {
+        match self {
+            BusIo::Ft(b) => b.calibrate_servos(),
+            BusIo::Dxl(b) => b.calibrate_servos(),
         }
     }
     fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
@@ -1987,20 +1999,53 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 .publish(voice.status(state.has_voice || state.audio_enabled));
         }
 
+        let can_service_joints = state.torque_off.load(Ordering::SeqCst)
+            && bringup == Bringup::Limp
+            && !intents.enabled()
+            && !state.speech.enabled()
+            && safety.protection().is_none()
+            && !powered_off
+            && shutdown_sit.is_none()
+            && mode_change.is_none();
+        if state.joints.run_calibration(|| {
+            if !can_service_joints
+                || fresh.is_none()
+                || stand_up_until.is_some()
+                || safety.fall_protection_deadline().is_some()
+                || state.shutdown.load(Ordering::Relaxed)
+                || state.mode_switching.load(Ordering::Relaxed)
+                || intents.power_transition_pending()
+                || intents.snapshot().mouth_generation != last_mouth_generation
+                || state.audio.while_idle(|| ()).is_none()
+            {
+                return proto::IntentResult::refused(
+                    "请先停止动作和语音，确认所有舵机已卸力且读数正常，再校零",
+                );
+            }
+            let result = safety.calibrate_servos();
+            // A failed operation may already have changed some joints' encoder offsets.
+            coast = Coast::new();
+            match result {
+                Ok(()) => {
+                    seated_boot = false;
+                    tracing::info!("all servo zeros verified");
+                    proto::IntentResult::accepted()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "servo calibration interrupted");
+                    proto::IntentResult::refused(error.to_string())
+                }
+            }
+        }) {
+            continue;
+        }
+
         // This branch owns the bus until its selected joints are confirmed off. No normal
         // policy, HOME ramp or independent mouth writer runs during a debug lease.
-        if state.joints.prepare(
-            fresh.as_ref(),
-            state.torque_off.load(Ordering::SeqCst)
-                && bringup == Bringup::Limp
-                && !intents.enabled()
-                && !state.speech.enabled()
-                && safety.protection().is_none()
-                && !powered_off
-                && shutdown_sit.is_none()
-                && mode_change.is_none(),
-            tick_start,
-        ) {
+        if state
+            .joints
+            .prepare(fresh.as_ref(), can_service_joints, tick_start)
+        {
             if imu_read_errors == 0
                 && let Some(sample) = fresh.as_ref()
             {
@@ -4247,10 +4292,27 @@ async fn handle(
         }
 
         let response = match call {
+            Ok(proto::Call::RobotCalibrateServos) => {
+                proto::Response::ok(Some(id), &request_servo_calibration(&state, &intents).await)
+            }
             Ok(call) => dispatch(&state, &intents, id, &call),
             Err(e) => proto::Response::err(Some(id), e),
         };
         write_line(&mut write_half, &response).await?;
+    }
+}
+
+async fn request_servo_calibration(state: &RobotState, intents: &Intents) -> proto::IntentResult {
+    if !state.torque_off.load(Ordering::SeqCst) || intents.enabled() || state.speech.enabled() {
+        return proto::IntentResult::refused("请先关闭板载语音，托稳鸭子并卸力，再摆好官方零位");
+    }
+    let reply = match state.joints.request_calibration() {
+        Ok(reply) => reply,
+        Err(reason) => return proto::IntentResult::refused(reason),
+    };
+    match tokio::time::timeout(Duration::from_secs(10), reply).await {
+        Ok(Ok(result)) => result,
+        _ => proto::IntentResult::refused("校零结果未确认，请保持卸力并核对舵机读数"),
     }
 }
 
@@ -4348,7 +4410,7 @@ fn dispatch(
                 state.has_voice || state.audio_enabled,
                 || {
                     if state.joints.active() {
-                        Some("请先结束舵机调试会话")
+                        Some("请先结束舵机调节或校零")
                     } else if state.speech.enabled() {
                         Some("请先关闭板载语音控制，再播放声音")
                     } else if state.protection_latched.load(Ordering::Relaxed) {
@@ -4382,7 +4444,7 @@ fn dispatch(
     if state.joints.blocks(call) {
         return proto::Response::ok(
             Some(id),
-            &proto::IntentResult::refused("舵机调试会话期间禁止其他运动来源，请先释放会话"),
+            &proto::IntentResult::refused("舵机调节或校零期间禁止其他运动指令"),
         );
     }
     if matches!(
@@ -5039,6 +5101,42 @@ mod tests {
 
     fn state() -> RobotState {
         RobotState::new(&Params::default(), false, false)
+    }
+
+    #[tokio::test]
+    async fn calibration_requires_unloaded_servos_and_waits_for_bus_completion() {
+        let s = state();
+        let intents = Intents::new();
+        assert!(!request_servo_calibration(&s, &intents).await.accepted);
+        assert!(!s.joints.calibrating());
+
+        s.torque_off.store(true, Ordering::SeqCst);
+        for cancelled in [true, false] {
+            let (result, ()) = tokio::join!(request_servo_calibration(&s, &intents), async {
+                assert!(s.joints.calibrating());
+                assert!(!s.safe_to_restart().safe);
+                assert!(!request_servo_calibration(&s, &intents).await.accepted);
+                let init: proto::IntentResult =
+                    dispatch(&s, &intents, proto::Id::Number(1), &proto::Call::RobotInit)
+                        .result_as()
+                        .unwrap();
+                assert!(!init.accepted);
+                if cancelled {
+                    s.joints.cancel();
+                    assert!(
+                        !s.joints
+                            .run_calibration(|| panic!("cancelled request reached the bus"))
+                    );
+                } else {
+                    assert!(s.joints.run_calibration(|| {
+                        assert!(s.joints.calibrating());
+                        proto::IntentResult::accepted()
+                    }));
+                }
+            });
+            assert_eq!(result.accepted, !cancelled);
+            assert!(!s.joints.calibrating());
+        }
     }
 
     #[test]

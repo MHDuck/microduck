@@ -306,6 +306,10 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
         self.io.set_joint_torque(joint, on)
     }
 
+    pub fn calibrate_servos(&mut self) -> Result<(), IoError> {
+        self.io.calibrate_servos()
+    }
+
     /// Command one isolated joint through the same finite/range checks as a full target set.
     pub fn write_joint(&mut self, joint: usize, target: f64) -> Result<(), IoError> {
         if !target.is_finite() {

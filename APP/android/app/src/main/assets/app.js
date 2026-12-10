@@ -244,14 +244,17 @@
     }
     if (updater) {
       $('checkUpdate').disabled = !state.ble || updater.busy || state.powerBusy;
-      $('installUpdate').disabled = !state.ble || updater.busy || !updater.candidate || state.powerBusy;
+      $('installUpdate').disabled = !state.ble || updater.busy || !updater.candidate || state.powerBusy || servos.calibrating;
     }
     if (standUpTask) {
       document.querySelectorAll('[data-control]:not([data-control=relax]), .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
       for (const id of ['zeroMotion', 'openMouth', 'closeMouth', 'voiceToggle', 'audioMouth', 'uploadAudio', 'uploadModel', 'rollbackModel', 'installUpdate', 'detectionToggle']) $(id).disabled = true;
     }
     $('restartRobot').disabled = !state.foreground || !rtc.isOpen()
-      || state.powerBusy || updating || state.loginEpoch !== null || state.connecting || state.wifiBusy;
+      || state.powerBusy || updating || servos.calibrating || state.loginEpoch !== null || state.connecting || state.wifiBusy;
+    if (servos.calibrating) {
+      for (const id of ['rebootDuck', 'shutdownDuck', 'quickShutdown']) $(id).disabled = true;
+    }
     if (state.driveModeTask || state.modelTask) {
       document.querySelectorAll('[data-online], .action-button').forEach(item => { item.disabled = true; });
       $('restartRobot').disabled = true;
@@ -1251,7 +1254,7 @@
   });
   let powerIntent = null;
   function openPowerDialog(action) {
-    if (state.modelTask) return;
+    if (state.modelTask || servos.calibrating) return;
     if (!state.online || !state.foreground || state.powerBusy || updater?.applying) return;
     resetPads();
     powerIntent = { action, epoch: sessionEpoch, host: state.host };
@@ -1297,13 +1300,14 @@
   let servoWasLocked = false;
   const servos = window.DuckServos.mount({
     container: $('servoGroups'), status: $('servoStatus'), exit: $('exitServos'), refresh: $('refreshServos'),
+    calibrate: $('calibrateServos'),
     rpc: (method, params, timeout) => rtc.rpc(method, params, timeout),
-    guard: () => {
+    guard: (operation = '调节舵机') => {
       if (state.modelTask) throw new Error('模型配置正在更新，请等待板端确认。');
       if (!state.online || !state.foreground || state.powerBusy || updater?.applying) throw new Error('请在前台连接鸭子，等待电源或升级操作结束后操作');
-      if (standUpTask || state.driveModeTask) throw new Error('正在起身或切换模式，请先停止或卸力，再调节舵机');
-      if (!state.status || state.status.voice?.enabled !== false) throw new Error('调节舵机前，请先关闭板载语音控制');
-      if (!servos.token && state.status.health?.torque_off !== true) throw new Error('请先扶稳鸭子并点击“卸力”，等待卸力完成后再勾选');
+      if (standUpTask || state.driveModeTask) throw new Error(`正在起身或切换模式，请先停止或卸力，再${operation}`);
+      if (!state.status || state.status.voice?.enabled !== false) throw new Error(`${operation}前，请先关闭板载语音控制`);
+      if (!servos.token && state.status.health?.torque_off !== true) throw new Error(`请先扶稳鸭子并点击“卸力”，等待卸力完成后再${operation}`);
     },
     changed: () => {
       renderEnabled();
@@ -1318,6 +1322,7 @@
     rpc: (method, params, timeout) => native('bleRpc', { method, params }, timeout || 125000),
     prepare: async () => {
       if (state.modelTask) throw new Error('模型配置正在更新，请等待板端确认。');
+      if (servos.calibrating) throw new Error('请等待舵机校零结束');
       if (state.powerBusy) throw new Error('电源操作尚未完成');
       if (state.status?.voice?.enabled) throw new Error('请先关闭板载语音控制');
       cancelStandUp('正在准备升级，已停止等待起身结果。');
@@ -1525,7 +1530,7 @@
     if (!hasRoller && $('modelSlot').value === 'roller') $('modelSlot').value = 'walk';
     $('trainingInfo').textContent = `训练配置：${state.models.training || '未读取'}`;
     if (!(state.models.items || []).length) empty(list, state.mode === 'web' && !webBackend?.capabilities.modelsManage
-      ? '可继续使用鸭子已配置的动作。' : '模型库为空，可导入匹配训练配置的 ONNX 模型。');
+      ? '可继续使用鸭子已配置的动作。' : '模型库为空，可导入匹配训练配置的模型。');
     for (const model of state.models.items || []) {
       const row = infoRow(list, model.name || model.id, `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? ' · 已应用' : ''}`);
       const useOriginalName = model.in_use && model.needs_named_path === true;

@@ -519,6 +519,10 @@ impl Intents {
         }
     }
 
+    pub fn power_transition_pending(&self) -> bool {
+        self.power.load(Ordering::Relaxed) != POWER_NONE || self.shutdown.load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let now = self.now_us();
         let twist = self.twist.load();

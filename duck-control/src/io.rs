@@ -176,6 +176,11 @@ pub trait RobotIo {
     /// never because a process began.
     fn set_torque(&mut self, on: bool) -> Result<()>;
 
+    /// Calibrate all servos at their current positions while torque is off.
+    fn calibrate_servos(&mut self) -> Result<()> {
+        Err(IoError::Bus("当前舵机驱动不支持 HD1910 校零".into()))
+    }
+
     /// Supply voltage and case temperatures, in one extra transaction.
     ///
     /// Not part of [`Sensors`], and not on the tick's critical path: these registers sit at

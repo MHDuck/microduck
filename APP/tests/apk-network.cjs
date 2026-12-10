@@ -14,7 +14,8 @@ const HOST = '10.0.2.2';
 const PACKAGE = 'cn.microduck.controller';
 const offlineSpeech = process.env.DUCK_TEST_OFFLINE_SPEECH === '1';
 const audioPicker = process.env.DUCK_TEST_AUDIO_PICKER === '1';
-const modelPicker = process.env.DUCK_TEST_MODEL_PICKER === '1';
+const espdlPicker = process.env.DUCK_TEST_MODEL_PICKER === 'espdl';
+const modelPicker = espdlPicker || process.env.DUCK_TEST_MODEL_PICKER === '1';
 const HTML = '<!doctype html><title>Local network test</title><script>const SERVED_PORT = Number("8443"); const SERVED_API = Number("19");</script>';
 assert(/^emulator-[0-9]+$/.test(device), 'This test accepts emulator-* serials only');
 assert(!process.env.DUCK_READONLY_HOST || process.env.DUCK_READONLY_HOST === HOST,
@@ -125,13 +126,12 @@ async function chooseFixture(name) {
   await sleep(400); xml = pickerXml();
   const titles = (xml.match(/<node\b[^>]*>/g) || []).filter(node => node.includes('resource-id="android:id/title"'));
   assert(titles.length > 0 && titles.every(node => node.includes(`text="${name}"`)),
-    'Search must isolate only the generated WAV: ' + titles.map(node => node.match(/text="[^"]*"/)[0]).join(', '));
-  assert(tapNode(xml, node => node.includes(`text="${name}"`) && node.includes('resource-id="android:id/title"')), 'Searched WAV not found');
+    'Search must isolate only the generated fixture: ' + titles.map(node => node.match(/text="[^"]*"/)[0]).join(', '));
+  assert(tapNode(xml, node => node.includes(`text="${name}"`) && node.includes('resource-id="android:id/title"')), 'Searched fixture not found');
   shell('shell', 'input', 'keyevent', '66');
 }
-async function pickerCases() {
-  const name = `duck-picker-${Date.now()}.${modelPicker ? 'onnx' : 'wav'}`;
-  const fixture = modelPicker ? fs.readFileSync(path.resolve(__dirname, '../../policies/rollerswalk_v1.0.onnx')) : pcmFixture();
+async function pickerCases(extension, fixture) {
+  const name = `duck-picker-${Date.now()}.${extension}`;
   pickerFile = path.join(os.tmpdir(), name);
   pickerRemote = `/sdcard/Download/${name}`;
   // Keep hierarchy dumps outside Downloads: creating a visible XML there reorders file rows.
@@ -144,12 +144,12 @@ async function pickerCases() {
     const target = modelPicker ? { kind: 'model', slot: 'roller', training: 'test', modelPin: '021234' } : { kind: 'audio', tag: 'greet' };
     await evaluate(`window.__pickerProbe = nativeProbe('pickUpload',${JSON.stringify(target)},90000).then(result=>({result}),error=>({error:error.message}));true`);
     await until(() => /documentsui/i.test(shell('shell', 'dumpsys', 'activity', 'activities').split('\n').filter(line => /ResumedActivity|topResumedActivity/.test(line)).join('\n')),
-      'Audio picker did not open the Android document picker');
+      'Android document picker did not open');
   };
   const uploads = modelPicker ? modelRequests : audioRequests, before = uploads.length;
   await begin(); await chooseFixture(name);
   await until(() => shell('shell', 'dumpsys', 'activity', 'activities').split('\n').filter(line => /ResumedActivity|topResumedActivity/.test(line)).join('\n').includes(PACKAGE),
-    'Tapping WAV did not return from DocumentsUI to APP');
+    'Selecting the fixture did not return from DocumentsUI to APP');
   const selected = await evaluate('window.__pickerProbe');
   assert(!selected.error, 'Native picker upload failed: ' + selected.error);
   assert.equal(uploads.length, before + 1, 'Selecting a document must send exactly one upload');
@@ -370,7 +370,9 @@ const installProbe = `(() => {
     assert(!discovered.discoveryWarning, 'Fake 8080 must be discovered normally');
     assert(requests > 0, 'APK did not read this test\'s own HTTP fixture');
     await assertOffline();
-    if (audioPicker || modelPicker) await pickerCases();
+    if (espdlPicker) await pickerCases('ESPDL', Buffer.from([0, 1, 127, 128, 255]));
+    else if (modelPicker) await pickerCases('onnx', fs.readFileSync(path.resolve(__dirname, '../../policies/rollerswalk_v1.0.onnx')));
+    else if (audioPicker) await pickerCases('wav', pcmFixture());
     if (offlineSpeech) {
       assert.equal(speech.engine, 'vosk'); assert.equal(speech.available, true); assert.equal(speech.onDevice, true);
       const priorPermission = shell('shell', 'dumpsys', 'package', PACKAGE);
@@ -444,8 +446,8 @@ const installProbe = `(() => {
     if (socket) await cleanup('close debugger socket', () => socket.close());
     if (forwardPort) await cleanup('remove test ADB forward', () => shell('forward', '--remove', `tcp:${forwardPort}`));
     if (server) await cleanup('close fake HTTP server', closeServer);
-    if (pickerRemote) await cleanup('remove emulator audio fixture', () => shell('shell', 'rm', '-f', pickerRemote, pickerDump));
-    if (pickerFile) await cleanup('remove local audio fixture', () => fs.unlinkSync(pickerFile));
+    if (pickerRemote) await cleanup('remove emulator picker fixture', () => shell('shell', 'rm', '-f', pickerRemote, pickerDump));
+    if (pickerFile) await cleanup('remove local picker fixture', () => fs.unlinkSync(pickerFile));
     if (cleanupErrors.length) {
       console.error(`Cleanup incomplete: ${cleanupErrors.join(', ')}. No physical network was changed.`);
       process.exitCode = 1;

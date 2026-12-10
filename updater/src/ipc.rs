@@ -633,6 +633,7 @@ impl Server {
             | Call::RobotSpeech(_)
             | Call::RobotVision(_)
             | Call::RobotJoints(_)
+            | Call::RobotCalibrateServos
             | Call::RobotInit
             | Call::RobotRelax
             | Call::RobotDo(_)

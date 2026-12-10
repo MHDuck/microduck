@@ -23,7 +23,7 @@
     reset() {
       this.epoch++; this.token = null; this.seq = 0; this.selected = new Set(); this.targets = new Map();
       this.joints = []; this.available = null; this.active = false; this.fresh = false; this.receivedAt = 0;
-      this.busy = false; this.pollPending = false; this.message = ''; this.lastPoll = 0;
+      this.busy = false; this.calibrating = false; this.pollPending = false; this.message = ''; this.lastPoll = 0;
       this.observed = []; this.observedAt = 0; this.observedTime = null;
     }
     get locked() { return this.busy || !!this.token || this.active; }
@@ -125,7 +125,32 @@
       } catch (error) { if (epoch === this.epoch) this.release(error.message); throw error; }
       finally { if (epoch === this.epoch) this.busy = false; this.changed(); }
     }
+    async calibrate(confirmPose) {
+      if (!this.live || this.locked) throw new Error('请退出舵机调节并等待读数更新，再校零');
+      this.guard('校零');
+      if (!confirmPose()) return;
+      const epoch = ++this.epoch;
+      this.pollPending = false; this.calibrating = true; this.busy = true;
+      this.message = '正在校零，请托住鸭子并保持姿势不动…';
+      this.changed();
+      try {
+        const result = await this.rpc('robot.calibrateServos', null, 12000);
+        if (epoch !== this.epoch) return;
+        if (result?.accepted !== true) throw new Error(result?.reason || '板端未确认校零结果');
+        this.message = '15 颗舵机校零完成，保持卸力。';
+      } catch (error) {
+        if (epoch !== this.epoch) return;
+        this.message = error.code === -32601 ? '请先更新板端 robotd 和 mediad，再使用一键校零。' : `校零未确认完成：${error.message}。请保持卸力并核对实时角度。`;
+        throw new Error(this.message);
+      } finally {
+        if (epoch === this.epoch) {
+          this.calibrating = false; this.busy = false; this.fresh = false; this.lastPoll = 0;
+          this.tick();
+        }
+      }
+    }
     release(message = '') {
+      if (this.calibrating) return Promise.resolve();
       const token = this.token, seq = ++this.seq;
       this.epoch++; this.token = null; this.active = false; this.busy = false; this.pollPending = false;
       this.selected.clear(); this.targets.clear(); this.message = message; this.lastPoll = 0;
@@ -135,7 +160,7 @@
     }
   }
 
-  function mount({ container, status, exit, refresh, rpc, guard, changed, error }) {
+  function mount({ container, status, exit, refresh, calibrate, rpc, guard, changed, error }) {
     const rows = new Map();
     const controller = new ServoController({ rpc, guard, changed: () => { render(); changed(); } });
     const invoke = task => Promise.resolve().then(task).catch(value => error(value.message)).finally(render);
@@ -160,8 +185,9 @@
     function render() {
       if (!rows.size) return;
       status.textContent = !controller.connected ? '连接后显示实时角度。' : controller.message || (controller.available === null ? '正在读取舵机状态…' : controller.live ? '先扶稳鸭子、关闭语音并卸力，再勾选需要调节的舵机。' : '实时角度已过期，暂不能调节。');
-      exit.disabled = !controller.token && !controller.busy;
+      exit.disabled = controller.calibrating || (!controller.token && !controller.busy);
       refresh.disabled = !controller.connected || controller.busy;
+      calibrate.disabled = !controller.live || controller.locked;
       for (const [id, row] of rows) {
         const joint = controller.joint(id), selected = controller.selected.has(id);
         row.check.checked = selected;
@@ -179,6 +205,9 @@
     }
     exit.onclick = () => invoke(() => controller.release('已退出调节并请求卸力，重新勾选后才可编辑。'));
     refresh.onclick = () => { controller.available = null; controller.lastPoll = 0; controller.tick(); };
+    calibrate.onclick = () => invoke(() => controller.calibrate(() => window.confirm(
+      '确认已卸力并摆到官方零位？腿伸直、脚板垂直、脖子竖直、头平视、嘴闭上。请托稳并保持不动，直到 APP 提示完成。确认后会保存 15 颗舵机的新零位。'
+    )));
     render();
     return controller;
   }

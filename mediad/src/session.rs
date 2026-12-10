@@ -563,6 +563,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn servo_calibration_forwards_the_parameterless_request_and_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply =
+            r#"{"jsonrpc":"2.0","id":1,"result":{"accepted":false,"reason":"torque is on"}}"#;
+        let mut robot_seen = fake_daemon(dir.path(), "robotd.sock", vec![reply.into()]);
+        let mut h = harness(sockets_in(dir.path()), dir);
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"robot.calibrateServos"}"#;
+        h.from_peer.send(request.into()).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(robot_seen.recv().await.unwrap(), request);
+        assert_eq!(received, reply);
+    }
+
+    #[tokio::test]
     async fn robot_restart_uses_configd_and_preserves_its_rpc_reply() {
         for reply in [
             r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#,

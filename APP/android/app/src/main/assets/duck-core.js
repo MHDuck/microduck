@@ -289,13 +289,14 @@
     rpc(method, params = {}, timeout = 10000) {
       if (!['media.video', 'app.control', 'system.info', 'net.status', 'robot.subscribe', 'robot.health', 'robot.mode', 'robot.setMode',
         'robot.speech', 'robot.vision', 'robot.move', 'robot.stop', 'robot.head', 'robot.mouth', 'robot.enable',
-        'robot.init', 'robot.relax', 'robot.do', 'robot.sound', 'robot.audio', 'robot.joints', 'system.reboot', 'system.restartRobot', 'robot.shutdown'].includes(method)) return Promise.reject(new Error('此方法不在网页客户端协议白名单中'));
+        'robot.init', 'robot.relax', 'robot.do', 'robot.sound', 'robot.audio', 'robot.joints', 'robot.calibrateServos',
+        'system.reboot', 'system.restartRobot', 'robot.shutdown'].includes(method)) return Promise.reject(new Error('此方法不在网页客户端协议白名单中'));
       if (!this.isOpen()) return Promise.reject(new Error('控制通道未连接'));
       const id = this.nextId++;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(method === 'app.control' ? '控制请求超时，请松开摇杆并检查连接' : `${method} 请求超时`)); }, timeout);
         this.pending.set(id, { resolve, reject, timer });
-        try { this.dc.send(JSON.stringify({ jsonrpc: '2.0', id, method, params })); }
+        try { this.dc.send(JSON.stringify({ jsonrpc: '2.0', id, method, params: params ?? undefined })); }
         catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
       });
     }

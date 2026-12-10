@@ -360,7 +360,7 @@ public final class MainActivity extends Activity {
                     getPreferences(MODE_PRIVATE).edit().putString("settings-" + serial, r.getJSONObject("value").toString()).apply();
                     answer(r, DuckBle.obj("ok", true), null); break;
                 case "loadSettings": answer(r, new JSONObject(getPreferences(MODE_PRIVATE).getString("settings-" + serial, "{}")), null); break;
-                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.21", "android", Build.VERSION.RELEASE), null); break;
+                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.23", "android", Build.VERSION.RELEASE), null); break;
                 case "pickUpload": {
                     if (uploadRequest != null) throw new IllegalStateException("已有文件正在选择或上传");
                     String kind = r.getString("kind");
@@ -512,9 +512,14 @@ public final class MainActivity extends Activity {
                     if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
                 }
                 boolean audio = r.getString("kind").equals("audio");
+                if (!audio) {
+                    String lowerName = name == null ? "" : name.toLowerCase(Locale.ROOT);
+                    if (!lowerName.endsWith(".onnx") && !lowerName.endsWith(".espdl")) {
+                        throw new IllegalArgumentException("请选择 .onnx 或 .espdl 模型文件");
+                    }
+                }
                 byte[] bytes = audio ? AudioDecoder.wav(this, uri) : readBounded(getContentResolver().openInputStream(uri), 32 * 1024 * 1024);
                 if (audio) name = name.replaceFirst("\\.[^.]+$", "") + ".wav";
-                else if (!name.toLowerCase(Locale.ROOT).endsWith(".onnx")) throw new IllegalArgumentException("请选择 .onnx 模型文件");
                 JSONObject body = DuckBle.obj("name", name);
                 if (audio) {
                     if (r.has("replace_id")) body.put("replace_id", r.getString("replace_id"));

@@ -25,9 +25,10 @@
 //! the same tick.
 
 use std::f64::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rustypot::servo::feetech::sts3215::Sts3215Controller;
+use rustypot::DynamixelProtocolHandler;
+use serialport::{ClearBuffer, SerialPort};
 
 use crate::hardware::HD1910_FIRMWARE;
 use crate::imu::ImuData;
@@ -443,7 +444,8 @@ fn sync_read_layout() -> ([u8; NUM_JOINTS], [usize; NUM_JOINTS]) {
 }
 
 pub struct FeetechIo {
-    controller: Sts3215Controller,
+    protocol: DynamixelProtocolHandler,
+    port: Box<dyn SerialPort>,
     read_ids: [u8; NUM_JOINTS],
     /// Policy joint index for each block in a sorted sync-read response.
     read_joints: [usize; NUM_JOINTS],
@@ -470,13 +472,17 @@ impl FeetechIo {
                 source: std::io::Error::other(e),
             })?;
 
-        let controller = Sts3215Controller::new()
-            .with_protocol_v1()
-            .with_serial_port(serial);
+        let mut io = Self::with_port(serial);
+        io.ping_all()?;
+        io.apply_startup()?;
+        Ok(io)
+    }
 
+    fn with_port(port: Box<dyn SerialPort>) -> Self {
         let (read_ids, read_joints) = sync_read_layout();
-        let mut io = Self {
-            controller,
+        Self {
+            protocol: DynamixelProtocolHandler::v1(),
+            port,
             read_ids,
             read_joints,
             last_volts: [0.0; NUM_JOINTS],
@@ -484,10 +490,7 @@ impl FeetechIo {
             read_diagnostics: ReadDiagnostics::default(),
             #[cfg(feature = "testlog")]
             last_goal_counts: None,
-        };
-        io.ping_all()?;
-        io.apply_startup()?;
-        Ok(io)
+        }
     }
 
     /// Confirm every servo is present. One missing servo means a `sync_read` below would fail
@@ -498,8 +501,8 @@ impl FeetechIo {
     fn ping_all(&mut self) -> Result<()> {
         for &id in &JOINT_IDS {
             let alive = self
-                .controller
-                .ping(id)
+                .protocol
+                .ping(self.port.as_mut(), id)
                 .map_err(|e| IoError::Servo {
                     id,
                     detail: format!("ping: {e}"),
@@ -563,8 +566,8 @@ impl FeetechIo {
     /// to adopt the pose the robot is already in.
     pub fn present_positions(&mut self) -> Result<[f64; NUM_JOINTS]> {
         let blocks = self
-            .controller
-            .sync_read_raw_data(&self.read_ids, reg::PRESENT_POSITION, 2)
+            .protocol
+            .sync_read(self.port.as_mut(), &self.read_ids, reg::PRESENT_POSITION, 2)
             .map_err(|e| IoError::Bus(format!("read present positions: {e}")))?;
         if blocks.len() != NUM_JOINTS {
             return Err(IoError::ShortRead {
@@ -605,6 +608,65 @@ impl FeetechIo {
         error.map_or(Ok(()), Err)
     }
 
+    fn expect_byte(&mut self, id: u8, addr: u8, expected: u8) -> Result<()> {
+        let value = self.read_register(id, addr, 1)?;
+        if value == [expected] {
+            Ok(())
+        } else {
+            Err(IoError::Servo {
+                id,
+                detail: format!("寄存器 {addr} 读回 {value:?}，预期 [{expected}]"),
+            })
+        }
+    }
+
+    fn calibrate_servo(&mut self, id: u8) -> Result<()> {
+        const ZERO: u16 = 2048;
+        self.write_register(id, reg::LOCK, &[0])?;
+        self.expect_byte(id, reg::LOCK, 0)?;
+
+        // Same targeted 0x0B frame as servo-web's calibrate_to(id, 2048).
+        let [low, high] = ZERO.to_le_bytes();
+        let checksum = !(id
+            .wrapping_add(4)
+            .wrapping_add(0x0B)
+            .wrapping_add(low)
+            .wrapping_add(high));
+        self.port
+            .clear(ClearBuffer::Input)
+            .and_then(|()| {
+                self.port
+                    .write_all(&[0xFF, 0xFF, id, 4, 0x0B, low, high, checksum])
+                    .map_err(Into::into)
+            })
+            .map_err(|error| IoError::Servo {
+                id,
+                detail: format!("发送 0x0B：{error}"),
+            })?;
+
+        // Let EEPROM settle. Register reads drain any pending 0x0B status and verify the result.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            let detail = match self.read_register(id, reg::PRESENT_POSITION, 2) {
+                Ok(bytes) => match bytes.as_slice() {
+                    &[low, high] => {
+                        let position = u16::from_le_bytes([low, high]);
+                        if position.abs_diff(ZERO) <= 2 {
+                            return Ok(());
+                        }
+                        format!("位置读回 {position}，预期 {ZERO}")
+                    }
+                    _ => format!("位置读回长度异常：{}", bytes.len()),
+                },
+                Err(error) => error.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return Err(IoError::Servo { id, detail });
+            }
+        }
+    }
+
     /// Ramp every joint from where it is now to `target`, linearly. Blocking and deliberately
     /// so — nothing else should talk to the bus while this runs.
     pub fn interpolate_to(
@@ -630,8 +692,8 @@ impl FeetechIo {
     }
 
     fn read_register(&mut self, id: u8, addr: u8, len: u8) -> Result<Vec<u8>> {
-        self.controller
-            .read_raw_data(id, addr, len)
+        self.protocol
+            .read(self.port.as_mut(), id, addr, len)
             .map_err(|e| IoError::Servo {
                 id,
                 detail: format!("read reg {addr}: {e}"),
@@ -639,8 +701,8 @@ impl FeetechIo {
     }
 
     fn write_register(&mut self, id: u8, addr: u8, data: &[u8]) -> Result<()> {
-        self.controller
-            .write_raw_data(id, addr, data.to_vec())
+        self.protocol
+            .write(self.port.as_mut(), id, addr, data)
             .map_err(|e| IoError::Servo {
                 id,
                 detail: format!("write reg {addr}: {e}"),
@@ -649,49 +711,77 @@ impl FeetechIo {
 }
 
 impl RobotIo for FeetechIo {
+    fn calibrate_servos(&mut self) -> Result<()> {
+        // Read every torque switch before the first EEPROM write, including the beak (34).
+        for id in self.read_ids {
+            self.expect_byte(id, reg::TORQUE_ENABLE, 0)
+                .map_err(|error| IoError::Bus(format!("未确认全部舵机卸力，尚未校零：{error}")))?;
+        }
+
+        for (completed, id) in self.read_ids.into_iter().enumerate() {
+            let result = self.calibrate_servo(id);
+            // The unlock or calibration may have reached the servo even if its reply was lost.
+            let _ = self.write_register(id, reg::LOCK, &[1]);
+            let lock = self.expect_byte(id, reg::LOCK, 1);
+            if result.is_err() || lock.is_err() {
+                let details = [result.err(), lock.err()]
+                    .into_iter()
+                    .flatten()
+                    .map(|error| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("；");
+                return Err(IoError::Bus(format!(
+                    "校零中断，已确认 {completed}/{NUM_JOINTS} 颗。ID {id} 的校零或加锁未确认：{details}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn servo_read_failures(&self) -> Vec<crate::io::ServoReadFailure> {
         self.read_diagnostics.failures()
     }
 
     fn read(&mut self) -> Result<Sensors> {
-        let blocks =
-            match self
-                .controller
-                .sync_read_raw_data(&self.read_ids, TICK_READ_ADDR, TICK_READ_LEN)
-            {
-                Ok(blocks) => {
-                    self.read_diagnostics.recovered();
-                    blocks
-                }
-                Err(error) => {
-                    let detail = self.read_diagnostics.diagnose(|id| {
-                        let block = self
-                            .controller
-                            .read_raw_data(id, TICK_READ_ADDR, TICK_READ_LEN)
-                            .map_err(|e| IoError::Bus(e.to_string()))?;
-                        if block.len() != TICK_READ_LEN as usize {
-                            return Err(IoError::ShortRead {
-                                what: "individual feedback block",
-                                expected: TICK_READ_LEN as usize,
-                                got: block.len(),
-                            });
-                        }
-                        Ok(())
-                    });
-                    let detail = format!("hls servo sync_read: {error}; {detail}");
-                    return Err(
-                        match error.downcast_ref::<rustypot::CommunicationErrorKind>() {
-                            Some(rustypot::CommunicationErrorKind::IncorrectId(expected, _)) => {
-                                IoError::Servo {
-                                    id: *expected,
-                                    detail,
-                                }
+        let blocks = match self.protocol.sync_read(
+            self.port.as_mut(),
+            &self.read_ids,
+            TICK_READ_ADDR,
+            TICK_READ_LEN,
+        ) {
+            Ok(blocks) => {
+                self.read_diagnostics.recovered();
+                blocks
+            }
+            Err(error) => {
+                let detail = self.read_diagnostics.diagnose(|id| {
+                    let block = self
+                        .protocol
+                        .read(self.port.as_mut(), id, TICK_READ_ADDR, TICK_READ_LEN)
+                        .map_err(|e| IoError::Bus(e.to_string()))?;
+                    if block.len() != TICK_READ_LEN as usize {
+                        return Err(IoError::ShortRead {
+                            what: "individual feedback block",
+                            expected: TICK_READ_LEN as usize,
+                            got: block.len(),
+                        });
+                    }
+                    Ok(())
+                });
+                let detail = format!("hls servo sync_read: {error}; {detail}");
+                return Err(
+                    match error.downcast_ref::<rustypot::CommunicationErrorKind>() {
+                        Some(rustypot::CommunicationErrorKind::IncorrectId(expected, _)) => {
+                            IoError::Servo {
+                                id: *expected,
+                                detail,
                             }
-                            _ => IoError::Bus(detail),
-                        },
-                    );
-                }
-            };
+                        }
+                        _ => IoError::Bus(detail),
+                    },
+                );
+            }
+        };
 
         if blocks.len() != NUM_JOINTS {
             return Err(IoError::ShortRead {
@@ -753,8 +843,8 @@ impl RobotIo for FeetechIo {
                 .to_vec())
             })
             .collect::<Result<_>>()?;
-        self.controller
-            .sync_write_raw_data(&JOINT_IDS, reg::ACCEL, &data)
+        self.protocol
+            .sync_write(self.port.as_mut(), &JOINT_IDS, reg::ACCEL, &data)
             .map_err(|e| IoError::Bus(format!("sync_write WritePosEx: {e}")))?;
         #[cfg(feature = "testlog")]
         {
@@ -971,6 +1061,101 @@ mod tests {
             instruction_frame(0x01, 0x02, &[0x38, 0x02]),
             vec![0xFF, 0xFF, 0x01, 0x04, 0x02, 0x38, 0x02, 0xBE]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calibrates_unpowered_servos_sequentially_and_relocks_on_failure() {
+        use std::io::{Read, Write};
+
+        for (powered, fails) in [(None, None), (Some(34), None), (None, Some(12))] {
+            let (mut device, mut port) = serialport::TTYPort::pair().unwrap();
+            device.set_timeout(Duration::from_secs(2)).unwrap();
+            port.set_timeout(READ_TIMEOUT).unwrap();
+            let servo_bus = std::thread::spawn(move || {
+                let mut torque_reads = Vec::new();
+                let mut calibrated = Vec::new();
+                let mut unlocked = None;
+                let ids = sync_read_layout().0;
+                let mut header = [0; 4];
+                while device.read_exact(&mut header).is_ok() {
+                    let [0xFF, 0xFF, id, len] = header else {
+                        panic!("bad header: {header:?}")
+                    };
+                    let mut body = vec![0; len as usize];
+                    device.read_exact(&mut body).unwrap();
+                    let response = match &body[..body.len() - 1] {
+                        &[0x02, reg::TORQUE_ENABLE, 1] => {
+                            torque_reads.push(id);
+                            vec![u8::from(powered == Some(id))]
+                        }
+                        &[0x03, reg::LOCK, 0] => {
+                            assert_eq!(powered, None);
+                            assert_eq!(torque_reads, ids);
+                            assert_eq!(unlocked.replace(id), None);
+                            vec![]
+                        }
+                        &[0x03, reg::LOCK, 1] => {
+                            assert_eq!(unlocked.take(), Some(id));
+                            vec![]
+                        }
+                        &[0x02, reg::LOCK, 1] => vec![u8::from(unlocked != Some(id))],
+                        &[0x0B, 0x00, 0x08] => {
+                            assert_eq!(unlocked, Some(id));
+                            assert_eq!(id, ids[calibrated.len()]);
+                            assert_eq!(
+                                [header.as_slice(), &body].concat(),
+                                instruction_frame(id, 0x0B, &[0x00, 0x08])
+                            );
+                            calibrated.push(id);
+                            if id % 2 == 0 {
+                                continue;
+                            }
+                            vec![]
+                        }
+                        &[0x02, reg::PRESENT_POSITION, 2] => {
+                            assert_eq!(unlocked, Some(id));
+                            assert_eq!(calibrated.last(), Some(&id));
+                            if fails == Some(id) {
+                                1900_u16
+                            } else {
+                                2048_u16
+                            }
+                            .to_le_bytes()
+                            .to_vec()
+                        }
+                        _ => panic!("unexpected instruction {body:?}"),
+                    };
+                    device
+                        .write_all(&instruction_frame(id, 0, &response))
+                        .unwrap();
+                }
+                assert_eq!(unlocked, None);
+                calibrated
+            });
+            let mut io = FeetechIo::with_port(Box::new(port));
+            let result = io.calibrate_servos();
+            drop(io);
+            let calibrated = servo_bus.join().unwrap();
+            match (powered, fails) {
+                (Some(34), None) => {
+                    assert!(calibrated.is_empty());
+                    assert!(result.unwrap_err().to_string().contains("servo 34"));
+                }
+                (None, Some(12)) => {
+                    assert_eq!(calibrated, [10, 11, 12]);
+                    assert!(result.unwrap_err().to_string().contains("2/15 颗。ID 12"));
+                }
+                (None, None) => {
+                    assert_eq!(
+                        calibrated,
+                        [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34]
+                    );
+                    result.unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     // ── position conversions ─────────────────────────────────────────────────

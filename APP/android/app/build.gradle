@@ -6,8 +6,8 @@ android {
         applicationId 'cn.microduck.controller'
         minSdk 28
         targetSdk 36
-        versionCode 22
-        versionName '0.1.21'
+        versionCode 24
+        versionName '0.1.23'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

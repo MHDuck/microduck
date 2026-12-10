@@ -94,6 +94,7 @@ if(window.__restartHold)window.__finishRestart=finish;else setTimeout(finish,5);
 }
 else if(r.method==='system.reboot')result={in_seconds:3};
 else if(r.method==='robot.shutdown'){if(window.__powerFailure)error={code:-32000,message:'模拟：关机回复丢失'};else result={accepted:true};}
+else if(r.method==='robot.calibrateServos')result=window.__servoCalibrationResult||{accepted:true};
 else if(r.method==='robot.joints'){
 if(!window.__servoSupported)error={code:-32601,message:'old firmware has no robot.joints'};
 else{
@@ -319,6 +320,37 @@ async function robotRestartCases() {
   assert.deepEqual(await evaluate(`window.__errors`), []);
   await evaluate(`window.__calls=[];window.__rpcCalls=[]`);
   console.log('PASS: web/service initialization uses one JSON-RPC restart, waits for its reply, reconnects after two seconds without BLE discovery or replay, and never falls back to HTTP.');
+}
+
+async function servoCalibrationCases() {
+  const click = () => evaluate(`document.getElementById('calibrateServos').click()`);
+  const calls = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.calibrateServos')`);
+  await evaluate(`window.__servoSupported=true;window.__voice=false;window.__health.torque_off=false;document.getElementById('refreshServos').click();document.getElementById('refreshSystem').click()`);
+  await waitFor(`!document.getElementById('calibrateServos').disabled&&!document.getElementById('voiceToggle').checked`, '舵机状态应就绪');
+  await click();
+  await waitFor(`document.getElementById('toast').textContent.includes('卸力')`, '校零前需要确认卸力');
+  assert.deepEqual(await calls(), []);
+
+  await evaluate(`window.__health.torque_off=true;window.confirm=message=>{window.__servoConfirm=message;return false;};document.getElementById('refreshSystem').click()`);
+  await waitFor(`document.getElementById('policyBadge').textContent==='已卸力'`, '板端应已确认卸力');
+  await click();
+  await waitFor(`window.__servoConfirm?.includes('官方零位')`, '校零需要确认已手摆到官方零位');
+  assert.deepEqual(await calls(), []);
+
+  await evaluate(`window.confirm=()=>true;window.__rpcDelay['robot.calibrateServos']=400;document.getElementById('calibrateServos').click()`);
+  await waitFor(`document.getElementById('calibrateServos').disabled&&document.getElementById('servoStatus').textContent.includes('正在校零')`, '校零期间按钮应禁用');
+  await click();
+  await waitFor(`document.getElementById('servoStatus').textContent.includes('15 颗舵机校零完成')`, '收到板端确认才显示完成');
+  const [request] = await calls();
+  assert.deepEqual(await calls(), [{ jsonrpc: '2.0', id: request.id, method: 'robot.calibrateServos' }]);
+
+  await waitFor(`!document.getElementById('calibrateServos').disabled`, '校零后应恢复实时读数');
+  await evaluate(`window.__servoCalibrationResult={accepted:false,reason:'已确认 4/15 颗。ID 14 未确认'};document.getElementById('calibrateServos').click()`);
+  await waitFor(`document.getElementById('servoStatus').textContent.includes('ID 14 未确认')`, '部分失败应保留板端原因');
+  assert.equal((await calls()).length, 2);
+  assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.init','robot.enable','robot.mouth'].includes(r.method)||r.method==='robot.joints'&&r.params.op==='set')`), false);
+  assert.deepEqual(await evaluate(`window.__errors`), []);
+  console.log('PASS: APP calibration requires torque off and pose confirmation, sends one RPC, and displays verified success or partial failure.');
 }
 
 async function modelLibraryCases() {
@@ -742,6 +774,7 @@ async function reconnectCases() {
     if (process.env.DUCK_TEST_PHONE_ONLY === '1') { await phoneVoiceCases(); return; }
     if (process.env.DUCK_TEST_RECONNECT_ONLY === '1') { await reconnectCases(); return; }
     if (process.env.DUCK_TEST_RESTART_ONLY === '1') { await robotRestartCases(); return; }
+    if (process.env.DUCK_TEST_SERVO_CALIBRATION_ONLY === '1') { await servoCalibrationCases(); return; }
     if (process.env.DUCK_TEST_OTA_ONLY === '1') {
       await evaluate(`window.__hardwareRevision=undefined;document.querySelector('.bottom-nav [data-tab="settings"]').click();document.getElementById('checkUpdate').click()`);
       await waitFor(`document.getElementById('updateCandidate').textContent==='0.10.0'`, 'Old firmware check must finish');
