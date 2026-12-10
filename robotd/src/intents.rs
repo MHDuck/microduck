@@ -13,7 +13,7 @@
 //! "how old is it". That is what the deadman reads.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// "No mode switch pending" in [`Intents::mode_switch`].
 ///
@@ -81,11 +81,20 @@ pub struct SkillRequests {
     /// Start a roll — or, arriving while one runs, chain another. Clients hold a button
     /// down by sending this every tick, so unlike the others it is a *level* in practice.
     pub roulade: bool,
+    pub handstand: bool,
+    pub hop_stable: bool,
+    pub cancel_motion: bool,
 }
 
 impl SkillRequests {
     pub fn any(&self) -> bool {
-        self.ground_pick || self.kick_left || self.kick_right || self.sit_toggle || self.roulade
+        self.ground_pick
+            || self.kick_left
+            || self.kick_right
+            || self.sit_toggle
+            || self.roulade
+            || self.handstand
+            || self.hop_stable
     }
 }
 
@@ -95,6 +104,9 @@ const SKILL_KICK_LEFT: u32 = 1 << 1;
 const SKILL_KICK_RIGHT: u32 = 1 << 2;
 const SKILL_SIT_TOGGLE: u32 = 1 << 3;
 const SKILL_ROULADE: u32 = 1 << 4;
+const SKILL_HANDSTAND: u32 = 1 << 5;
+const SKILL_HOP_STABLE: u32 = 1 << 6;
+const CANCEL_MOTION: u32 = 1 << 7;
 
 /// How fresh a wheee hold must be to still count as held. `padd` re-notifies every tick
 /// (20 ms) while the trigger is down, so anything much older means the client stopped
@@ -280,6 +292,15 @@ impl Intents {
         self.set_twist([0.0; 3]);
     }
 
+    pub fn cancel_motion(&self) {
+        // In the same mask so a stop drops earlier requests, while a later press can start a new one.
+        let _ = self
+            .skills
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                Some((bits & !(SKILL_HANDSTAND | SKILL_HOP_STABLE)) | CANCEL_MOTION)
+            });
+    }
+
     pub fn set_pose(&self, pose: PoseIntent) {
         self.pose.store(Arc::new(pose));
     }
@@ -298,6 +319,8 @@ impl Intents {
             duck_ipc_proto::Skill::KickRight => SKILL_KICK_RIGHT,
             duck_ipc_proto::Skill::SitToggle => SKILL_SIT_TOGGLE,
             duck_ipc_proto::Skill::Roulade => SKILL_ROULADE,
+            duck_ipc_proto::Skill::Handstand => SKILL_HANDSTAND,
+            duck_ipc_proto::Skill::HopStable => SKILL_HOP_STABLE,
         };
         self.skills
             .fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
@@ -312,6 +335,9 @@ impl Intents {
             kick_right: bits & SKILL_KICK_RIGHT != 0,
             sit_toggle: bits & SKILL_SIT_TOGGLE != 0,
             roulade: bits & SKILL_ROULADE != 0,
+            handstand: bits & SKILL_HANDSTAND != 0,
+            hop_stable: bits & SKILL_HOP_STABLE != 0,
+            cancel_motion: bits & CANCEL_MOTION != 0,
         }
     }
 

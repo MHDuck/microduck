@@ -1781,6 +1781,8 @@ pub enum Skill {
     /// runs chains another when the current one completes — which is how a client maps
     /// "button held" onto it: keep sending while the button is down.
     Roulade,
+    Handstand,
+    HopStable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1899,6 +1901,10 @@ pub struct SubscribeResult {
     pub kick_right: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roulade: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handstand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hop_stable: Option<String>,
 }
 
 /// Whether the policy should run. Discrete intent — see [`method::ROBOT_ENABLE`].

@@ -43,6 +43,13 @@ CHECKSUM_ERROR_UNIDENTIFIED = "电机回包校验失败（回包 ID 无法确认
 DEFAULT_WALK_EMOTIONS = "laughing"
 DEFAULT_VOICE_GAP_S = 0.0
 STANDUP_FAILED = "起身失败，摆好姿势后按 Enter 重试"
+MOTION_KEYS = {"n": "handstand", "u": "hop_stable"}
+MOTION_STATES = {
+    "handstand_setup": "请托稳并翻转鸭子，头朝下",
+    "handstand": "倒立中",
+    "hop_stable": "跳跃中",
+    "motion_hold": "动作已停，请托稳并扶正",
+}
 
 
 def servo_label(ident):
@@ -534,12 +541,13 @@ class RobotdDiagnostics:
                     "sit": "坐姿中", "rise": "起身中",
                     "kick_left": "左踢腿中", "kick_right": "右踢腿中",
                     "ground_pick": "拾取中", "roulade": "翻滚中",
+                    **MOTION_STATES,
                     "held": "控制暂停" if enabled else "未启用，按 ENTER，启动 DUCK",
                 }.get(policy, "动作执行中")
         return self.last_error or self._health_warning or status
 
     def model_name(self, policy):
-        if policy in ("held", "protection", "homing", "limp_fall", "limp_pose"):
+        if policy in ("held", "protection", "homing", "limp_fall", "limp_pose", "handstand_setup", "motion_hold"):
             return "无（当前未执行运动模型）"
         key = {"standup": "stand", "sit": "sitstand", "rise": "sitstand", "roller": "walk"}.get(policy, policy)
         return self._models.get(key) or "未上报"
@@ -613,6 +621,9 @@ class RobotdDiagnostics:
             if fall_event is not None:
                 context_left = 0
                 self.report(f"{fall_event}：{plain}", fault=False)
+                continue
+            if "motion refused" in plain:
+                self.report(plain, latch=False)
                 continue
             error = re.search(
                 r"\bERROR\b|\berror[:=]|\bpanic(?:ked)?\b|\bfailed\b|\bfailure\b|"
@@ -978,7 +989,7 @@ def main():
             print("W/S 每次增减 vx 0.10 m/s（范围 -0.40～+0.40），松开保持；长按会连续调速。")
             print("A/D 每次增减 vy 0.10 m/s（范围 -0.40～+0.40），松开保持；长按会连续调速。")
             print("Q/E 每次增减 VTHETA 0.10 rad/s（范围 -0.30～+0.30），松开保持转向；长按连续调速。")
-            print("空格将 VX/VY/VTHETA 全部归零  Esc/Ctrl-C 退出")
+            print("空格停止倒立/跳跃并将 VX/VY/VTHETA 归零  Esc/Ctrl-C 退出")
             print("T 坐下/站起切换（Enter 启用后使用，切换前速度归零；两次点按请间隔 1 秒以上）。")
             print("C 打开/关闭详细日志：速度、IMU、倾倒计时、策略、电流及原始错误；连接后同时记录电流 CSV。")
             print("L 行走模式下打开/关闭运行日志：ONNX 文件、策略切换、起身/保护和 robotd 原始日志；不开始电流记录。")
@@ -986,6 +997,7 @@ def main():
             print("头部：W/S 俯仰、A/D 偏航、I/K 颈部俯仰、J/L 侧倾；身体：W/S 高度、I/K 俯仰、J/L 侧倾。")
             print("姿态按键逐次调整，松开保持；空格同时将当前姿态归零。")
             print("G = A 拾取  Z/V = LB/RB 踢腿  X 翻滚（长按连续）  R/F = RT/LT 张嘴与声音。")
+            print("步行模式原地站稳后，N 倒立（按下后 5 秒内托稳并翻转），U 向前跳跃。")
             print("M 长按 3 秒切换步行/轮滑（rollers），完成后显示 ONNX；P 长按 2 秒坐下并关机。")
             print("终端以按键重复估算长按和松开；R/F/X 松开约 0.3 秒释放，开关类按键两次点按请间隔 1 秒以上。")
             print("H 开启/关闭行走随机讲话；只在速度指令非零时发声，R/F 手动发声期间暂停。")
@@ -1222,6 +1234,15 @@ def main():
                                 velocity = (0.0, 0.0, 0.0)
                                 pose = dict.fromkeys(pose, 0.0)
                                 call("robot.stop", {})
+                            elif key in MOTION_KEYS and enabled and mode == "drive" and pressed:
+                                if any(abs(value) > 0.05 for value in velocity):
+                                    print("\r\033[K请先按空格停稳，再触发倒立或跳跃。", flush=True)
+                                    continue
+                                try:
+                                    call("robot.do", {"skill": MOTION_KEYS[key]})
+                                    print("\r\033[K已请求倒立。" if key == "n" else "\r\033[K已请求跳跃。", flush=True)
+                                except (OSError, RuntimeError) as error:
+                                    print(f"\r\033[K动作请求失败：{error}", flush=True)
                             elif key in skills and enabled:
                                 if pressed:
                                     velocity = (0.0, 0.0, 0.0)
@@ -1355,6 +1376,9 @@ def main():
                                 field, step, low, high = pose_keys[key]
                                 pose[field] = max(low, min(high, round(pose[field] + step, 4)))
                             elif mode == "drive" and key in "wsadqe" and enabled:
+                                live, _ = diagnostics._state
+                                if live is not None and live.get("policy") in MOTION_STATES:
+                                    continue
                                 roll_until = 0.0
                                 velocity = adjust_velocity(velocity, key)
                     if current_socket is not None and current_socket in readable:

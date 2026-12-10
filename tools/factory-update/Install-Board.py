@@ -170,14 +170,16 @@ def payload_files(upload):
 def validate_quick_payload(upload, files):
     names = {source.relative_to(upload) for source in files}
     required = {Path('bin/robotd'), Path('bin/mediad'), Path('bin/configd'),
-                Path('systemd/configd.service'), Path('deploy/robotd.toml')}
+                Path('systemd/configd.service'), Path('deploy/robotd.toml'),
+                Path('scripts/keyboard-control.py')}
     models = {name for name in names if name.parent == Path('policies') and name.suffix.lower() == '.onnx'}
     web = {name for name in names if SERVO_WEB_PATH in name.parents}
     if required - names:
         raise RuntimeError('Missing quick update files: ' + ', '.join(map(str, sorted(required - names))))
     if not models or names != required | models | web:
         raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, configd, '
-                           'configd.service, robotd.toml, those models, and tools/servo-web runtime files.')
+                           'configd.service, robotd.toml, keyboard-control.py, those models, '
+                           'and tools/servo-web runtime files.')
     if any(name.relative_to(SERVO_WEB_PATH).parts[0].lower() in SERVO_WEB_LOCAL_DATA
            or name.name.lower() == 'offset.json' for name in web):
         raise RuntimeError('Quick update preserves board-local servo-web data. Remove it from the package.')

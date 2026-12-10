@@ -195,6 +195,8 @@ pub enum Net {
     /// Episodic forward roll; trained with every command slot at zero, and it starts
     /// rolling the moment it is switched in.
     Roulade,
+    Handstand,
+    HopStable,
 }
 
 /// Which policy files to load. `walk` is mandatory; every other slot is a capability the
@@ -211,6 +213,8 @@ pub struct PolicyPaths {
     pub kick_left: Option<PathBuf>,
     pub kick_right: Option<PathBuf>,
     pub roulade: Option<PathBuf>,
+    pub handstand: Option<PathBuf>,
+    pub hop_stable: Option<PathBuf>,
 }
 
 /// Align each network's training HOME to the servo-web built-in standing pose.
@@ -341,6 +345,8 @@ pub struct Policy {
     kick_left: Option<Network>,
     kick_right: Option<Network>,
     roulade: Option<Network>,
+    handstand: Option<Network>,
+    hop_stable: Option<Network>,
     roulade_encoding: RouladeEncoding,
     standing_threshold: f64,
     /// Roller mode and fall-recovery mode reserve the standing network (roller has none;
@@ -421,6 +427,8 @@ impl Policy {
                 kick_left: open_opt(&paths.kick_left, &zero, &paths.joint_offset)?,
                 kick_right: open_opt(&paths.kick_right, &zero, &paths.joint_offset)?,
                 roulade,
+                handstand: open_opt(&paths.handstand, &zero, &paths.joint_offset)?,
+                hop_stable: open_opt(&paths.hop_stable, &zero, &paths.joint_offset)?,
                 roulade_encoding: encoding,
                 standing_threshold,
                 standing_disabled: false,
@@ -460,6 +468,14 @@ impl Policy {
         self.roulade.is_some()
     }
 
+    pub fn has_motion(&self, net: Net) -> bool {
+        match net {
+            Net::Handstand => self.handstand.is_some(),
+            Net::HopStable => self.hop_stable.is_some(),
+            _ => false,
+        }
+    }
+
     pub fn roulade_encoding(&self) -> RouladeEncoding {
         self.roulade_encoding
     }
@@ -482,6 +498,8 @@ impl Policy {
             Net::KickLeft => self.kick_left.as_ref(),
             Net::KickRight => self.kick_right.as_ref(),
             Net::Roulade => self.roulade.as_ref(),
+            Net::Handstand => self.handstand.as_ref(),
+            Net::HopStable => self.hop_stable.as_ref(),
         };
         network.unwrap_or(&self.walk).alignment
     }
@@ -502,6 +520,8 @@ impl Policy {
             Net::KickLeft => self.kick_left.as_mut(),
             Net::KickRight => self.kick_right.as_mut(),
             Net::Roulade => self.roulade.as_mut(),
+            Net::Handstand => self.handstand.as_mut(),
+            Net::HopStable => self.hop_stable.as_mut(),
         };
         let session = match session {
             Some(session) => session,
@@ -527,10 +547,20 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
         path: path.to_owned(),
         source,
     })?;
+    // Some ORT versions return an empty string for a missing metadata key.
+    let keys = metadata.custom_keys().map_err(|source| PolicyError::Load {
+        path: path.to_owned(),
+        source,
+    })?;
+    let custom = |key: &str| {
+        keys.iter()
+            .any(|name| name == key)
+            .then(|| metadata.custom(key).unwrap_or_default())
+    };
     let alignment = JointAlignment::from_metadata(
         path,
-        metadata.custom("default_joint_pos").as_deref(),
-        metadata.custom("joint_names").as_deref(),
+        custom("default_joint_pos").as_deref(),
+        custom("joint_names").as_deref(),
     )?;
     tracing::info!(
         path = %path.display(),

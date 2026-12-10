@@ -172,6 +172,12 @@ pub const REGISTRY: &[Entry] = &[
     entry("policy.kick_left", Kind::OptionalPath, "Left-kick policy"),
     entry("policy.kick_right", Kind::OptionalPath, "Right-kick policy"),
     entry("policy.roulade", Kind::OptionalPath, "Forward-roll policy"),
+    entry("policy.handstand", Kind::OptionalPath, "Handstand policy"),
+    entry(
+        "policy.hop_stable",
+        Kind::OptionalPath,
+        "Forward-hop policy",
+    ),
     entry(
         "policy.joint_offset",
         Kind::JointOffsets,

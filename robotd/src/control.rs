@@ -35,7 +35,7 @@
 use duck_control::model::NUM_JOINTS;
 use duck_control::obs::{ACTION_LEN, Command, Observation};
 use duck_control::policy::{Net, Policy, PolicyError, RouladeEncoding};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
@@ -47,6 +47,22 @@ const GROUND_PICK_END_PHASE: f64 = 0.9;
 const RISE_SECS: f64 = 0.5;
 
 const STAND_DELAY_SECS: f64 = 1.0;
+const HANDSTAND_SETUP: Duration = Duration::from_secs(5);
+const HANDSTAND_DURATION: Duration = Duration::from_secs(30);
+const HOP_DURATION: Duration = Duration::from_secs(1);
+const HOP_UNWIND: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy)]
+enum Motion {
+    HandstandSetup(Instant),
+    Handstand(Instant),
+    Hop { until: Instant, pushing: bool },
+    Hold,
+}
+
+fn upright(gravity_z: f64) -> bool {
+    gravity_z.is_finite() && gravity_z <= -0.8
+}
 
 fn advance_stand_delay(net: Net, idle: bool, remaining: f64, dt: f64) -> f64 {
     match net {
@@ -172,6 +188,7 @@ pub struct Controller {
     kick: Option<(bool, f64)>,
     /// Time remaining in the current roll.
     roulade: Option<Duration>,
+    motion: Option<Motion>,
     /// Seconds since a roulade request would still count as "the button is held" — counts
     /// down every tick, refreshed by each request that arrives while a roll runs. At the
     /// end of a roll, positive means chain another.
@@ -233,6 +250,7 @@ impl Controller {
             ground_pick: None,
             kick: None,
             roulade: None,
+            motion: None,
             roulade_chain: 0.0,
             roulade_reference: None,
             roulade_geometry: None,
@@ -261,6 +279,7 @@ impl Controller {
         self.ground_pick = None;
         self.kick = None;
         self.roulade = None;
+        self.motion = None;
         self.roulade_chain = 0.0;
         self.sit = Sit::Up;
         self.stand_delay_remaining = 0.0;
@@ -294,6 +313,7 @@ impl Controller {
             && self.ground_pick.is_none()
             && self.kick.is_none()
             && self.roulade.is_none()
+            && self.motion.is_none()
     }
 
     /// A scripted move is mid-flight. Sitting itself is not busy — a seated robot is
@@ -302,7 +322,69 @@ impl Controller {
         self.ground_pick.is_some()
             || self.kick.is_some()
             || self.roulade.is_some()
+            || self.motion.is_some()
             || matches!(self.sit, Sit::Rising { .. })
+    }
+
+    pub fn motion_tilts(&self) -> bool {
+        matches!(
+            self.motion,
+            Some(Motion::HandstandSetup(_) | Motion::Handstand(_) | Motion::Hop { .. })
+        )
+    }
+
+    pub fn update_motion(
+        &mut self,
+        now: Instant,
+        gravity_z: Option<f64>,
+        stop: bool,
+        obstacle: bool,
+    ) {
+        let Some(motion) = self.motion else { return };
+        let is_upright = gravity_z.is_some_and(upright);
+        let hold = (!is_upright).then_some(Motion::Hold);
+        self.motion = match motion {
+            Motion::Hold => hold,
+            _ if stop => hold,
+            Motion::HandstandSetup(until) if now >= until => hold,
+            Motion::HandstandSetup(_) if gravity_z.is_some_and(|z| z.is_finite() && z >= 0.5) => {
+                Some(Motion::Handstand(now + HANDSTAND_DURATION))
+            }
+            Motion::Handstand(until) if now >= until || is_upright => hold,
+            Motion::Hop { until, .. } if now >= until || obstacle => hold,
+            Motion::Hop { until, .. } => Some(Motion::Hop {
+                until,
+                pushing: until - now > HOP_UNWIND,
+            }),
+            motion => Some(motion),
+        };
+    }
+
+    pub fn start_motion(
+        &mut self,
+        net: Net,
+        gravity_z: f64,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if !self.policy.has_motion(net) {
+            return Err("no policy loaded for that motion");
+        }
+        if self.busy() || self.is_sitting() {
+            return Err("motion requires an idle walking or standing policy");
+        }
+        if !upright(gravity_z) {
+            return Err("stand upright before starting this motion");
+        }
+        self.walk();
+        self.motion = Some(if net == Net::Handstand {
+            Motion::HandstandSetup(now + HANDSTAND_SETUP)
+        } else {
+            Motion::Hop {
+                until: now + HOP_DURATION + HOP_UNWIND,
+                pushing: true,
+            }
+        });
+        Ok(())
     }
 
     /// Start a one-shot ground pick. The prototype gates the trigger on nothing but the
@@ -311,6 +393,9 @@ impl Controller {
     pub fn start_ground_pick(&mut self) -> Result<(), &'static str> {
         if !self.policy.has_ground_pick() {
             return Err("no ground-pick policy loaded");
+        }
+        if self.motion.is_some() {
+            return Err("another motion is running");
         }
         if self.ground_pick.is_some() {
             return Err("ground pick already running");
@@ -330,7 +415,11 @@ impl Controller {
         if !self.policy.has_kick(left) {
             return Err("no kick policy loaded for that leg");
         }
-        if self.kick.is_some() || self.ground_pick.is_some() || self.roulade.is_some() {
+        if self.motion.is_some()
+            || self.kick.is_some()
+            || self.ground_pick.is_some()
+            || self.roulade.is_some()
+        {
             return Err("a scripted move is already running");
         }
         self.kick = Some((left, self.skills.kick_duration));
@@ -351,6 +440,9 @@ impl Controller {
         if !self.policy.has_roulade() {
             return Err("no roulade policy loaded");
         }
+        if self.motion.is_some() {
+            return Err("another motion is running");
+        }
         if self.ground_pick.is_some() {
             return Err("a ground pick is running");
         }
@@ -364,6 +456,9 @@ impl Controller {
     /// Sit if standing, stand if sitting. Refused mid-rise, as the prototype refuses it
     /// while a stand transition is in flight.
     pub fn sit_toggle(&mut self) -> Result<&'static str, &'static str> {
+        if self.motion.is_some() {
+            return Err("another motion is running");
+        }
         match self.sit {
             Sit::Up => {
                 if !self.policy.has_sitstand() {
@@ -438,10 +533,28 @@ impl Controller {
             self.sit = Sit::Up;
         }
 
-        // Re-encode the command for the active skill and pick the network. The priority
-        // chain is the prototype's: roulade > kick > ground pick > sit/rise > stand > walk.
+        if matches!(self.motion, Some(Motion::HandstandSetup(_) | Motion::Hold)) {
+            return Ok(Step {
+                targets: self.previous.unwrap_or(sensors.positions),
+                label: if matches!(self.motion, Some(Motion::HandstandSetup(_))) {
+                    "handstand_setup"
+                } else {
+                    "motion_hold"
+                },
+                gain: self.tuning.gain,
+                busy: true,
+            });
+        }
+
+        // Re-encode the command for the active skill and pick the network.
         let mut roulade_tail = None;
-        let (net, effective, label) = if let Some(remaining) = self.roulade {
+        let (net, effective, label) = if let Some(Motion::Handstand(_)) = self.motion {
+            (Net::Handstand, Command::default(), "handstand")
+        } else if let Some(Motion::Hop { pushing, .. }) = self.motion {
+            let mut command = Command::default();
+            command.twist[0] = if pushing { 1.0 } else { 0.0 };
+            (Net::HopStable, command, "hop_stable")
+        } else if let Some(remaining) = self.roulade {
             let elapsed_s = (self.skills.roulade_duration - remaining).as_secs_f64();
             let encoding = self.policy.roulade_encoding();
             let command = if matches!(encoding, RouladeEncoding::RollState { .. }) {
@@ -565,6 +678,7 @@ impl Controller {
             || (matches!(net, Net::KickLeft | Net::KickRight | Net::SitStand)
                 && self.policy.will_stand(effective.twist_magnitude()));
         let (scale, gain) = match net {
+            Net::Handstand | Net::HopStable => (1.0, self.tuning.gain),
             Net::Roulade => (
                 self.skills.roulade_action_scale,
                 (self.tuning.gain as f64 * self.skills.roulade_gain_ratio).round() as u16,
@@ -596,12 +710,18 @@ impl Controller {
         let unfiltered = targets;
 
         if let Some(previous) = self.previous {
-            if let Some(alpha) = self.tuning.head_lowpass {
+            let (head_alpha, legs_alpha) = if net == Net::HopStable {
+                // The forward-hop deployment contract specifies these target filters.
+                (Some(0.5), None)
+            } else {
+                (self.tuning.head_lowpass, self.tuning.legs_lowpass)
+            };
+            if let Some(alpha) = head_alpha {
                 for joint in HEAD_JOINTS {
                     targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
                 }
             }
-            if let Some(alpha) = self.tuning.legs_lowpass {
+            if let Some(alpha) = legs_alpha {
                 for (joint, target) in targets.iter_mut().enumerate() {
                     if HEAD_JOINTS.contains(&joint) || joint == duck_control::model::MOUTH_INDEX {
                         continue;
@@ -656,6 +776,89 @@ impl Controller {
 mod tests {
     use super::*;
     use duck_control::model::DEFAULT_POSITION;
+
+    #[test]
+    fn new_motions_use_the_packaged_models_and_return_to_walk() {
+        // This is a real inference test when the host ONNX Runtime is available.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
+        let paths = duck_control::policy::PolicyPaths {
+            walk: root.join("walk_v2.14.onnx"),
+            stand: Some(root.join("standup_v3.4.onnx")),
+            handstand: Some(root.join("handstand.onnx")),
+            hop_stable: Some(root.join("hop_stable.onnx")),
+            ..Default::default()
+        };
+        let policy = match Policy::load(&paths, 0.05) {
+            Err(PolicyError::RuntimeMissing { .. }) => return,
+            result => result.unwrap(),
+        };
+        let mut controller = Controller::new(policy, Tuning::default(), SkillTuning::default());
+        let mut sensors = duck_control::Sensors {
+            positions: DEFAULT_POSITION,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        sensors.imu.gravity = [0.0, 0.0, -1.0];
+        let zero = Command::default();
+        let label = |controller: &mut Controller, sensors: &duck_control::Sensors| {
+            controller
+                .step(sensors, &zero, false, 0.02, 1.0)
+                .unwrap()
+                .label
+        };
+        controller.stand_up().unwrap();
+        assert!(controller.start_motion(Net::HopStable, 0.0, now).is_err());
+        controller.start_motion(Net::HopStable, -1.0, now).unwrap();
+        assert!(controller.start_motion(Net::Handstand, -1.0, now).is_err());
+        for i in 0..65 {
+            controller.update_motion(
+                now + Duration::from_millis(i * 20),
+                Some(-1.0),
+                false,
+                false,
+            );
+            let net = Net::HopStable;
+            let alignment = controller.policy.joint_alignment(net);
+            let observation = Observation::build(
+                &sensors.imu,
+                &alignment.policy_positions(&sensors.positions),
+                &sensors.velocities,
+                &alignment.home,
+                &controller.last_action,
+                &Command {
+                    twist: [if i < 50 { 1.0 } else { 0.0 }, 0.0, 0.0],
+                    ..zero
+                },
+            );
+            let expected = controller.policy.infer(&observation, net).unwrap();
+            assert_eq!(label(&mut controller, &sensors), "hop_stable");
+            assert_eq!(controller.last_action, expected, "hop tick {i}");
+        }
+        let now = now + HOP_DURATION + HOP_UNWIND;
+        controller.update_motion(now, Some(-1.0), false, false);
+        assert_eq!(label(&mut controller, &sensors), "stand");
+
+        controller.start_motion(Net::Handstand, -1.0, now).unwrap();
+        assert_eq!(label(&mut controller, &sensors), "handstand_setup");
+        let now = now + HANDSTAND_SETUP;
+        controller.update_motion(now, Some(-1.0), false, false);
+        assert_eq!(label(&mut controller, &sensors), "stand");
+
+        controller.start_motion(Net::Handstand, -1.0, now).unwrap();
+        sensors.imu.gravity[2] = 1.0;
+        let inverted_at = now + Duration::from_secs(1);
+        controller.update_motion(inverted_at, Some(1.0), false, false);
+        assert_eq!(label(&mut controller, &sensors), "handstand");
+        assert!(
+            matches!(controller.motion, Some(Motion::Handstand(until)) if until == inverted_at + HANDSTAND_DURATION)
+        );
+        controller.update_motion(inverted_at, Some(1.0), true, false);
+        assert!(!controller.motion_tilts());
+        assert_eq!(label(&mut controller, &sensors), "motion_hold");
+        sensors.imu.gravity[2] = -1.0;
+        controller.update_motion(inverted_at, Some(-1.0), false, false);
+        assert_eq!(label(&mut controller, &sensors), "stand");
+    }
 
     #[test]
     fn roulade_model_uses_the_roll_clock_and_raw_action_history() {

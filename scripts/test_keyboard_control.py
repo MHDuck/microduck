@@ -297,6 +297,7 @@ class KeyboardTerminalTests(unittest.TestCase):
         import pty
 
         commands = []
+        motions = []
         stopped = threading.Event()
         connections = []
         workers = []
@@ -337,6 +338,8 @@ class KeyboardTerminalTests(unittest.TestCase):
                         method = request["method"]
                         if method == "robot.move":
                             commands.append((time.monotonic(), request["params"]))
+                        if method in ("robot.do", "robot.stop"):
+                            motions.append((method, request["params"]))
                         if "id" not in request:
                             continue
                         if method == "robot.testlog.subscribe":
@@ -436,6 +439,8 @@ class KeyboardTerminalTests(unittest.TestCase):
                     self.assertTrue(failure["state"]["safety"]["fall"]["recovery_failed"])
                     return
                 wait_for(lambda: "起身完成".encode() in output)
+                # The first move frame confirms that the terminal input flush finished.
+                wait_for(lambda: bool(commands))
                 os.write(master, b"q")
                 wait_for(lambda: any(c["vyaw"] > 0 for _, c in commands))
                 first_turn = next(t for t, c in commands if c["vyaw"] > 0)
@@ -445,6 +450,16 @@ class KeyboardTerminalTests(unittest.TestCase):
                 commands.clear()
                 os.write(master, b" ")
                 wait_for(lambda: any(all(v == 0 for v in c.values()) for _, c in commands))
+                if testlog:
+                    motions.clear()
+                    os.write(master, b"Nn ")
+                    wait_for(lambda: len(motions) >= 2)
+                    os.write(master, b"Uu ")
+                    wait_for(lambda: len(motions) >= 4)
+                    self.assertEqual(motions, [
+                        ("robot.do", {"skill": "handstand"}), ("robot.stop", {}),
+                        ("robot.do", {"skill": "hop_stable"}), ("robot.stop", {}),
+                    ])
                 hold_started = time.monotonic()
                 while time.monotonic() - hold_started < 3.2:
                     os.write(master, b"m")

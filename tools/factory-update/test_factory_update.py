@@ -27,7 +27,7 @@ packager = load('factory_packager', ROOT / 'package.py')
 
 class FactoryTests(unittest.TestCase):
     QUICK_FILES = ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
-                   'deploy/robotd.toml', 'policies/custom.onnx')
+                   'deploy/robotd.toml', 'scripts/keyboard-control.py', 'policies/custom.onnx')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -54,6 +54,7 @@ class FactoryTests(unittest.TestCase):
         self.write(self.upload / 'policies/custom.onnx', 'manually changed ONNX')
         self.write(self.upload / 'tools/servo-web/server.py', '# current servo web')
         self.write(self.upload / 'scripts/servo-web-launcher.py', '# launcher')
+        self.write(self.upload / 'scripts/keyboard-control.py', '# keyboard')
         self.write(self.release / 'bin/robotd', 'old robotd')
         self.write(self.release / 'policies/custom.onnx', 'old ONNX')
         self.locks = {self.config, self.release / 'bin/robotd', self.release / 'policies/custom.onnx'}
@@ -284,6 +285,13 @@ class FactoryTests(unittest.TestCase):
             source.unlink()
         self.assertTrue(all(call.args[0] == 'show' for call in self.services.call_args_list))
         self.assertFalse(list(self.backups.iterdir()))
+
+    def test_quick_update_rejects_missing_keyboard_before_stopping_services(self):
+        quick = self.quick_upload()
+        (quick / 'scripts/keyboard-control.py').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'Missing quick update files: scripts/keyboard-control.py'):
+            installer.apply(quick, {}, quick=True)
+        self.assertFalse(any(call.args[0] == 'stop' for call in self.services.call_args_list))
 
     def test_quick_update_rejects_extra_files_before_stopping_services(self):
         with self.assertRaisesRegex(RuntimeError, 'allows only'):

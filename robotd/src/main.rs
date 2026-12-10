@@ -331,6 +331,8 @@ struct PolicyNames {
     kick_left: Option<String>,
     kick_right: Option<String>,
     roulade: Option<String>,
+    handstand: Option<String>,
+    hop_stable: Option<String>,
 }
 
 impl PolicyNames {
@@ -348,6 +350,8 @@ impl PolicyNames {
             kick_left: name(&policy.kick_left),
             kick_right: name(&policy.kick_right),
             roulade: name(&policy.roulade),
+            handstand: name(&policy.handstand),
+            hop_stable: name(&policy.hop_stable),
         }
     }
 }
@@ -1539,6 +1543,8 @@ fn build_controller(
             kick_left: policy_cfg.kick_left.clone(),
             kick_right: policy_cfg.kick_right.clone(),
             roulade: policy_cfg.roulade.clone(),
+            handstand: policy_cfg.handstand.clone(),
+            hop_stable: policy_cfg.hop_stable.clone(),
         };
         match Policy::load(&paths, DEFAULT_STANDING_THRESHOLD) {
             Ok(mut policy) => {
@@ -2316,7 +2322,36 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
         }
 
-        let in_tilting_skill = was_in_tilting_skill
+        let requests = intents.take_skills();
+        let obstacle = depth.as_ref().and_then(|d| d.front_obstacle(tick_start));
+        let obstacle_blocks_forward = obstacle_stop.update(obstacle, tick_start, obstacle_hold);
+        let motion_gravity = fresh
+            .as_ref()
+            .filter(|_| safety.imu_ready() && safety.imu_stale().run == 0 && imu_read_errors == 0)
+            .map(|sample| sample.imu.gravity[2])
+            .filter(|z| z.is_finite());
+        if let Some(controller) = controller.as_mut() {
+            let control_changed = controller.motion_tilts() && {
+                let live = intents.snapshot();
+                !live.enabled
+                    || live.pose.active
+                    || live.twist_age > Duration::from_millis(params.safety.deadman_ms)
+                    || live.command.twist.iter().any(|v| v.abs() > 0.05)
+            };
+            controller.update_motion(
+                tick_start,
+                motion_gravity,
+                requests.cancel_motion
+                    || control_changed
+                    || power_request.is_some()
+                    || shutdown_sit.is_some()
+                    || mode_change.is_some()
+                    || motion_gravity.is_none(),
+                obstacle_blocks_forward,
+            );
+        }
+        let in_tilting_skill = (was_in_tilting_skill
+            || controller.as_ref().is_some_and(Controller::motion_tilts))
             && intents.enabled()
             && bringup == Bringup::Ready
             && stand_up_until.is_none()
@@ -2605,8 +2640,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
         // One-shot skill requests, taken once per tick like the power request. They need a
         // driving robot — the prototype's buttons likewise did nothing until the policy ran.
-        let requests = intents.take_skills();
-        if requests.any() {
+        if requests.any() && protection.is_none() {
             match controller.as_mut() {
                 Some(controller)
                     if snapshot.enabled
@@ -2619,6 +2653,49 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         Ok(()) => tracing::warn!(skill = what, "skill started"),
                         Err(reason) => tracing::warn!(skill = what, reason, "skill refused"),
                     };
+                    let requested_motion = match (requests.handstand, requests.hop_stable) {
+                        (true, false) => Some(duck_control::policy::Net::Handstand),
+                        (false, true) => Some(duck_control::policy::Net::HopStable),
+                        _ => None,
+                    };
+                    if let Some(net) = requested_motion {
+                        let ready = policy_cfg.mode == Mode::Walk
+                            && was_driving
+                            && !snapshot.pose.active
+                            && !safety.fallen()
+                            && limp_fall == LimpFall::Idle
+                            && mode_change.is_none()
+                            && power_request.is_none()
+                            && snapshot.twist_age
+                                <= Duration::from_millis(params.safety.deadman_ms)
+                            && snapshot
+                                .command
+                                .twist
+                                .iter()
+                                .chain(&twist_ema)
+                                .all(|v| v.abs() <= 0.05);
+                        let result = match motion_gravity {
+                            Some(_)
+                                if net == duck_control::policy::Net::HopStable
+                                    && obstacle_blocks_forward =>
+                            {
+                                Err("front obstacle blocks the hop")
+                            }
+                            Some(gravity) if ready => {
+                                controller.start_motion(net, gravity, tick_start)
+                            }
+                            _ => Err("the robot must be upright and stationary in walk mode"),
+                        };
+                        let label = if net == duck_control::policy::Net::Handstand {
+                            "handstand"
+                        } else {
+                            "hop_stable"
+                        };
+                        match result {
+                            Ok(()) => outcome(label, Ok(())),
+                            Err(reason) => tracing::warn!(skill = label, reason, "motion refused"),
+                        }
+                    }
                     if requests.ground_pick {
                         let result = controller.start_ground_pick();
                         if result.is_ok() {
@@ -3170,8 +3247,6 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             1.0
         };
 
-        let obstacle = depth.as_ref().and_then(|d| d.front_obstacle(tick_start));
-        let obstacle_blocks_forward = obstacle_stop.update(obstacle, tick_start, obstacle_hold);
         let forward_limited = stop_forward_at_obstacle(
             policy_cfg.mode == Mode::Walk && obstacle_blocks_forward && !snapshot.pose.active,
             twist_target[0],
@@ -3246,6 +3321,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         },
                     ),
                     Err(e) => {
+                        controller.update_motion(tick_start, motion_gravity, true, false);
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held")
                     }
@@ -4373,6 +4449,8 @@ fn dispatch(
                 proto::Skill::KickRight => policies.kick_right.is_some(),
                 proto::Skill::SitToggle => policies.sitstand.is_some(),
                 proto::Skill::Roulade => policies.roulade.is_some(),
+                proto::Skill::Handstand => policies.handstand.is_some(),
+                proto::Skill::HopStable => policies.hop_stable.is_some(),
             };
             let result = if state.protection_latched.load(Ordering::Relaxed) {
                 proto::IntentResult::refused("safety protection latched; clear the fault and restart robotd")
@@ -4606,6 +4684,8 @@ fn dispatch(
                     kick_left: policies.kick_left.clone(),
                     kick_right: policies.kick_right.clone(),
                     roulade: policies.roulade.clone(),
+                    handstand: policies.handstand.clone(),
+                    hop_stable: policies.hop_stable.clone(),
                     unavailable: state.policy_error.load_full().map_or_else(
                         || {
                             policies.walk.is_none().then(|| {
@@ -4620,6 +4700,7 @@ fn dispatch(
 
         proto::Call::RobotStop => {
             intents.stop();
+            intents.cancel_motion();
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
