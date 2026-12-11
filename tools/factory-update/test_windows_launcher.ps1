@@ -83,6 +83,7 @@ public static class FakeSsh {
                     "bin/configd", "systemd/configd.service", "deploy/robotd.toml", "scripts/keyboard-control.py",
                     "policies/first.onnx", "policies/second model.onnx" };
                 if (Environment.GetEnvironmentVariable("XH_TEST_QUICK_WEB") == "1") {
+                    expected.Add("scripts/duck_app_server.py");
                     expected.UnionWith(new[] { "tools/servo-web/server.py", "tools/servo-web/vendor/local lib.js",
                         "tools/servo-web/assets/empty.txt", "tools/servo-web/defaults/directions.json",
                         "tools/servo-web/defaults/poses/default.json" });
@@ -238,6 +239,7 @@ else { & $launch -Board 'test@invalid.example' }
         $start.EnvironmentVariables['XH_TEST_QUICK_WEB'] = if ($scenario -eq 'with web') { '1' } else { '0' }
         switch ($scenario) {
             'with web' {
+                [IO.File]::WriteAllText((Join-Path $quickRoot 'scripts/duck_app_server.py'), 'fixture 8081 worker')
                 foreach ($directory in @('vendor', 'assets', 'defaults/poses', 'poses', 'calib', 'logs', 'data', '.venv', '__pycache__')) {
                     [void][IO.Directory]::CreateDirectory((Join-Path $quickRoot "tools/servo-web/$directory"))
                 }
@@ -263,7 +265,7 @@ else { & $launch -Board 'test@invalid.example' }
         if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Quick package regression test timed out' }
         $output = $stdout.Result + $stderr.Result
         if ($scenario -in @('without web', 'with web')) {
-            $expectedCount = if ($scenario -eq 'with web') { 14 } else { 9 }
+            $expectedCount = if ($scenario -eq 'with web') { 15 } else { 9 }
             if ($process.ExitCode -ne 0 -or $output -notmatch "FAKE_SSH_PASS: $expectedCount payload files") { throw $output }
         } elseif ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) {
             throw "Quick package ($scenario) was not rejected before SSH: $output"

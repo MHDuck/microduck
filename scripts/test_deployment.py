@@ -140,6 +140,7 @@ else:
             ("scripts/analyze-walk-testlog.py", "docs/walk-testlog/analyze-walk-testlog.py"),
             ("Get-Walk-TestLog.bat", "docs/walk-testlog/Get-Walk-TestLog.bat"),
             ("Get-Walk-TestLog.sh", "docs/walk-testlog/Get-Walk-TestLog.sh"),
+            ("APP/board/duck_app_server.py", "scripts/duck_app_server.py"),
         ):
             self.assertTrue((ROOT / source).is_file())
             self.assertIn(f"{source}={destination}", package_call)
@@ -451,6 +452,7 @@ if '-O' in sys.argv:
         self.write(self.root / "mediad/systemd/60-duck-audio.conf", (ROOT / "mediad/systemd/60-duck-audio.conf").read_text())
         self.write(self.root / "configd/systemd/configd.service", (ROOT / "configd/systemd/configd.service").read_text())
         self.write(self.root / "policies/walk.onnx", "model")
+        self.write(self.root / "APP/board/duck_app_server.py", "new model worker")
         for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py", "capture-stand-calibration.py"):
             self.write(self.root / "scripts" / name, f"new {name}")
         board_temp = tempfile.TemporaryDirectory(prefix="duck-push-")
@@ -485,7 +487,7 @@ if 'sha256sum robotd mediad padd' in cmd and os.environ.get('CORRUPT_BINARY'):
     (root / 'opt/robot/daemon/current/bin' / os.environ['CORRUPT_BINARY']).write_text('corrupt')
 if 'sha256sum /etc/systemd/system/configd.service' in cmd and os.environ.get('CORRUPT_CONFIGD_UNIT'):
     (root / 'etc/systemd/system/configd.service').write_text('corrupt unit')
-for prefix in ('/opt/robot', '/etc/robot', '/boot/armbianEnv.txt', '/etc/systemd/system', '/var/lib/duck-audio'):
+for prefix in ('/opt/robot', '/opt/duck-app', '/etc/robot', '/boot/armbianEnv.txt', '/etc/systemd/system', '/var/lib/duck-audio'):
     cmd = cmd.replace(prefix, str(root / prefix.lstrip('/')))
 env = dict(os.environ, HOME=os.environ['REMOTE'])
 sys.exit(subprocess.run(['sh', '-c', 'PUSH_SHELL_PID=$$; export PUSH_SHELL_PID; ' + cmd], cwd=env['HOME'], env=env).returncode)
@@ -769,13 +771,18 @@ path.write_text(json.dumps(states))
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
 
     def test_push_updates_and_relocks_protected_configd_binary_and_unit(self):
-        script, binaries, release, _ = self.push_fixture()
+        script, binaries, release, states = self.push_fixture()
         unit = Path(self.env["BOARD_ROOT"]) / "etc/systemd/system/configd.service"
-        attrs = {**self.push_initial_attrs, str(unit): True, str(release / "bin/configd"): True}
+        companion = self.write(Path(self.env["BOARD_ROOT"]) / "opt/duck-app/duck_app_server.py", "old worker")
+        states.write_text(json.dumps({**json.loads(states.read_text()), "duck-app.service": True}))
+        attrs = {**self.push_initial_attrs, str(unit): True, str(release / "bin/configd"): True, str(companion): True}
         Path(self.env["FILE_ATTRS"]).write_text(json.dumps(attrs))
         self.run_script(script, "radxa@board")
         self.assertEqual(unit.read_bytes(), (self.root / "configd/systemd/configd.service").read_bytes())
         self.assertEqual((release / "bin/configd").read_bytes(), (binaries / "configd").read_bytes())
+        self.assertEqual(companion.read_text(), "new model worker")
+        self.assertEqual(companion.with_suffix(".py.xh-backup").read_text(), "old worker")
+        self.assertIn(["systemctl", "restart", "duck-app.service"], self.calls())
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
 
     def test_push_build_includes_configd(self):

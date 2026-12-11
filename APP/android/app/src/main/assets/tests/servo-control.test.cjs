@@ -53,13 +53,41 @@ test('unchecking releases just that ID and the last checkbox ends the session', 
   assert.ok(seqs.every((v, i) => !i || v > seqs[i - 1]));
 });
 
-test('old telemetry and voice guard prevent application; failed keepalive clears selections', async () => {
-  const f = fixture(); await f.c.tick(); await f.c.select(20, true);
-  f.advance(1900); await assert.rejects(f.c.apply(20), /实时角度/);
-  await f.c.tick(); f.block(); await assert.rejects(f.c.apply(20), /voice enabled/);
-  f.c.rpc = async () => { throw new Error('connection lost'); }; f.advance(500); await f.c.tick();
-  assert.equal(f.c.token, null); assert.equal(f.c.selected.size, 0); assert.match(f.c.message, /connection lost/);
-  assert.ok(!f.calls.some(c => c.op === 'set'));
+test('missing positions keep selections editable and allow explicit targets', async () => {
+  const f = fixture();
+  f.joints.forEach(j => { j.position = null; });
+  f.c.rpc = async (...args) => ({ ...await f.rpc(...args), fresh: false });
+  await f.c.tick(); await f.c.select(20, true);
+  assert.equal(f.c.targets.get(20), '');
+  f.c.edit(20, '8'); f.advance(500); await f.c.tick(); await f.c.apply(20);
+  assert.equal(f.calls.at(-1).op, 'set'); assert.equal(f.c.token, 'session1'); assert.equal(f.c.live, false);
+  f.block(); await assert.rejects(f.c.apply(20), /voice enabled/);
+  f.c.rpc = async () => ({ accepted: false, active: false, reason: 'lease expired' });
+  f.advance(500); await f.c.tick();
+  assert.equal(f.c.token, null); assert.equal(f.c.selected.size, 0); assert.match(f.c.message, /lease expired/);
+});
+
+test('an unacknowledged target retries the same sequence after 500 ms; release cancels the retry', async () => {
+  for (const cancel of [false, true]) {
+    const f = fixture(); await f.c.tick(); await f.c.select(20, true);
+    const sends = [];
+    f.c.rpc = async (method, params) => {
+      if (params.op === 'set') {
+        sends.push({ params, at: performance.now() });
+        if (sends.length === 1) throw new Error('lost reply');
+      }
+      return f.rpc(method, params);
+    };
+    const pending = f.c.apply(20);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    if (cancel) await f.c.release();
+    await pending;
+    if (cancel) assert.equal(sends.length, 1);
+    else {
+      assert.equal(sends.length, 2); assert.deepEqual(sends[0].params, sends[1].params);
+      assert.ok(sends[1].at - sends[0].at >= 490); assert.ok(f.c.selected.has(20));
+    }
+  }
 });
 
 test('late begin reply after pause releases its token without restoring selection', async () => {
@@ -100,7 +128,7 @@ test('old firmware remains read-only and does not repeatedly probe or affect oth
   const c = new ServoController({ rpc: async () => { requests++; throw Object.assign(new Error('method not found'), { code: -32601 }); } });
   c.connected = true; await c.tick(); await c.tick();
   assert.equal(requests, 1); assert.equal(c.available, false); assert.match(c.message, /更新/);
-  await assert.rejects(c.select(20, true), /实时角度/);
+  await assert.rejects(c.select(20, true), /舵机映射/);
   c.observe({ t: 1, joints: IDS.map(() => .2) }); assert.equal(c.observed.length, 15); assert.equal(c.live, false);
 });
 
@@ -108,7 +136,7 @@ test('partial, duplicate or mismatched joint metadata cannot unlock controls', a
   const f = fixture(); f.joints[9].id = 15;
   await f.c.tick(); assert.equal(f.c.live, false); assert.equal(f.c.available, null);
   assert.match(f.c.message, /映射或限位/);
-  await assert.rejects(f.c.select(34, true), /实时角度/);
+  await assert.rejects(f.c.select(34, true), /舵机映射/);
 });
 
 test('a foreign active session cannot be taken over', async () => {

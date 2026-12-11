@@ -48,7 +48,7 @@ bash xh_push_factory.sh --apk APP/dist/MicroDuck-0.1.16.apk
 bash xh_push_factory.sh --artifact dist/daemon-0.10.6.tar.zst --apk APP/dist/MicroDuck-0.1.16.apk
 ```
 
-默认生成仓库内的 `dist/MicroDuck-Factory/` 和 `dist/MicroDuck-Factory.zip`。主板包与客户版本复用同一份完整打包清单，包含程序、全部 `policies/*.onnx`（含 `rollerswalk_v1.0.onnx`）、`deploy/robotd.toml`、服务、脚本、语音/视觉资源，以及 `APK/` 下的手机安装包。默认重新构建主板程序和 APK；指定 `--artifact` 或 `--apk` 时，调用者负责确认所选产物对应已测试版本。
+默认生成仓库内的 `dist/MicroDuck-Factory/` 和 `dist/MicroDuck-Factory.zip`。主板包与客户版本复用同一份完整打包清单，包含程序、全部 `policies/*.onnx`（含 `rollerswalk_v1.18.onnx`）、`deploy/robotd.toml`、服务、脚本、语音/视觉资源，以及 `APK/` 下的手机安装包。默认重新构建主板程序和 APK；指定 `--artifact` 或 `--apk` 时，调用者负责确认所选产物对应已测试版本。
 
 重复运行时，先完成新目录和 ZIP，再把旧目录及 ZIP 移到 `dist/MicroDuck-Factory-backups/<时间戳>/`，最后替换当前工厂包。旧包里的手工修改和日志留在备份中，不自动混入新包；构建失败不会清空原工厂包或客户发布文件。可用 `--output /其他路径/MicroDuck-Factory` 改变输出位置，相关 ZIP 和备份也位于该目录旁。
 

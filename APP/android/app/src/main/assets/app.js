@@ -31,7 +31,7 @@
   const diagnostics = new window.DuckDiagnostics.Monitor(
     () => native('request', { method: 'GET', path: '/api/diagnostics' }, 12000),
     view => window.DuckDiagnostics.render(document, ['controlHardware', 'systemHardware'], view));
-  function closeRtc() { $('modelPin').value = ''; $('modelResult').textContent = ''; servos.disconnect(); if (webBackend) webBackend.close(); webBackend = null; rtc.close(); standUpRobotTime = null; }
+  function closeRtc() { $('modelPin').value = ''; $('modelResult').textContent = ''; state.models = { items: [], slots: {} }; renderModels(); servos.disconnect(); if (webBackend) webBackend.close(); webBackend = null; rtc.close(); standUpRobotTime = null; }
   function toast(message, error = false) {
     $('toast').textContent = message;
     $('toast').className = 'visible' + (error ? ' error' : '');
@@ -180,6 +180,7 @@
     document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `page-${tab}`));
     document.querySelectorAll('.bottom-nav [data-tab]').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
     window.scrollTo(0, 0);
+    if (tab === 'settings' && state.online && !state.modelTask) refreshModels().catch(error => toast(explain(error), true));
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
   function renderEnabled() {
@@ -198,7 +199,7 @@
     const limited = state.mode === 'web';
     const capabilities = webBackend && webBackend.capabilities || {};
     const modelWrites = state.online && (!limited || capabilities.modelsManage)
-      && !state.modelTask && !state.driveModeTask && !state.powerBusy && !updating && !servos.locked && !standUpTask;
+      && !state.modelTask && !state.driveModeTask && !state.powerBusy && !updating && !servos.calibrating;
     $('uploadModel').disabled = !modelWrites;
     $('rollbackModel').disabled = !modelWrites || !state.models.rollback_available;
     $('modelPinField').hidden = !state.online || !limited || !capabilities.modelsManage;
@@ -220,7 +221,7 @@
     });
     if (servos.locked) {
       document.querySelectorAll('[data-control]:not([data-control=relax])').forEach(item => { item.disabled = true; });
-      for (const id of ['voiceToggle', 'audioMouth', 'uploadModel', 'rollbackModel']) $(id).disabled = true;
+      for (const id of ['voiceToggle', 'audioMouth']) $(id).disabled = true;
     }
     $('extensionNotice').hidden = !state.online || !limited || Boolean(capabilities.modelsManage);
     $('extensionNotice').textContent = state.models.reason || '正在读取鸭子的模型管理能力…';
@@ -248,7 +249,7 @@
     }
     if (standUpTask) {
       document.querySelectorAll('[data-control]:not([data-control=relax]), .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
-      for (const id of ['zeroMotion', 'openMouth', 'closeMouth', 'voiceToggle', 'audioMouth', 'uploadAudio', 'uploadModel', 'rollbackModel', 'installUpdate', 'detectionToggle']) $(id).disabled = true;
+      for (const id of ['zeroMotion', 'openMouth', 'closeMouth', 'voiceToggle', 'audioMouth', 'uploadAudio', 'installUpdate', 'detectionToggle']) $(id).disabled = true;
     }
     $('restartRobot').disabled = !state.foreground || !rtc.isOpen()
       || state.powerBusy || updating || servos.calibrating || state.loginEpoch !== null || state.connecting || state.wifiBusy;
@@ -1300,14 +1301,11 @@
   let servoWasLocked = false;
   const servos = window.DuckServos.mount({
     container: $('servoGroups'), status: $('servoStatus'), exit: $('exitServos'), refresh: $('refreshServos'),
-    calibrate: $('calibrateServos'),
+    calibrate: $('calibrateServos'), calibrationStatus: $('servoCalibrationStatus'),
     rpc: (method, params, timeout) => rtc.rpc(method, params, timeout),
-    guard: (operation = '调节舵机') => {
+    guard: () => {
       if (state.modelTask) throw new Error('模型配置正在更新，请等待板端确认。');
       if (!state.online || !state.foreground || state.powerBusy || updater?.applying) throw new Error('请在前台连接鸭子，等待电源或升级操作结束后操作');
-      if (standUpTask || state.driveModeTask) throw new Error(`正在起身或切换模式，请先停止或卸力，再${operation}`);
-      if (!state.status || state.status.voice?.enabled !== false) throw new Error(`${operation}前，请先关闭板载语音控制`);
-      if (!servos.token && state.status.health?.torque_off !== true) throw new Error(`请先扶稳鸭子并点击“卸力”，等待卸力完成后再${operation}`);
     },
     changed: () => {
       renderEnabled();
@@ -1480,26 +1478,31 @@
     return pin || '000000';
   }
   async function refreshModels() {
-    state.models = await request('GET', '/api/models'); renderModels(); renderActions(); renderStatus(); renderEnabled();
+    const epoch = sessionEpoch, models = await request('GET', '/api/models');
+    if (epoch !== sessionEpoch || !state.online) return;
+    state.models = models; renderModels(); renderActions(); renderStatus(); renderEnabled();
   }
   async function applyModel(model) {
     if (state.modelTask) return;
-    if (!state.online || !state.foreground || state.loginEpoch !== null || state.driveModeTask || state.powerBusy || updater?.applying || servos.locked || standUpTask)
+    if (!state.online || !state.foreground || state.loginEpoch !== null || state.driveModeTask || state.powerBusy || updater?.applying || servos.calibrating)
       throw new Error('请等待当前操作结束后再更新模型配置。');
-    const label = model?.in_use && model.needs_named_path === true ? `将${C.SLOTS[model.slot] || model.slot}槽改为使用原文件名「${model.name}」`
-      : model ? `应用「${model.name || model.id}」到${C.SLOTS[model.slot] || model.slot}槽` : '回滚上次模型配置';
-    if (!window.confirm(`${label}时，鸭子会卸力。请先托稳鸭子，并在更新完成前保持支撑。确认继续？`)) return;
+    if (state.mode === 'web') modelWritePin();
     const epoch = sessionEpoch, task = state.modelTask = { host: state.host };
     const current = () => state.modelTask === task && sessionEpoch === epoch && state.online;
     let message = '', failed = false;
     try {
-      manual.suspend(); resetPads(); webBackend?.cancelMouth(); webBackend?.cancelPendingAudio();
+      cancelStandUp('模型更新已接管，正在自动卸力。');
+      manual.suspend(); resetPads(); webBackend?.clearSkill(); webBackend?.cancelMouth(); webBackend?.cancelPendingAudio();
       renderEnabled(); renderActions();
-      $('modelResult').textContent = '正在更新模型配置，请托稳鸭子并等待板端确认。';
+      if (model) $('modelSlot').value = model.slot;
+      renderModelFiles();
+      $('modelResult').textContent = model ? `正在应用 ${model.name}，请托稳鸭子。` : '正在回滚上次模型配置，请托稳鸭子。';
+      if (servos.locked) await servos.release();
       if (manual.pending) await manual.pending.catch(() => {});
       while (manual.releasing && current()) await new Promise(resolve => setTimeout(resolve, 20));
       if (!current() || !state.foreground) return;
       const result = await post('/api/models/apply', model ? { slot: model.slot, id: model.id } : { rollback: true });
+      if (current() && result.slot) $('modelSlot').value = result.slot;
       message = result.message || (model ? '板端已应用模型配置。' : '板端已回滚模型配置。');
     } catch (error) {
       failed = true; message = explain(error);
@@ -1522,22 +1525,41 @@
       }
     }
   }
+  function renderModelFiles() {
+    const slot = $('modelSlot').value, binding = state.models.slots?.[slot];
+    function filename(path) {
+      if (typeof path !== 'string' || path.trim().toLowerCase() === 'none') return '';
+      const name = path.split(/[\\/]/).pop();
+      const legacy = /^([a-f0-9]{24})\.onnx$/i.exec(name);
+      return legacy ? state.models.items?.find(item => item.id === legacy[1])?.name || '旧模型未记录原文件名' : name;
+    }
+    $('configuredModelFile').textContent = !state.online ? '连接后读取' : binding?.filename || filename(binding?.path) || (binding ? '未配置' : '尚未读取');
+    const loaded = state.models.loaded, mode = state.status?.mode;
+    const otherMode = (slot === 'roller' && state.models.loaded_mode === 'walk') || (slot === 'walk' && state.models.loaded_mode === 'roller');
+    $('loadedModelFile').textContent = !state.online ? '连接后读取' : !loaded || mode?.switching
+      || (mode?.mode && state.models.loaded_mode && mode.mode !== state.models.loaded_mode) ? '尚未确认'
+      : filename(loaded[slot]) || (otherMode && binding?.path ? `切换到${C.SLOTS[slot]}模式时加载` : '当前模式未加载');
+  }
+  $('modelSlot').onchange = renderModelFiles;
   function renderModels() {
     const list = $('modelList'); list.replaceChildren();
     const roller = $('modelSlot').querySelector('option[value="roller"]');
     const hasRoller = Object.prototype.hasOwnProperty.call(state.models.slots || {}, 'roller');
     roller.hidden = roller.disabled = !hasRoller;
     if (!hasRoller && $('modelSlot').value === 'roller') $('modelSlot').value = 'walk';
-    $('trainingInfo').textContent = `训练配置：${state.models.training || '未读取'}`;
+    renderModelFiles();
+    const contract = state.models.training_details;
+    $('trainingInfo').textContent = contract?.obs && contract?.actions ? `训练配置 · ${contract.obs} 维观测 / ${contract.actions} 维动作`
+      : state.models.training ? '已读取板端训练配置' : '尚未读取训练配置';
     if (!(state.models.items || []).length) empty(list, state.mode === 'web' && !webBackend?.capabilities.modelsManage
       ? '可继续使用鸭子已配置的动作。' : '模型库为空，可导入匹配训练配置的模型。');
     for (const model of state.models.items || []) {
-      const row = infoRow(list, model.name || model.id, `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? ' · 已应用' : ''}`);
+      const row = infoRow(list, model.name || '未记录文件名', `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? ' · 已应用' : ''}`);
       const useOriginalName = model.in_use && model.needs_named_path === true;
       const apply = button(row, useOriginalName ? '使用原文件名' : model.in_use ? '已应用' : '应用', '', () => applyModel(model));
       apply.dataset.protected = String(Boolean(model.in_use && !useOriginalName));
       const remove = button(row, '删除', 'destructive', async () => {
-        if (!window.confirm(`删除模型「${model.name || model.id}」？`)) return;
+        if (!window.confirm(`删除模型「${model.name || '未记录文件名'}」？`)) return;
         await request('DELETE', `/api/models/${encodeURIComponent(model.id)}`); await refreshModels();
       }); remove.dataset.protected = String(Boolean(model.in_use || model.rollback_protected));
     }
@@ -1730,6 +1752,7 @@
   setInterval(renderMouth, 500);
   function modelCount() { return Object.values(state.models.slots || {}).filter(slot => slot && (slot.path || slot.id)).length; }
   function renderStatus() {
+    renderModelFiles();
     renderMouth();
     const status = state.status;
     const mode = state.online && status && !status.telemetry_stale ? status.mode?.mode : null;
@@ -1801,10 +1824,10 @@
     if (state.foreground && !document.hidden && state.networkBinding) diagnostics.poll();
   }, 2000);
   setInterval(() => {
-    if (!state.online || state.powerBusy || document.hidden) return;
+    if (!state.online || state.powerBusy || state.modelTask || document.hidden) return;
     const epoch = sessionEpoch;
     refreshStatus().catch(error => {
-      if (epoch !== sessionEpoch || !state.online || state.powerBusy || state.loginEpoch !== null) return;
+      if (epoch !== sessionEpoch || !state.online || state.powerBusy || state.modelTask || state.loginEpoch !== null) return;
       if (Date.now() - state.lastStatusAt > 6500) {
         beginWebReconnect(error);
         cameraState('设备连接已中断'); toast(`连接中断：${explain(error)}`, true);

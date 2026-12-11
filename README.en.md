@@ -79,8 +79,8 @@ The current [policy configuration](deploy/robotd.toml) references:
 
 | Setting | Model / value | Purpose |
 | --- | --- | --- |
-| `walk` | `walk_v2.9.onnx` | Walking |
-| `roller` | `rollerswalk_v1.0.onnx` | Roller mode |
+| `walk` | `walk_v2.14.onnx` | Walking |
+| `roller` | `rollerswalk_v1.18.onnx` | Roller mode |
 | `sitstand` | `sitstand_v3.1.onnx` | Sitting down and rising from a seated position |
 | `stand` | `standup_v2.11.onnx` | Getting up after a fall and holding a standing pose |
 | `ground_pick` | `ground_pick_v3.1.onnx` | Ground pickup |

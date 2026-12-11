@@ -371,7 +371,7 @@ const installProbe = `(() => {
     assert(requests > 0, 'APK did not read this test\'s own HTTP fixture');
     await assertOffline();
     if (espdlPicker) await pickerCases('ESPDL', Buffer.from([0, 1, 127, 128, 255]));
-    else if (modelPicker) await pickerCases('onnx', fs.readFileSync(path.resolve(__dirname, '../../policies/rollerswalk_v1.0.onnx')));
+    else if (modelPicker) await pickerCases('onnx', fs.readFileSync(path.resolve(__dirname, '../../policies/rollerswalk_v1.18.onnx')));
     else if (audioPicker) await pickerCases('wav', pcmFixture());
     if (offlineSpeech) {
       assert.equal(speech.engine, 'vosk'); assert.equal(speech.available, true); assert.equal(speech.onDevice, true);

@@ -21,6 +21,7 @@ BACKUPS = Path('/var/backups')
 UNIT_DIR = Path('/etc/systemd/system')
 SYSUSERS_DIR = Path('/usr/lib/sysusers.d')
 SBIN_DIR = Path('/usr/local/sbin')
+COMPANION_SCRIPT = Path('/opt/duck-app/duck_app_server.py')
 LOG_FILE = None
 ROBOTD = 'robotd.service'
 CLIENTS = ('mediad.service', 'padd.service', 'vision-follow.service')
@@ -174,16 +175,17 @@ def validate_quick_payload(upload, files):
                 Path('scripts/keyboard-control.py')}
     models = {name for name in names if name.parent == Path('policies') and name.suffix.lower() == '.onnx'}
     web = {name for name in names if SERVO_WEB_PATH in name.parents}
+    companion = names & {Path('scripts/duck_app_server.py')}
     if required - names:
         raise RuntimeError('Missing quick update files: ' + ', '.join(map(str, sorted(required - names))))
-    if not models or names != required | models | web:
+    if not models or names - (required | models | web | companion):
         raise RuntimeError('Quick update requires policies/*.onnx and allows only robotd, mediad, configd, '
                            'configd.service, robotd.toml, keyboard-control.py, those models, '
-                           'and tools/servo-web runtime files.')
+                           'duck_app_server.py and tools/servo-web runtime files.')
     if any(name.relative_to(SERVO_WEB_PATH).parts[0].lower() in SERVO_WEB_LOCAL_DATA
            or name.name.lower() == 'offset.json' for name in web):
         raise RuntimeError('Quick update preserves board-local servo-web data. Remove it from the package.')
-    for name in sorted(required | models):
+    for name in sorted(required | models | companion):
         if not (upload / name).stat().st_size:
             raise RuntimeError(f'Empty quick update file: {name}')
     return bool(web)
@@ -253,6 +255,9 @@ def apply(upload, updater, *, quick=False):
         targets[CONFIG] = targets[release / 'deploy/robotd.toml']
     units = (ROBOTD, 'configd.service', *CLIENTS) if quick else (ROBOTD, 'updaterd.service', 'configd.service', 'btd.service',
                                             'tofd.service', *CLIENTS, SERVO_WEB)
+    if COMPANION_SCRIPT.is_file() and (upload / 'scripts/duck_app_server.py').is_file():
+        targets[COMPANION_SCRIPT] = (upload / 'scripts/duck_app_server.py', 0o644)
+        units += ('duck-app.service',)
     if quick_web and systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') != 'not-found':
         units += (SERVO_WEB,)
     states = {unit: systemctl('show', '-p', 'ActiveState', '--value', unit) for unit in units}

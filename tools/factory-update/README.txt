@@ -7,6 +7,7 @@ MicroDuck Windows 更新工具
 首次连接时会自动保存该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 
 精简更新发送 bin/robotd、bin/mediad、bin/configd、systemd/configd.service、deploy/robotd.toml、scripts/keyboard-control.py、policies 目录中的全部 .onnx 文件，以及包内的 tools/servo-web。
+若包中带有 scripts/duck_app_server.py，已安装 8081 扩展服务的主板也会更新此文件，恢复原有写保护及服务运行状态。
 请保留上述六个文件和至少一个 ONNX 文件。工具会重新加载 systemd，恢复更新前正在运行的 robotd、configd、mediad、padd、vision-follow 和随本次更新的 servo-web。
 也可运行 .\Update-MicroDuck.ps1 -Quick。
 

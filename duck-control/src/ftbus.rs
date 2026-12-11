@@ -50,6 +50,7 @@ pub mod reg {
     pub const MAX_VOLTAGE: u8 = 14; // 最高输入电压 (0.1 V)
     pub const MIN_VOLTAGE: u8 = 15; // 最低输入电压 (0.1 V)
     pub const MAX_TORQUE: u8 = 16; // 最大扭矩 (0.1%)
+    pub const PHASE: u8 = 18;
     pub const DEADZONE_CW: u8 = 26; // 正向不灵敏区
     pub const DEADZONE_CCW: u8 = 27; // 负向不灵敏区
     pub const PROTECTION_CURRENT: u8 = 28; // 保护电流 (6.5 mA)
@@ -708,6 +709,35 @@ impl FeetechIo {
                 detail: format!("write reg {addr}: {e}"),
             })
     }
+
+    fn write_joint_goal(&mut self, joint: usize, target: f64, speed: Option<f64>) -> Result<()> {
+        let id = *JOINT_IDS
+            .get(joint)
+            .ok_or_else(|| IoError::Bus(format!("joint index {joint} out of range")))?;
+        let speed = match speed {
+            None => WRITE_POS_EX_SPEED,
+            Some(rad_s) => {
+                // Phase bit 2 selects 1 or 50 counts/s per unit. Use the slower command
+                // if the phase read also drops, so either setting respects the limit.
+                let phase = self.read_register(id, reg::PHASE, 1).ok();
+                let unit = if matches!(phase.as_deref(), Some([v]) if v & 4 != 0) {
+                    1.0
+                } else {
+                    50.0
+                };
+                (rad_s / (RAD_PER_POSITION_COUNT * unit))
+                    .floor()
+                    .clamp(1.0, 32767.0) as u16
+            }
+        };
+        let data = encode_write_pos_ex(
+            joint_goal_position(joint, target)?,
+            speed,
+            WRITE_POS_EX_ACCEL,
+            WRITE_POS_EX_TORQUE,
+        );
+        self.write_register(id, reg::ACCEL, &data)
+    }
 }
 
 impl RobotIo for FeetechIo {
@@ -813,7 +843,8 @@ impl RobotIo for FeetechIo {
             sensors.velocities[joint] = fb.velocity_rad_s;
             sensors.currents_ma[joint] = fb.current_ma;
             input_current_a += fb.input_current_a;
-            input_current_abs_a += fb.current_ma / 1000.0 * (fb.load_percent / 100.0).min(1.0) + 0.021;
+            input_current_abs_a +=
+                fb.current_ma / 1000.0 * (fb.load_percent / 100.0).min(1.0) + 0.021;
             self.last_volts[joint] = fb.volts;
             self.last_temps_c[joint] = fb.temp_c;
         }
@@ -861,16 +892,16 @@ impl RobotIo for FeetechIo {
     }
 
     fn write_joint(&mut self, joint: usize, target: f64) -> Result<()> {
-        let id = *JOINT_IDS
-            .get(joint)
-            .ok_or_else(|| IoError::Bus(format!("joint index {joint} out of range")))?;
-        let data = encode_write_pos_ex(
-            joint_goal_position(joint, target)?,
-            WRITE_POS_EX_SPEED,
-            WRITE_POS_EX_ACCEL,
-            WRITE_POS_EX_TORQUE,
-        );
-        self.write_register(id, reg::ACCEL, &data)
+        self.write_joint_goal(joint, target, None)
+    }
+
+    fn write_profiled_joint(
+        &mut self,
+        joint: usize,
+        target: f64,
+        speed_rad_s: f64,
+    ) -> Option<Result<()>> {
+        Some(self.write_joint_goal(joint, target, Some(speed_rad_s)))
     }
 
     fn set_joint_torque(&mut self, joint: usize, on: bool) -> Result<()> {
@@ -1061,6 +1092,48 @@ mod tests {
             instruction_frame(0x01, 0x02, &[0x38, 0x02]),
             vec![0xFF, 0xFF, 0x01, 0x04, 0x02, 0x38, 0x02, 0xBE]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_goal_uses_single_servo_speed_profile_even_when_reads_time_out() {
+        use std::io::{Read, Write};
+        for (phase, speed) in [(Some(52), 325u16), (Some(0), 6), (None, 6)] {
+            let (mut device, mut port) = serialport::TTYPort::pair().unwrap();
+            device.set_timeout(Duration::from_secs(2)).unwrap();
+            port.set_timeout(READ_TIMEOUT).unwrap();
+            let peer = std::thread::spawn(move || {
+                let mut read = [0; 8];
+                device.read_exact(&mut read).unwrap();
+                assert_eq!(read.as_slice(), instruction_frame(34, 2, &[reg::PHASE, 1]));
+                if let Some(phase) = phase {
+                    device
+                        .write_all(&instruction_frame(34, 0, &[phase]))
+                        .unwrap();
+                }
+                let mut write = [0; 14];
+                device.read_exact(&mut write).unwrap();
+                let goal = encode_write_pos_ex(
+                    joint_goal_position(MOUTH_INDEX, 0.2).unwrap(),
+                    speed,
+                    0,
+                    WRITE_POS_EX_TORQUE,
+                );
+                assert_eq!(
+                    write.as_slice(),
+                    instruction_frame(34, 3, &[&[reg::ACCEL][..], &goal].concat())
+                );
+                device.write_all(&instruction_frame(34, 0, &[])).unwrap();
+                // Keep the device endpoint open until the host has consumed its ACK.
+                let _ = device.read(&mut [0]);
+            });
+            let mut io = FeetechIo::with_port(Box::new(port));
+            io.write_profiled_joint(MOUTH_INDEX, 0.2, 0.5)
+                .unwrap()
+                .unwrap();
+            drop(io);
+            peer.join().unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]

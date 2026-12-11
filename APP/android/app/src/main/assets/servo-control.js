@@ -11,6 +11,7 @@
   ];
   const LABELS = ['左髋转向', '左髋侧摆', '左髋俯仰', '左膝', '左踝', '颈部俯仰', '头部俯仰', '头部左右', '头部侧倾', '嘴巴', '右髋转向', '右髋侧摆', '右髋俯仰', '右膝', '右踝'];
   const IDS = GROUPS.flatMap(group => group.ids);
+  const RETRY_MS = 500;
   const degrees = radians => radians * 180 / Math.PI;
   const angle = radians => Number.isFinite(radians) ? `${degrees(radians).toFixed(1)}°` : '—';
   const rangeLabel = joint => `${(Math.ceil(degrees(joint.min) * 10 - 1e-8) / 10).toFixed(1)}° ～ ${(Math.floor(degrees(joint.max) * 10 + 1e-8) / 10).toFixed(1)}°`;
@@ -23,6 +24,7 @@
     reset() {
       this.epoch++; this.token = null; this.seq = 0; this.selected = new Set(); this.targets = new Map();
       this.joints = []; this.available = null; this.active = false; this.fresh = false; this.receivedAt = 0;
+      this.blockedReason = ''; this.calibrationMessage = ''; this.leaseMs = 1500;
       this.busy = false; this.calibrating = false; this.pollPending = false; this.message = ''; this.lastPoll = 0;
       this.observed = []; this.observedAt = 0; this.observedTime = null;
     }
@@ -35,9 +37,25 @@
       this.changed();
     }
     async call(params) {
-      const result = await this.rpc('robot.joints', params, 1400);
-      if (!result || result.accepted !== true) throw new Error(result && result.reason || '板端未确认舵机操作');
-      return result;
+      const retryable = !!params.token && (params.op !== 'release' || params.id !== undefined);
+      for (let attempt = 0; ; attempt++) {
+        const sent = this.now();
+        let result;
+        try {
+          result = await this.rpc('robot.joints', params, retryable ? RETRY_MS : 1400);
+        } catch (error) {
+          if (!retryable || error.code != null || attempt >= 2 || params.token !== this.token || params.seq !== this.seq
+              || sent + RETRY_MS >= this.receivedAt + this.leaseMs) throw error;
+          this.message = '控制回包中断，正在重试…'; this.changed();
+          await new Promise(resolve => setTimeout(resolve, Math.max(0, sent + RETRY_MS - this.now())));
+          if (params.token !== this.token || params.seq !== this.seq || this.now() >= this.receivedAt + this.leaseMs) throw error;
+          continue;
+        }
+        if (!result || result.accepted !== true) {
+          throw Object.assign(new Error(result?.reason || '板端未确认舵机操作'), { active: result?.active });
+        }
+        return result;
+      }
     }
     accept(value) {
       const joints = value.joints;
@@ -46,7 +64,9 @@
       }
       this.joints = IDS.map(id => joints.find(joint => joint.id === id));
       this.available = true; this.active = value.active === true; this.fresh = value.fresh === true;
+      this.blockedReason = value.blocked_reason || '';
       this.receivedAt = this.now();
+      if (value.lease_ms > 0) this.leaseMs = value.lease_ms;
       if (value.error) this.message = String(value.error);
     }
     connect() { this.reset(); this.connected = true; this.changed(); this.tick(); }
@@ -55,15 +75,16 @@
       this.changed();
       if (!this.connected || this.available === false || this.pollPending || this.busy) return;
       if (this.lastPoll && this.now() - this.lastPoll < (this.token ? 400 : 1000)) { this.changed(); return; }
-      const epoch = this.epoch, token = this.token;
+      const epoch = this.epoch, token = this.token, seq = token ? ++this.seq : null;
       this.pollPending = true; this.lastPoll = this.now();
       try {
-        const value = await this.call(token ? { op: 'keepalive', token, seq: ++this.seq } : { op: 'status' });
-        if (epoch !== this.epoch || token !== this.token) return;
+        const value = await this.call(token ? { op: 'keepalive', token, seq } : { op: 'status' });
+        if (epoch !== this.epoch || token !== this.token || (token && seq !== this.seq)) return;
         this.accept(value);
-        if (token && (!this.active || !this.live)) this.release('舵机调节已结束或读数中断，请重新勾选');
+        if (token && !this.active) this.release(value.error || '板端已结束舵机调节');
+        else if (this.message === '控制回包中断，正在重试…') this.message = '';
       } catch (error) {
-        if (epoch !== this.epoch) return;
+        if (epoch !== this.epoch || token !== this.token || (token && seq !== this.seq)) return;
         this.fresh = false;
         if (error.code === -32601) { this.available = false; this.message = '当前板端尚不支持全部舵机调节，请安装随 APK 提供的板端运行时更新。'; }
         else { this.message = error.message; if (token) this.release(`舵机调节已停止：${error.message}`); }
@@ -78,9 +99,10 @@
         if (!this.selected.size) return this.release();
         return this.mutate({ op: 'release', id });
       }
-      if (!this.live || !Number.isFinite(this.joint(id)?.position)) throw new Error('实时角度尚未就绪，请刷新后再勾选');
+      if (this.available !== true || !this.joint(id)) throw new Error('舵机映射尚未就绪，请刷新后再勾选');
       this.guard();
       if (this.active && !this.token) throw new Error('其它控制端正在调节舵机，请等待其退出');
+      if (!this.token && this.blockedReason) throw new Error(this.blockedReason);
       const epoch = this.epoch;
       this.busy = true; this.changed();
       try {
@@ -94,19 +116,19 @@
           this.token = value.token; this.seq = 0;
           this.accept(value);
         }
-        if (!this.live || !Number.isFinite(this.joint(id)?.position)) throw new Error('实时角度已经中断');
         this.selected.add(id);
-        this.targets.set(id, degrees(this.joint(id).position).toFixed(1));
+        const position = this.joint(id).position;
+        this.targets.set(id, this.live && Number.isFinite(position) ? degrees(position).toFixed(1) : '');
         this.message = '已解锁编辑，尚未发送目标。点击对应舵机的“应用”才会转动。';
       } catch (error) { if (epoch === this.epoch) this.release(error.message); throw error; }
       finally { if (epoch === this.epoch) this.busy = false; this.changed(); }
     }
     edit(id, value) {
-      if (!this.selected.has(id) || !this.token || !this.live || this.busy) return;
+      if (!this.selected.has(id) || !this.token || this.busy) return;
       this.targets.set(id, String(value)); this.changed();
     }
     async apply(id) {
-      if (!this.selected.has(id) || !this.token || !this.live || this.busy) throw new Error('请先勾选舵机，并等待实时角度更新');
+      if (!this.selected.has(id) || !this.token || this.busy) throw new Error('请先勾选要调节的舵机');
       this.guard();
       const text = this.targets.get(id), value = text && text.trim() !== '' ? Number(text) : NaN;
       if (!Number.isFinite(value) || value < -180 || value > 180) throw new Error('请输入 −180°～180° 内的角度');
@@ -121,27 +143,34 @@
         const result = await this.call({ ...params, token, seq: ++this.seq });
         if (epoch !== this.epoch || token !== this.token) return;
         this.accept(result);
-        this.message = params.op === 'set' ? '目标已提交，实际位置请查看“实时角度”。' : '已取消该舵机调节，正在确认卸力。';
-      } catch (error) { if (epoch === this.epoch) this.release(error.message); throw error; }
+        if (params.op === 'set') this.message = this.live ? '目标已提交，实际位置请查看“实时角度”。' : '目标已提交，暂未收到实测角度。';
+        else this.message = '已取消该舵机调节，正在确认卸力。';
+      } catch (error) {
+        if (epoch !== this.epoch) return;
+        if (params.op === 'set' && error.active === true) this.message = error.message;
+        else this.release(error.message);
+        throw error;
+      }
       finally { if (epoch === this.epoch) this.busy = false; this.changed(); }
     }
     async calibrate(confirmPose) {
       if (!this.live || this.locked) throw new Error('请退出舵机调节并等待读数更新，再校零');
-      this.guard('校零');
+      this.guard();
+      if (this.blockedReason) throw new Error(this.blockedReason);
       if (!confirmPose()) return;
       const epoch = ++this.epoch;
       this.pollPending = false; this.calibrating = true; this.busy = true;
-      this.message = '正在校零，请托住鸭子并保持姿势不动…';
+      this.calibrationMessage = '正在校零，请托住鸭子并保持姿势不动…';
       this.changed();
       try {
         const result = await this.rpc('robot.calibrateServos', null, 12000);
         if (epoch !== this.epoch) return;
         if (result?.accepted !== true) throw new Error(result?.reason || '板端未确认校零结果');
-        this.message = '15 颗舵机校零完成，保持卸力。';
+        this.calibrationMessage = '15 颗舵机校零完成，保持卸力。';
       } catch (error) {
         if (epoch !== this.epoch) return;
-        this.message = error.code === -32601 ? '请先更新板端 robotd 和 mediad，再使用一键校零。' : `校零未确认完成：${error.message}。请保持卸力并核对实时角度。`;
-        throw new Error(this.message);
+        this.calibrationMessage = error.code === -32601 ? '请先更新板端 robotd 和 mediad，再使用一键校零。' : `校零未确认完成：${error.message}。请保持卸力并核对实时角度。`;
+        throw new Error(this.calibrationMessage);
       } finally {
         if (epoch === this.epoch) {
           this.calibrating = false; this.busy = false; this.fresh = false; this.lastPoll = 0;
@@ -160,7 +189,7 @@
     }
   }
 
-  function mount({ container, status, exit, refresh, calibrate, rpc, guard, changed, error }) {
+  function mount({ container, status, exit, refresh, calibrate, calibrationStatus, rpc, guard, changed, error }) {
     const rows = new Map();
     const controller = new ServoController({ rpc, guard, changed: () => { render(); changed(); } });
     const invoke = task => Promise.resolve().then(task).catch(value => error(value.message)).finally(render);
@@ -184,18 +213,19 @@
     }
     function render() {
       if (!rows.size) return;
-      status.textContent = !controller.connected ? '连接后显示实时角度。' : controller.message || (controller.available === null ? '正在读取舵机状态…' : controller.live ? '先扶稳鸭子、关闭语音并卸力，再勾选需要调节的舵机。' : '实时角度已过期，暂不能调节。');
+      status.textContent = !controller.connected ? '连接后显示实时角度。' : controller.blockedReason || controller.message || (controller.available === null ? '正在读取舵机状态…' : controller.live ? '托稳鸭子后，可勾选要调节的舵机。' : '暂未收到实测角度，可解锁舵机并输入目标。');
       exit.disabled = controller.calibrating || (!controller.token && !controller.busy);
       refresh.disabled = !controller.connected || controller.busy;
-      calibrate.disabled = !controller.live || controller.locked;
+      calibrate.disabled = !controller.live || controller.locked || Boolean(controller.blockedReason);
+      calibrationStatus.textContent = controller.calibrationMessage || (!controller.connected ? '连接后可校零。' : controller.blockedReason);
       for (const [id, row] of rows) {
         const joint = controller.joint(id), selected = controller.selected.has(id);
         row.check.checked = selected;
-        row.check.disabled = !controller.live || controller.busy || (controller.active && !controller.token);
+        row.check.disabled = !controller.connected || controller.available !== true || controller.busy || (!controller.token && (controller.active || Boolean(controller.blockedReason)));
         const observed = controller.connected && controller.now() - controller.observedAt < 1800;
-        row.live.textContent = controller.live ? angle(joint?.position) : observed ? angle(controller.observed[IDS.indexOf(id)]) : '—';
+        row.live.textContent = controller.live ? angle(joint?.position) : observed && controller.available !== true ? angle(controller.observed[IDS.indexOf(id)]) : '—';
         row.power.textContent = !controller.live ? '' : joint?.enabled ? '已上力' : '未调节';
-        row.range.disabled = row.number.disabled = row.apply.disabled = !selected || !controller.live || controller.busy;
+        row.range.disabled = row.number.disabled = row.apply.disabled = !selected || !controller.token || controller.busy;
         const target = controller.targets.get(id);
         if (document.activeElement !== row.number) row.number.value = target === undefined ? '' : target;
         if (target !== undefined && target.trim() && Number.isFinite(Number(target))) row.range.value = target;
@@ -204,7 +234,10 @@
       }
     }
     exit.onclick = () => invoke(() => controller.release('已退出调节并请求卸力，重新勾选后才可编辑。'));
-    refresh.onclick = () => { controller.available = null; controller.lastPoll = 0; controller.tick(); };
+    refresh.onclick = () => {
+      if (controller.available === false) controller.available = null;
+      controller.lastPoll = 0; controller.tick();
+    };
     calibrate.onclick = () => invoke(() => controller.calibrate(() => window.confirm(
       '确认已卸力并摆到官方零位？腿伸直、脚板垂直、脖子竖直、头平视、嘴闭上。请托稳并保持不动，直到 APP 提示完成。确认后会保存 15 颗舵机的新零位。'
     )));

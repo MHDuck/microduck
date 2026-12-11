@@ -105,6 +105,23 @@ impl<T: RobotIo> RobotIo for ReportedIo<T> {
         self.observe(result, "set_gain", None)
     }
 
+    fn write_profiled_joint(
+        &mut self,
+        joint: usize,
+        target: f64,
+        speed_rad_s: f64,
+    ) -> Option<Result<()>> {
+        self.off.store(false, Ordering::SeqCst);
+        let Some(result) = self.io.write_profiled_joint(joint, target, speed_rad_s) else {
+            self.publish();
+            return None;
+        };
+        if let Some(known) = self.known_off.get_mut(joint) {
+            *known = false;
+        }
+        Some(self.observe(result, "write_joint", Some(joint)))
+    }
+
     fn slow_sensors(&mut self) -> Result<SlowSensors> {
         let result = self.io.slow_sensors();
         self.observe(result, "slow_sensors", None)

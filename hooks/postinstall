@@ -147,6 +147,13 @@ install_unit() (
 )
 
 units=""
+companion=/opt/duck-app/duck_app_server.py
+if [ -f scripts/duck_app_server.py ] && [ -f "$companion" ] && [ ! -L "$companion" ]; then
+    install_unit scripts/duck_app_server.py "$companion"
+    if command -v systemctl >/dev/null && systemctl is-active --quiet duck-app.service; then
+        systemctl restart duck-app.service
+    fi
+fi
 for unit in systemd/*.service systemd/*.timer; do
     [ -f "$unit" ] || continue
     name="$(basename "$unit")"

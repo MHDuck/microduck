@@ -260,20 +260,33 @@ class AppTests(unittest.TestCase):
             with self.assertRaises(appmod.ApiError):
                 self.app.upload_model({"slot": "walk", "name": name, "data_base64": base64.b64encode(model()).decode(), "contract": contract})
 
-    def test_apply_needs_confirmed_torque_off_even_when_health_is_good(self):
-        item = self.upload()
+    def test_app_can_apply_and_roll_back_with_false_or_missing_torque_telemetry(self):
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"roller": "/old/roller_v1.0.onnx"}))
         original = self.config.read_bytes()
-        with patch.object(self.app, "_wait_health", side_effect=appmod.ApiError("torque_off missing", 409)):
-            with self.assertRaises(appmod.ApiError):
-                self.app.apply_model({"slot": "walk", "id": item["id"]})
-        self.assertEqual(self.config.read_bytes(), original)
-        self.assertFalse(any(name == "unit" for name, _ in self.backend.calls))
-        self.assertFalse(self.app.maintenance)
+        rpc = self.backend.rpc
+        for slot, health in (("roller", {"torque_off": False}), ("walk", {})):
+            with self.subTest(slot=slot):
+                def no_feedback(method, params=None, service="robotd"):
+                    if method == "robot.health":
+                        return {"healthy": True, **health}
+                    return rpc(method, params, service)
+
+                body = {"slot": slot, "name": f"{slot}_v2.1.onnx", "data_base64": base64.b64encode(model()).decode(),
+                        "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+                with patch.object(self.backend, "rpc", side_effect=no_feedback):
+                    data = self.root / "web"
+                    item = appmod.model_request("upload", body, data, self.config, self.backend)["item"]
+                    result = appmod.model_request("apply", {"slot": slot, "id": item["id"]}, data, self.config, self.backend)
+                    self.assertEqual(Path(result["models"]["slots"][slot]["path"]).name, body["name"])
+                    self.assertEqual(tomllib.loads(self.config.read_text())["policy"][slot], str(data / "models" / slot / body["name"]))
+                    self.assertEqual(self.backend.mode, "walk")
+                    appmod.model_request("apply", {"rollback": True}, data, self.config, self.backend)
+                    self.assertEqual(self.config.read_bytes(), original)
 
     def test_failed_apply_on_default_configuration_restores_absent_file(self):
         self.config.unlink()
         item = self.upload()
-        with patch.object(self.app, "_verify_model", side_effect=appmod.ApiError("unavailable", 409)):
+        with patch.object(self.app, "_verify_model", side_effect=[appmod.ApiError("unavailable", 409), True]):
             with self.assertRaisesRegex(appmod.ApiError, "已恢复旧配置"):
                 self.app.apply_model({"slot": "walk", "id": item["id"]})
         self.assertFalse(self.config.exists())
@@ -286,7 +299,7 @@ class AppTests(unittest.TestCase):
         self.app.apply_model({"slot": "walk", "id": item["id"]})
         configured = tomllib.loads(self.config.read_text())
         self.assertEqual(configured["policy"]["gain"], 5)
-        self.assertIn(item["id"], configured["policy"]["walk"])
+        self.assertEqual(Path(configured["policy"]["walk"]), self.app.directory / "models/walk/walking.onnx")
         self.assertTrue(self.app.model_status()["items"][0]["in_use"])
         with self.assertRaises(appmod.ApiError):
             self.app.delete_file("models", item["id"])
@@ -300,9 +313,13 @@ class AppTests(unittest.TestCase):
     def test_failed_model_start_recovers_old_config(self):
         item = self.upload()
         original = self.config.read_bytes()
-        responses = [{"torque_off": True}, appmod.ApiError("bad ONNX runtime"), {"torque_off": True, "healthy": True}]
-        with patch.object(self.app, "_wait_health", side_effect=responses):
-            with self.assertRaisesRegex(appmod.ApiError, "已恢复旧配置"):
+        unit = self.backend.unit
+        def fail_new_start(verb, name):
+            unit(verb, name)
+            if verb == "start" and self.config.read_bytes() != original:
+                raise appmod.ApiError("robotd start 失败", 503)
+        with patch.object(self.backend, "unit", side_effect=fail_new_start):
+            with self.assertRaisesRegex(appmod.ApiError, "已恢复旧配置.*robotd start 失败"):
                 self.app.apply_model({"slot": "walk", "id": item["id"]})
         self.assertEqual(self.config.read_bytes(), original)
         self.assertFalse(self.app.maintenance)
@@ -311,23 +328,27 @@ class AppTests(unittest.TestCase):
 
     def test_corrupt_staged_model_never_stops_robotd(self):
         item = self.upload()
-        (self.app.directory / "models" / item["id"] / item["name"]).write_bytes(b"tampered")
+        (self.app.directory / "models" / "walk" / item["name"]).write_bytes(b"tampered")
         self.backend.calls.clear()
         with self.assertRaisesRegex(appmod.ApiError, "校验失败"):
             self.app.apply_model({"slot": "walk", "id": item["id"]})
         self.assertFalse(self.backend.calls)
 
-    def test_same_original_filename_keeps_separate_versions_and_correct_rollback(self):
+    def test_slot_and_original_filename_identify_versions_and_rollback(self):
         filename = "步行 walk_V2.14.3.ONNX"
         first_data, second_data = model(), model() + pb(2, b"producer B")
         first = self.upload(data=first_data, name=filename)
-        second = self.upload(data=second_data, name=filename)
+        self.assertEqual(self.upload(data=first_data, name=filename)["id"], first["id"])
+        with self.assertRaisesRegex(appmod.ApiError, "同名版本"):
+            self.upload(data=second_data, name=filename)
+        next_name = "步行 walk_V2.15.ONNX"
+        second = self.upload(data=second_data, name=next_name)
         self.assertNotEqual(first["id"], second["id"])
         library = self.app.directory / "models"
-        first_path, second_path = (library / item["id"] / filename for item in (first, second))
+        first_path, second_path = library / "walk" / filename, library / "walk" / next_name
         self.assertEqual(first_path.read_bytes(), first_data)
         self.assertEqual(second_path.read_bytes(), second_data)
-        self.assertEqual([item["name"] for item in self.app.model_status()["items"]], [filename, filename])
+        self.assertEqual([item["name"] for item in self.app.model_status()["items"]], [filename, next_name])
         self.app.apply_model({"slot": "walk", "id": first["id"]})
         self.assertEqual(self.app.model_status()["slots"]["walk"], {"id": first["id"], "path": str(first_path)})
         self.app.apply_model({"slot": "walk", "id": second["id"]})
@@ -343,7 +364,7 @@ class AppTests(unittest.TestCase):
 
     def test_active_flat_model_keeps_working_until_explicit_reapply_without_upload(self):
         item, legacy = self.legacy_model()
-        named = legacy.parent / item["id"] / item["name"]
+        named = legacy.parent / "walk" / item["name"]
         self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(legacy)}))
         before = self.config.read_bytes()
         def request(op, body=None):
@@ -354,7 +375,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(status["items"][0]["needs_named_path"])
         self.assertFalse(named.exists())
         self.assertEqual(self.config.read_bytes(), before)
-        self.assertFalse(self.backend.calls)
+        self.assertEqual([op for op, _ in self.backend.calls], ["robot.mode", "robot.health", "robot.subscribe"])
         with self.assertRaisesRegex(appmod.ApiError, "在用"):
             request("delete", {"id": item["id"]})
         applied = request("apply", {"slot": "walk", "id": item["id"]})["models"]
@@ -364,8 +385,9 @@ class AppTests(unittest.TestCase):
         self.assertEqual(legacy.read_bytes(), model())
         self.assertEqual(len(applied["items"]), 1)
         restored = request("apply", {"rollback": True})["models"]
-        self.assertEqual(self.config.read_bytes(), before)
-        self.assertTrue(restored["items"][0]["needs_named_path"])
+        self.assertEqual(self.app.config_data()["policy"]["walk"], str(named))
+        self.assertFalse(restored["items"][0]["needs_named_path"])
+        self.assertFalse(restored["rollback_available"])
         with self.assertRaisesRegex(appmod.ApiError, "在用"):
             request("delete", {"id": item["id"]})
 
@@ -378,7 +400,7 @@ class AppTests(unittest.TestCase):
         with self.assertRaisesRegex(appmod.ApiError, "回退模型"):
             self.app.delete_file("models", item["id"])
         self.app.apply_model({"rollback": True})
-        self.assertEqual(self.app.config_data()["policy"]["walk"], str(legacy))
+        self.assertEqual(self.app.config_data()["policy"]["walk"], str(legacy.parent / "walk" / item["name"]))
         self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], item["id"])
 
     def test_old_companion_snapshot_rolls_back_an_active_flat_model(self):
@@ -401,8 +423,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual(list((self.app.directory / "models").iterdir()), [])
         name = "步" * 83 + "1.onnx"
         self.assertEqual(len(name.encode("utf-8")), 255)
-        stored = self.upload(name=name)
-        self.assertEqual((self.app.directory / "models" / stored["id"] / name).read_bytes(), model())
+        self.upload(name=name)
+        self.assertEqual((self.app.directory / "models" / "walk" / name).read_bytes(), model())
 
     def test_legacy_name_too_long_for_filesystem_remains_listed_and_can_roll_back(self):
         name = "旧" * 84 + ".onnx"
@@ -473,7 +495,7 @@ class AppTests(unittest.TestCase):
         first = request("upload", body)["item"]
         self.assertEqual(request("upload", body)["item"], first)
         self.assertEqual(len(request("list")["items"]), 1)
-        self.assertFalse(self.backend.calls)
+        self.assertEqual([op for op, _ in self.backend.calls], ["robot.mode", "robot.health", "robot.subscribe"] * 2)
         select = {"slot": "roller", "id": first["id"]}
         request("apply", select)
         calls = self.backend.calls.copy()
@@ -510,7 +532,7 @@ class AppTests(unittest.TestCase):
                 request("apply", {"rollback": True})
             with self.assertRaisesRegex(appmod.ApiError, "回退模型"):
                 request("delete", {"id": item["id"]})
-            self.assertFalse(self.backend.calls)
+        self.assertEqual([op for op, _ in self.backend.calls], ["robot.mode", "robot.health", "robot.subscribe"])
 
     def test_calibrated_stand_and_changed_training_are_rejected_before_control(self):
         calibration = self.root / "stand.json"
@@ -526,15 +548,76 @@ class AppTests(unittest.TestCase):
             self.app.apply_model({"slot": "walk", "id": item["id"]})
         self.assertFalse(self.backend.calls)
 
-    def test_worker_with_active_native_speech_never_restarts(self):
+    def test_model_update_automatically_stops_speech_and_relaxes_before_restart(self):
         self.backend.native_speech_enabled = True
+        self.backend.torque_off = False
         data = self.root / "web"
         body = {"name": "walk.onnx", "slot": "walk", "data_base64": base64.b64encode(model()).decode(),
                 "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
         item = appmod.model_request("upload", body, data, self.config, self.backend)["item"]
-        with self.assertRaisesRegex(appmod.ApiError, "关闭板载语音"):
-            appmod.model_request("apply", {"slot": "walk", "id": item["id"]}, data, self.config, self.backend)
-        self.assertEqual(self.backend.calls, [("robot.speech", {})])
+        appmod.model_request("apply", {"slot": "walk", "id": item["id"]}, data, self.config, self.backend)
+        methods = [op for op, _ in self.backend.calls]
+        self.assertLess(methods.index("robot.relax"), methods.index("unit"))
+        self.assertLess(methods.index("robot.safeToRestart"), methods.index("unit"))
+        self.assertLess(methods.index("unit"), methods.index("robot.health"))
+        self.assertIn(("robot.speech", {"enabled": False}), self.backend.calls)
+        self.assertTrue(self.backend.torque_off)
+
+    def test_model_update_retries_a_busy_restart_without_manual_confirmation(self):
+        self.app.models_only = True
+        rpc = self.backend.rpc
+        def delayed(method, params=None, service="robotd"):
+            if method == "robot.safeToRestart" and self.backend.calls.count(("robot.relax", {})) == 1:
+                return {"safe": False, "reason": "the robot is walking"}
+            return rpc(method, params, service)
+        with patch.object(self.backend, "rpc", side_effect=delayed), patch.object(appmod.time, "sleep") as delay:
+            self.app._prepare_model_restart()
+        delay.assert_called_once_with(.5)
+        self.assertEqual(self.backend.calls.count(("robot.relax", {})), 2)
+
+    def test_listing_uses_running_mode_and_loaded_filename_independently_of_config(self):
+        with patch.object(self.backend, "rpc", side_effect=[{"mode":"roller"}, {"healthy": True}, {"walk":"轮滑_v2.1.onnx"}]):
+            status = self.app.model_status(with_loaded=True)
+        self.assertEqual(status["loaded"]["roller"], "轮滑_v2.1.onnx")
+        self.assertNotIn("walk", status["loaded"])
+        self.assertEqual(status["slots"]["walk"]["path"], "/old/walk.onnx")
+        with patch.object(self.backend, "rpc", side_effect=appmod.ApiError("offline", 503)):
+            self.assertIsNone(self.app.model_status(with_loaded=True)["loaded"])
+
+    def test_version_filename_survives_switching_between_model_services(self):
+        item, old_path = self.legacy_model("walk_v2.14.onnx")
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(old_path)}))
+        web = self.root / "web-models"
+        with patch.object(appmod, "WEB_MODELS", web), patch.object(appmod, "COMPANION_DATA", self.app.directory):
+            with patch.object(self.backend, "rpc", side_effect=[{"mode": "walk"}, {"healthy": True}, {"walk": old_path.name}]):
+                state = appmod.model_request("list", {}, web, self.config, self.backend)
+            self.assertEqual(state["items"], [])
+            self.assertEqual(state["loaded"]["walk"], item["name"])
+            self.assertEqual(state["slots"]["walk"]["filename"], item["name"])
+            self.assertEqual(self.app.config_data()["policy"]["walk"], str(old_path))
+
+    def test_existing_id_subdirectory_reapplies_to_named_slot_and_recovers_deletion(self):
+        item, flat = self.legacy_model()
+        old = flat.parent / item["id"] / item["name"]
+        old.parent.mkdir()
+        flat.rename(old)
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(old)}))
+        self.assertTrue(self.app.model_status()["items"][0]["needs_named_path"])
+        self.app.apply_model({"slot": "walk", "id": item["id"]})
+        clean = flat.parent / "walk" / item["name"]
+        self.assertEqual(self.app.config_data()["policy"]["walk"], str(clean))
+        self.assertEqual(clean.read_bytes(), old.read_bytes())
+        self.assertNotIn(item["id"], str(clean))
+        self.assertTrue(self.app.model_status()["items"][0]["rollback_protected"])
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": "/default.onnx"}))
+        (self.app.directory / "model-rollback.json").unlink()
+        with patch.object(appmod, "json_write", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.app.delete_file("models", item["id"])
+        self.app = appmod.Application(self.app.directory, self.config, self.root / "speech", self.backend)
+        self.assertEqual(clean.read_bytes(), old.read_bytes())
+        self.app.delete_file("models", item["id"])
+        self.assertFalse(clean.exists())
+        self.assertFalse(old.exists())
 
     def test_write_config_reprotects_after_failed_replacement(self):
         with patch.object(appmod, "immutable", return_value=True), patch.object(subprocess, "run") as call, \
@@ -545,13 +628,18 @@ class AppTests(unittest.TestCase):
 
     def test_loaded_confirmation_uses_roller_walk_rpc_and_rejects_stale_reports(self):
         with patch.object(self.backend, "simulated", False), patch.object(self.backend, "rpc") as rpc:
-            rpc.side_effect = [{"mode": "roller"}, {"accepted": True, "walk": "chosen.onnx"}]
+            rpc.side_effect = [{"mode": "roller"}, {"healthy": True, "torque_off": False}, {"accepted": True, "walk": "chosen.onnx"}]
             self.assertTrue(self.app._verify_model("roller", {}, "/data/chosen.onnx"))
             self.assertEqual(rpc.call_args.args, ("robot.subscribe", {"hz": 1}))
             rpc.side_effect = [{"mode": "walk"}]
             self.assertFalse(self.app._verify_model("roller", {}, "/data/chosen.onnx"))
-            rpc.side_effect = [{"mode": "walk"}, {"accepted": True, "walk": "previous.onnx"}]
+            rpc.side_effect = [{"mode": "walk"}, {"healthy": True}, {"accepted": True, "walk": "previous.onnx"}]
             with self.assertRaisesRegex(appmod.ApiError, "不一致"):
+                self.app._verify_model("walk", {}, "/data/chosen.onnx")
+            rpc.side_effect = [{"mode": "walk"}, {"healthy": False, "degraded": True}, {"walk": "chosen.onnx"}]
+            self.assertFalse(self.app._verify_model("walk", {}, "/data/chosen.onnx"))
+            rpc.side_effect = [{"mode": "walk"}, {"healthy": False, "degraded": True}, {"unavailable": "invalid ONNX"}]
+            with self.assertRaisesRegex(appmod.ApiError, "invalid ONNX"):
                 self.app._verify_model("walk", {}, "/data/chosen.onnx")
 
     def test_existing_companion_model_fingerprint_with_roller_setting(self):

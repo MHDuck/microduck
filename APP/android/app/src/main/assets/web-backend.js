@@ -270,8 +270,13 @@
           slots[slot] = { id: null, path: modelPath(this.models[slot]) };
         }
       }
-      if (this.modelLibrary) return { ...this.modelLibrary, slots, unavailable: this.models.unavailable || null };
-      return { ok: true, items: [], slots, training: null, rollback_available: false,
+      const mode = this.mode.mode;
+      const loaded = this.mode.switching || !['walk', 'roller'].includes(mode) ? null : {};
+      if (loaded && !this.models.unavailable) {
+        for (const slot of SLOTS) loaded[slot === 'walk' && mode === 'roller' ? 'roller' : slot] = modelPath(this.models[slot]);
+      }
+      if (this.modelLibrary) return { loaded, loaded_mode: mode, ...this.modelLibrary, slots, unavailable: this.models.unavailable || null };
+      return { ok: true, items: [], slots, loaded, loaded_mode: mode, training: null, rollback_available: false,
         unavailable: this.models.unavailable || null, reason: this.modelLibraryReason, capabilities: { ...this.capabilities } };
     }
 

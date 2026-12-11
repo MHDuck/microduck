@@ -400,7 +400,7 @@ class SimBackend(Backend):
         if method == "robot.mode":
             return {"mode": self.mode}
         if method == "robot.safeToRestart":
-            return {"safe": self.torque_off}
+            return {"safe": not any(self.velocity)}
         if method == "robot.setMode":
             self.mode = params["mode"]
             return {"accepted": True}
@@ -468,34 +468,54 @@ class Application:
         item_id = item["id"]
         require(isinstance(item_id, str) and re.fullmatch(r"[0-9a-f]{24}", item_id), "模型文件索引无效", 503)
         legacy = root / (item_id + ".onnx")
-        # Older indices can contain display names that do not fit a filesystem component.
-        named = root / item_id / item["name"] if valid_model_name(item.get("name")) else legacy
-        return named, legacy
+        require(item.get("slot") in MODEL_SLOTS, "模型槽位索引无效", 503)
+        if not valid_model_name(item.get("name")):
+            return (legacy,)
+        prior = (root / item_id / item["name"], legacy)
+        return (root / item["slot"] / item["name"], *prior) if item.get("layout") == "slot" else prior
+
+    def _model_source(self, item):
+        paths = self._model_paths(item)
+        self._check_model_paths(paths)
+        source = next((p for p in paths if p.is_file()), None)
+        require(source is not None, "模型文件不存在", 409)
+        return source
 
     def _recover_model_deletions(self):
         root = self.directory / "models"
         require(not root.is_symlink(), "模型目录不能是符号链接", 503)
         by_id = {item["id"]: item for item in self.index["models"]}
-        for entry in root.iterdir():
-            if entry.is_symlink():
-                continue
-            if entry.is_dir() and re.fullmatch(r"[0-9a-f]{24}", entry.name):
-                retired = entry / ".deleting"
-                if not retired.is_file():
-                    continue
-                item = by_id.get(entry.name)
-                original = self._model_paths(item)[0] if item else None
-            elif re.fullmatch(r"[0-9a-f]{24}\.deleting", entry.name):
-                retired = entry
-                original = entry.with_suffix(".onnx") if entry.stem in by_id else None
-            else:
-                continue
+        def recover(retired, original):
             require(not retired.is_symlink(), "模型临时文件不能是符号链接", 503)
             if original:
                 retired.replace(original)
             else:
                 retired.unlink()
             sync_directory(retired.parent)
+
+        for entry in root.iterdir():
+            if entry.is_symlink():
+                continue
+            if entry.is_dir() and entry.name in MODEL_SLOTS:
+                for retired in entry.glob("*.deleting"):
+                    if re.fullmatch(r"[0-9a-f]{24}", retired.stem):
+                        item = by_id.get(retired.stem)
+                        original = self._model_paths(item)[0] if item else None
+                        require(original is None or original.parent == entry, "模型删除记录与索引不符", 503)
+                        recover(retired, original)
+                continue
+            if entry.is_dir() and re.fullmatch(r"[0-9a-f]{24}", entry.name):
+                retired = entry / ".deleting"
+                if not retired.is_file():
+                    continue
+                item = by_id.get(entry.name)
+                original = entry / item["name"] if item and valid_model_name(item["name"]) else None
+            elif re.fullmatch(r"[0-9a-f]{24}\.deleting", entry.name):
+                retired = entry
+                original = entry.with_suffix(".onnx") if entry.stem in by_id else None
+            else:
+                continue
+            recover(retired, original)
             if not original and retired.parent != root:
                 retired.parent.rmdir()
 
@@ -506,6 +526,9 @@ class Application:
 
     @staticmethod
     def _write_named_model(path, data):
+        if path.exists():
+            require(path.is_file() and path.read_bytes() == data, "该槽位已有同名版本，请更换模型文件名", 409)
+            return
         path.parent.mkdir(mode=0o700, exist_ok=True)
         sync_directory(path.parent.parent)
         atomic_write(path, data)
@@ -539,7 +562,7 @@ class Application:
         digest = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return digest, detail
 
-    def model_status(self):
+    def model_status(self, *, with_loaded=False):
         config = self.config_data().get("policy", {})
         slots = {}
         paths = {item["id"]: tuple(map(str, self._model_paths(item))) for item in self.index["models"]}
@@ -568,14 +591,60 @@ class Application:
                 protected_paths.update(str(value) for value in previous.get("policy", {}).values())
         items = []
         for item in self.index["models"]:
-            named, legacy = paths[item["id"]]
+            aliases = paths[item["id"]]
+            configured = config.get(item["slot"])
             items.append(dict(item, in_use=item["id"] in bound,
-                              needs_named_path=named != legacy and config.get(item["slot"]) == legacy,
-                              rollback_protected=named in protected_paths or legacy in protected_paths))
+                              needs_named_path=valid_model_name(item["name"]) and configured in aliases and
+                                  configured != str(self.directory / "models" / item["slot"] / item["name"]),
+                              rollback_protected=bool(protected_paths.intersection(aliases))))
         digest, detail = self.training()
-        return {"items": items, "slots": slots, "training": digest, "training_details": detail,
-                "models_manage": True, "rollback_available": bool(rollback and config.get(rollback["slot"]) == rollback["applied"]
-                    and not (self.models_only and rollback.get("rolled_back")))}
+        listing = {"items": items, "slots": slots, "training": digest, "training_details": detail,
+                   "models_manage": True, "rollback_available": bool(rollback and config.get(rollback["slot"]) == rollback["applied"]
+                       and not (self.models_only and rollback.get("rolled_back")))}
+        if with_loaded:
+            listing.update(self._runtime_models())
+        self._resolve_legacy_names(slots.values(), listing.get("loaded") or {})
+        return listing
+
+    def _runtime_models(self):
+        try:
+            mode = self.backend.rpc("robot.mode")
+            if not mode.get("switching") and mode.get("mode") in ("walk", "roller", "rollers"):
+                if self.backend.rpc("robot.health").get("healthy") is not True:
+                    return {"loaded": None}
+                report = self.backend.rpc("robot.subscribe", {"hz": 1})
+                rolling = mode["mode"] in ("roller", "rollers")
+                loaded = {slot: report.get("walk" if slot == "roller" else slot) for slot in MODEL_SLOTS
+                          if not report.get("unavailable") and slot != ("walk" if rolling else "roller")}
+                return {"loaded_mode": "roller" if rolling else "walk", "loaded": loaded}
+        except ApiError:
+            pass
+        return {"loaded": None}
+
+    def _resolve_legacy_names(self, bindings, loaded):
+        files = [binding["path"] for binding in bindings] + list(loaded.values())
+        legacy = {Path(path).stem for path in files if isinstance(path, str)
+                  and re.fullmatch(r"[0-9a-f]{24}\.onnx", Path(path).name)}
+        if legacy:
+            # Both model services share robotd.toml and keep their own upload indexes.
+            names = {entry["id"]: entry["name"] for entry in self.index["models"]}
+            if legacy - names.keys() and self.directory in (WEB_MODELS, COMPANION_DATA):
+                other = COMPANION_DATA if self.directory == WEB_MODELS else WEB_MODELS
+                try:
+                    entries = json.loads((other / "index.json").read_bytes())["models"]
+                    for entry in entries:
+                        if entry["id"] in legacy and valid_model_name(entry.get("name")):
+                            names.setdefault(entry["id"], entry["name"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            originals = {key + ".onnx": names[key] for key in legacy & names.keys()}
+            for binding in bindings:
+                name = Path(binding["path"] or "").name
+                if name in originals:
+                    binding["filename"] = originals[name]
+            for slot, path in loaded.items():
+                if isinstance(path, str):
+                    loaded[slot] = originals.get(Path(path).name, path)
 
     def _rollback(self, library):
         record = library / "model-rollback.json"
@@ -659,6 +728,14 @@ class Application:
             self.speech.close()
             self.speech = None
         self.voice_velocity = [0., 0., 0.]
+
+    def _disable_native_speech(self):
+        try:
+            speech = self.backend.rpc("robot.speech", {"enabled": False})
+            require(speech.get("enabled") is False, "板载语音未确认关闭，请稍后重试", 409)
+        except ApiError as error:
+            if error.code != -32601:
+                raise
 
     def set_voice(self, enabled):
         boolean(enabled, "enabled")
@@ -889,17 +966,16 @@ class Application:
                              {"obs": 61, "actions": 14, "training": self.training(legacy=True)[0]}),
                 "需声明模型与当前训练/关节/增益约定完全一致")
         check_onnx(data)
-        item = {"id": secrets.token_hex(12), "name": name, "slot": body["slot"], "bytes": len(data),
+        item = {"id": secrets.token_hex(12), "layout": "slot", "name": name, "slot": body["slot"], "bytes": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(), "contract": {**contract, "training": digest}}
         with self.file_lock:
             for prior in self.index["models"]:
                 if all(prior.get(key) == item[key] for key in ("name", "slot", "sha256", "contract")):
-                    named, legacy = self._model_paths(prior)
-                    self._check_model_paths((named, legacy))
-                    path = named if named.exists() else legacy
-                    require(path.is_file(), "已存模型文件不存在", 409)
+                    path = self._model_source(prior)
                     require(hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"], "已存模型文件校验失败", 409)
                     return {"item": prior, "models": self.model_status()}
+            require(not any(entry.get("slot") == item["slot"] and entry.get("name") == name for entry in self.index["models"]),
+                    "该槽位已有同名版本，请更换模型文件名", 409)
             if self.models_only:
                 # A retried upload reuses the exact path even if power was lost between
                 # writing the file and committing the library index.
@@ -909,36 +985,52 @@ class Application:
                         <= 512 * 1024 * 1024, "模型库已满，请先删除未使用的模型", 409)
             require(shutil.disk_usage(self.directory).free > len(data) * 2 + 64 * 1024 * 1024, "板端可用存储不足", 409)
             require(all(entry["id"] != item["id"] for entry in self.index["models"]), "模型标识冲突", 409)
-            destination, legacy = self._model_paths(item)
-            self._check_model_paths((destination, legacy))
+            destination = self._model_paths(item)[0]
+            self._check_model_paths((destination,))
+            existed = destination.exists()
             self._write_named_model(destination, data)
             replacement = {**self.index, "models": [*self.index["models"], item]}
             try:
                 json_write(self.directory / "index.json", replacement)
             except Exception:
-                destination.unlink()
-                destination.parent.rmdir()
+                if not existed:
+                    destination.unlink()
                 raise
             self.index = replacement
         return {"item": item, "models": self.model_status()}
 
-    def _wait_health(self, *, healthy=False, timeout=8):
-        deadline = time.monotonic() + timeout
-        last_error = "未收到已确认卸力状态"
-        relaxed = False
-        while time.monotonic() < deadline:
+    def _prepare_model_restart(self):
+        deadline = time.monotonic() + 5
+        while True:
             try:
-                # A new daemon starts with torque state unknown, even if boot is limp.
-                if healthy and not relaxed:
+                self.backend.rpc("robot.relax")
+                try:
+                    gate = self.backend.rpc("robot.safeToRestart")
+                except ApiError as error:
+                    if error.code == -32601 and not self.models_only:
+                        return  # Older companion installations only support the graceful stop.
+                    raise
+                require(gate.get("safe") is True, gate.get("reason") or "运动服务仍忙", 409)
+                return
+            except ApiError as error:
+                if time.monotonic() >= deadline:
+                    raise ApiError(f"无法停止当前控制：{error}", error.status) from error
+            time.sleep(.5)
+
+    def _start_model_service(self, slot, policy, desired):
+        self.backend.unit("start", "robotd")
+        deadline = time.monotonic() + 15
+        relaxed = False
+        while True:
+            try:
+                if not relaxed:
                     self.backend.rpc("robot.relax")
                     relaxed = True
-                result = self.backend.rpc("robot.health")
-                if result.get("torque_off") is True and (not healthy or result.get("healthy") is True):
-                    return result
+                return self._verify_model(slot, policy, desired)
             except ApiError as error:
-                last_error = str(error)
-            time.sleep(.1)
-        raise ApiError(last_error + "；请更新robotd并托住机器人后重试", 409)
+                if error.status != 503 or time.monotonic() >= deadline:
+                    raise
+            time.sleep(.5)
 
     def apply_model(self, body):
         with model_lock(self.config.parent / ".duck-model.lock"):
@@ -975,10 +1067,12 @@ class Application:
                 require(slot in MODEL_SLOTS, "模型用途无效")
                 item = next((value for value in self.index["models"] if value["id"] == body.get("id")), None)
                 require(item is not None and item["slot"] == slot, "模型不存在或用途不匹配", 404)
-                destination, legacy = self._model_paths(item)
-                source = destination if destination.exists() else legacy
-                desired = str(destination)
+                require(valid_model_name(item.get("name")), "旧模型文件名无效，请以版本文件名重新导入", 409)
+                source = self._model_source(item)
             if item:
+                if valid_model_name(item["name"]):
+                    destination = self.directory / "models" / slot / item["name"]
+                    desired = str(destination)
                 require(item["contract"]["training"] in (self.training()[0], self.training(legacy=True)[0]),
                         "训练配置已变化，请重新核对模型", 409)
                 self._check_model_paths((destination, source))
@@ -987,9 +1081,16 @@ class Application:
                 require(hashlib.sha256(data).hexdigest() == item["sha256"], "模型文件校验失败", 409)
                 check_onnx(data)
                 if source != destination:
-                    # Preserve the flat file while a previous binding or rollback can still refer to it.
+                    # Legacy paths may still be used by the current configuration or rollback.
+                    require(not any(str(destination) in map(str, self._model_paths(other)) for other in self.index["models"]
+                                    if other["id"] != item["id"]), "该槽位已有同名版本，请更换模型文件名", 409)
                     require(shutil.disk_usage(self.directory).free > len(data) + 64 * 1024 * 1024, "板端可用存储不足", 409)
                     self._write_named_model(destination, data)
+                    if item.get("layout") != "slot":
+                        replacement_index = {**self.index, "models": [
+                            {**entry, "layout": "slot"} if entry["id"] == item["id"] else entry for entry in self.index["models"]]}
+                        json_write(self.directory / "index.json", replacement_index)
+                        self.index = replacement_index
             calibration = policy.get("stand_calibration")
             if slot == "stand" and calibration and str(calibration).lower() != "none":
                 target = destination or Path("/opt/robot/daemon/current/policies") / DEFAULT_MODELS["stand"]
@@ -997,39 +1098,35 @@ class Application:
                 require(target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected,
                         "起身模型与现有站姿标定文件不匹配", 409)
             if policy.get(slot) == desired:
-                return {"models": self.model_status(), "message": "该槽位已经指向所选模型"}
+                if rollback:
+                    json_write(self.directory / "model-rollback.json",
+                               {**record, "applied": desired, "previous": policy.get(slot), "rolled_back": True})
+                return {"models": self.model_status(), "slot": slot, "message": "该槽位已经指向所选模型"}
             replacement = edit_toml(old, "policy", {slot: desired})
             protected = immutable(self.config) if not self.backend.simulated else False
             with self.lock:
                 require(not self.power_pending, "设备正在重启或关机", 409)
                 require(not self.maintenance, "存在未完成的模型事务，请先在板端恢复", 409)
-                if self.models_only:
-                    speech = self.backend.rpc("robot.speech")
-                    require(speech.get("enabled") is False, "请先关闭板载语音，再应用模型", 409)
+                self._disable_native_speech()
                 self.voice_enabled = False
                 self._close_speech()
                 self._stop_audio()
                 self._release()
-                self.backend.rpc("robot.relax")
                 self.maintenance = True
             try:
-                self._wait_health(timeout=5)
-                if self.models_only:
-                    gate = self.backend.rpc("robot.safeToRestart")
-                    require(gate.get("safe") is True, gate.get("reason") or "设备未确认可以安全重启", 409)
+                self._prepare_model_restart()
                 require(self.config_bytes() == old, "配置在准备期间已改变，请重新读取", 409)
                 atomic_write(self.directory / "model-before-apply.toml", old)
                 had_config = self.config.exists()
                 json_write(journal, {"phase": "applying", "immutable": protected,
                                      "previously_present": had_config, "slot": slot})
                 try:
+                    # Once systemd has stopped the old controller, it can no longer use this binding.
                     self.backend.unit("stop", "robotd")
                     require(self.config_bytes() == old, "配置在停止服务期间已改变", 409)
                     write_config(self.config, replacement, protected)
-                    self.backend.unit("start", "robotd")
-                    self._wait_health(healthy=True, timeout=15)
+                    loaded = self._start_model_service(slot, policy, desired)
                     require(self.config_bytes() == replacement, "应用期间配置已变化", 409)
-                    loaded = self._verify_model(slot, policy, desired)
                     json_write(self.directory / "model-rollback.json",
                                {"slot": slot, "previous": policy.get(slot), "applied": desired, "rolled_back": rollback,
                                 "training": self.training()[0]})
@@ -1044,23 +1141,22 @@ class Application:
                             self.config.unlink()
                     elif protected and not immutable(self.config):
                         subprocess.run(["chattr", "+i", "--", str(self.config)], check=True, capture_output=True)
-                    self.backend.unit("start", "robotd")
-                    self._wait_health(healthy=True, timeout=15)
+                    self._start_model_service(slot, policy, policy.get(slot))
                     journal.unlink()
-                    raise ApiError(f"模型应用失败，已恢复旧配置并保持卸力：{error}", 409) from error
+                    raise ApiError(f"模型应用失败，已恢复旧配置：{error}", 409) from error
                 journal.unlink()
             finally:
                 with self.lock:
                     self.maintenance = journal.exists()
-            message = "模型配置已保存并保持卸力。" + ("当前模式已确认加载。" if loaded else "目标槽位在当前模式下未加载。")
-            return {"models": self.model_status(), "voice": self.voice_status(), "message": message}
+            message = "模型配置已保存。" + ("当前模式已加载所选文件。" if loaded else "当前模式尚未加载该槽位。")
+            return {"models": self.model_status(), "slot": slot, "voice": self.voice_status(), "message": message}
         finally:
             self.file_lock.release()
 
     def _verify_model(self, slot, policy, desired):
         status = self.backend.rpc("robot.mode")
         mode = status.get("mode")
-        require(not status.get("switching") and mode in ("walk", "roller", "rollers"), "未能验证 robotd 的当前模式", 409)
+        require(not status.get("switching") and mode in ("walk", "roller", "rollers"), "正在等待运动服务报告当前模式", 503)
         rolling = mode in ("roller", "rollers")
         if policy.get("enabled", True) is False or (slot == "walk" and rolling) or (slot == "roller" and not rolling):
             return False
@@ -1068,11 +1164,14 @@ class Application:
         if rolling and slot in ("stand", "ground_pick"):
             default = None if slot == "stand" else "roller_crouch.onnx"
         expected = default if desired is None else (None if desired.lower() == "none" else Path(desired).name)
-        if self.backend.simulated:
-            return expected is not None
-        report = self.backend.rpc("robot.subscribe", {"hz": 1})
-        require(not report.get("unavailable") and report.get("walk" if slot == "roller" else slot) == expected,
-                report.get("unavailable") or "robotd 返回的已加载模型与所选槽位不一致", 409)
+        health = self.backend.rpc("robot.health")
+        if not self.backend.simulated:
+            report = self.backend.rpc("robot.subscribe", {"hz": 1})
+            require(not report.get("unavailable"), report.get("unavailable"), 409)
+            require(report.get("walk" if slot == "roller" else slot) == expected, "robotd 返回的已加载模型与所选槽位不一致", 409)
+        if health.get("degraded") is True:
+            return False
+        require(health.get("healthy") is True, health.get("reason") or "等待运动服务完成模型加载", 503)
         return expected is not None
 
     def delete_file(self, category, item_id):
@@ -1093,13 +1192,13 @@ class Application:
                 require(not self.playing or self.playing.get("id") != item_id, "播放中的文件不可删除", 409)
             replacement = {**self.index, category: [entry for entry in self.index[category] if entry["id"] != item_id]}
             if category == "models":
-                named, legacy = self._model_paths(item)
-                self._check_model_paths((named, legacy))
+                paths = self._model_paths(item)
+                self._check_model_paths(paths)
                 staged = {}
                 try:
-                    for path in dict.fromkeys((named, legacy)):
+                    for path in paths:
                         if path.is_file():
-                            retired = path.with_suffix(".deleting") if path == legacy else path.parent / ".deleting"
+                            retired = path.parent / (".deleting" if path.parent.name == item_id else item_id + ".deleting")
                             path.replace(retired)
                             staged[path] = retired
                             sync_directory(path.parent)
@@ -1113,8 +1212,8 @@ class Application:
                 self.index = replacement
                 for retired in staged.values():
                     retired.unlink()
-                if named in staged and named != legacy:
-                    named.parent.rmdir()
+                    if retired.parent.name == item_id:
+                        retired.parent.rmdir()
             else:
                 path = self._audio_path(item)
                 json_write(self.directory / "index.json", replacement)
@@ -1288,12 +1387,7 @@ class Application:
                 try:
                     self._close_speech()
                     self._stop_audio()
-                    try:
-                        speech = self.backend.rpc("robot.speech", {"enabled": False})
-                        require(speech.get("enabled") is False, "板载语音未确认关闭，请稍后重试", 409)
-                    except ApiError as error:
-                        if error.code != -32601:
-                            raise
+                    self._disable_native_speech()
                 finally:
                     self.backend.rpc("robot.stop")
                 submitted = True
@@ -1385,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return app.status()
             if path == "/api/models":
-                return app.model_status()
+                return app.model_status(with_loaded=True)
             if path == "/api/audio":
                 return app.audio_status()
             if path == "/api/detection":
@@ -1577,7 +1671,7 @@ def model_request(operation, body, directory=WEB_MODELS, config=BOARD_CONFIG, ba
         app = Application(directory, config, Path("/"), backend, models_only=True)
         if operation == "list":
             with model_lock(config.parent / ".duck-model.lock"):
-                return app.model_status()
+                return app.model_status(with_loaded=True)
         require(not app.maintenance, "模型事务尚未完成，请在板端恢复", 409)
         if operation == "upload":
             with model_lock(config.parent / ".duck-model.lock"):

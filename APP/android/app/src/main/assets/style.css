@@ -42,3 +42,4 @@
 .voice-table th { color: var(--mint); }
 
 .audio-heading-tools{display:flex;gap:14px}.sound-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.sound-entry{display:flex;flex-direction:column;gap:5px;background:#10212b;border:1px solid var(--line);border-radius:12px;padding:8px;min-width:0}.sound-entry small{font-size:10px;color:var(--muted);line-height:1.5;overflow-wrap:anywhere;min-height:30px;padding:0 3px}.sound-grid .audio-play{font-size:12px}.sound-grid .audio-manage{background:transparent;color:var(--mint);padding:5px;min-height:32px;font-size:11px}.sound-grid .audio-restore{color:var(--orange)}.audio-file{flex-wrap:wrap}.audio-file>div:first-child{flex-basis:100%}.audio-file-tools{display:flex;justify-content:flex-end;gap:8px;width:100%}@media(min-width:620px){.sound-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.audio-file>div:first-child{flex-basis:0}.audio-file-tools{width:auto}}
+.model-files dd{min-width:0;overflow-wrap:anywhere}

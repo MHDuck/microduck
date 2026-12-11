@@ -35,7 +35,7 @@ master 的 `cached_battery_v` 来自 robotd 已有的舵机总线电压平滑值
 ```powershell
 python -X utf8 scripts/analyze-walk-testlog.py 'logs/实际文件名.jsonl' > walk-report.md
 # 可选。用日志内 SHA-256 匹配的 ONNX 离线重放，环境需已有 numpy 和 onnxruntime。
-python -X utf8 scripts/analyze-walk-testlog.py 'logs/实际文件名.jsonl' --model policies/rollerswalk_v1.0.onnx
+python -X utf8 scripts/analyze-walk-testlog.py 'logs/实际文件名.jsonl' --model policies/rollerswalk_v1.18.onnx
 ```
 
 每条 Walk 记录有 Unix 微秒时间戳、单调时间、帧号、模型路径及 SHA-256。每段连接开头记录 robotd 版本、编译身份和舵机顺序。`observation` 是送入模型的 61 个原始 `f32`，`action` 是返回的 14 个原始 `f32`。位置、速度、上一拍动作和指令分别在观测索引 `6..20`、`20..34`、`34..48`、`48..61`，区间右端不含。JSON 把非有限浮点值表示为 `null`，推理出错时记录错误。

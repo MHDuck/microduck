@@ -154,6 +154,16 @@ pub trait RobotIo {
     /// walking policy or energising the other fourteen joints.
     fn write_joint(&mut self, joint: usize, target: f64) -> Result<()>;
 
+    /// Send an absolute goal with a servo-side velocity limit, if the bus supports it.
+    fn write_profiled_joint(
+        &mut self,
+        _joint: usize,
+        _target: f64,
+        _speed_rad_s: f64,
+    ) -> Option<Result<()>> {
+        None
+    }
+
     /// Enable or disable torque on one joint only.
     fn set_joint_torque(&mut self, joint: usize, on: bool) -> Result<()>;
 

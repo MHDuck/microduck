@@ -153,7 +153,10 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
                 return Err(e);
             }
         };
-        if self.config.overcurrent_protection && !self.standup_active && self.protection.is_none() {
+        if self.config.overcurrent_protection
+            && !self.standup_active
+            && self.protection != Some(Limit::Overcurrent)
+        {
             let total_a = sensors.input_current_a.unwrap_or_else(|| {
                 sensors.currents_ma.iter().map(|v| v.abs()).sum::<f64>() / 1000.0
             });
@@ -164,8 +167,12 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             }
             if self.overcurrent_ticks >= self.config.overcurrent_debounce_ticks.max(1) {
                 self.protection = Some(Limit::Overcurrent);
-                tracing::error!(total_a, cutoff_a = self.config.overcurrent_cutoff_a,
-                    "overcurrent protection latched; restart robotd after clearing the fault");
+                self.protection_torque_off = false;
+                tracing::error!(
+                    total_a,
+                    cutoff_a = self.config.overcurrent_cutoff_a,
+                    "overcurrent protection latched; restart robotd after clearing the fault"
+                );
             }
         }
         Ok(sensors)
@@ -286,7 +293,9 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     ///  - A latched protection refuses torque-on until the daemon is restarted.
     pub fn set_torque(&mut self, on: bool) -> Result<(), IoError> {
         if on && self.protection.is_some() {
-            return Err(IoError::Bus("safety protection latched; restart robotd after clearing the fault".into()));
+            return Err(IoError::Bus(
+                "safety protection latched; restart robotd after clearing the fault".into(),
+            ));
         }
         tracing::warn!(on, "torque");
         self.io.set_torque(on)?;
@@ -308,6 +317,47 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
 
     pub fn calibrate_servos(&mut self) -> Result<(), IoError> {
         self.io.calibrate_servos()
+    }
+
+    /// Only the exclusive joint adjustment session may move a selected servo during a fall latch.
+    pub fn adjust_profiled_joint(
+        &mut self,
+        joint: usize,
+        target: f64,
+        speed_rad_s: f64,
+        enable: bool,
+    ) -> Option<Result<(), IoError>> {
+        if self.protection == Some(Limit::Overcurrent) {
+            return Some(Err(IoError::Bus("overcurrent protection latched".into())));
+        }
+        if !target.is_finite() || !speed_rad_s.is_finite() || speed_rad_s <= 0.0 {
+            return Some(Err(IoError::Bus(
+                "invalid profiled joint target or speed".into(),
+            )));
+        }
+        let result = self.io.write_profiled_joint(
+            joint,
+            target.clamp(ACTUATOR_MIN, ACTUATOR_MAX),
+            speed_rad_s,
+        )?;
+        Some(result.and_then(|()| {
+            if enable {
+                self.io.set_joint_torque(joint, true)
+            } else {
+                Ok(())
+            }
+        }))
+    }
+
+    pub fn adjust_joint(&mut self, joint: usize, target: f64, enable: bool) -> Result<(), IoError> {
+        if self.protection == Some(Limit::Overcurrent) {
+            return Err(IoError::Bus("overcurrent protection latched".into()));
+        }
+        self.write_joint(joint, target)?;
+        if enable {
+            self.io.set_joint_torque(joint, true)?;
+        }
+        Ok(())
     }
 
     /// Command one isolated joint through the same finite/range checks as a full target set.
@@ -579,6 +629,27 @@ mod tests {
     }
 
     #[test]
+    fn fall_latch_allows_only_manual_adjustment_and_overcurrent_still_cuts_torque() {
+        let mut s = current_limited();
+        s.latch_fall_protection();
+        s.enforce_protection().unwrap();
+        assert!(s.set_torque(true).is_err());
+        assert!(s.set_joint_torque(5, true).is_err());
+        s.adjust_joint(5, 0.1, true).unwrap();
+        assert_eq!(s.io().last_joint_torque, Some((5, true)));
+        assert_eq!(s.protection(), Some(Limit::FallProtection));
+
+        s.read().unwrap();
+        s.read().unwrap();
+        assert_eq!(s.protection(), Some(Limit::Overcurrent));
+        assert!(s.adjust_joint(5, 0.2, false).is_err());
+        assert_eq!(s.io().last_joint_written, Some((5, 0.1)));
+        s.enforce_protection().unwrap();
+        assert_eq!(s.io().torque_writes, 2);
+        assert_eq!(s.io().torque, Some(false));
+    }
+
+    #[test]
     fn standup_restores_fall_protection_and_preserves_timeout_latch() {
         let mut s = safety();
         s.config.fall_protection = true;
@@ -652,7 +723,11 @@ mod tests {
 
         assert_eq!(safety.io().last_joint_torque, Some((mouth, true)));
         assert_eq!(safety.io().last_joint_written, Some((mouth, 0.25)));
-        assert_eq!(safety.io().writes, 0, "the full 15-joint path must stay idle");
+        assert_eq!(
+            safety.io().writes,
+            0,
+            "the full 15-joint path must stay idle"
+        );
         assert_eq!(
             safety.io().torque_writes,
             0,

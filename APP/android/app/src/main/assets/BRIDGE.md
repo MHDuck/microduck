@@ -44,7 +44,9 @@ UI不持久化PIN、Wi-Fi密码和HTTP token。默认模式读取网页给出的
 
 0.1.16 控制页新增行走/轮滑模式。默认网页连接先发送 `robot.stop {}`，再发送 `robot.setMode {mode:"roller"}` 或 `{mode:"walk"}`；扩展服务统一使用控制命令 `{kind:"mode",mode:"roller"|"walk"}`，复用 `app.control` / `POST /api/control` 的鉴权、单调序号及前台检查。板载语音关闭后才允许切换。`accepted:true` 只代表请求已提交，只有最新 `/api/status` 中 `mode.mode` 与目标一致且遥测未过期才显示完成；最多等待 20 秒，不自动重发。运动清零、取消旧手机语音，切换期间暂停摇杆；连接/生命周期变化丢弃旧结果。`mode` 为传输模式之外的运动模式，线上规范名称仍是单数 `roller`。
 
-0.1.3 的全部舵机面板使用 `servo-control.js`，直接复用已连接的 RTC 调用 `robot.joints`；不增加原生op、不切换到独占串口的servo-web。status查询不写入；勾选只begin/解锁，应用才set单ID/radians。begin须板端确认已卸力/新鲜读数/语音关闭；后续消息携带token与递增seq，取消勾选或离开页面release。APP约400–500ms心跳，板端租约1500ms；不把目标值显示成实时位置。连接中断、后台、失败或旧应答都不能恢复已取消的选中。旧固件方法不存在时仅此面板禁用写入。
+全部舵机面板复用 RTC 的 `robot.joints`。勾选发送 `begin` 解锁，点「应用」才发送 `set` 和选中舵机的 ID、目标弧度。板端在开机待命、主动卸力或倾倒保护暂停策略时允许接管。实测角度缺失时继续接受目标。写入和心跳携带会话 token 及递增 seq，丢失回包时在 1500 毫秒租约内按 500 毫秒间隔重试同一请求。退出、后台或断开连接会释放本次会话。「功能 → 一键校零」经姿势确认后单次调用 `robot.calibrateServos`。
+
+`GET /api/models` 返回所选槽位的配置和板端实际加载的文件名。新文件保存在 `models/<动作槽>/<原文件名>`。控件使用文件名展示版本。上传、应用和回滚继续使用现有鉴权及 API 字段。
 
 0.1.5 默认网页模式使用 `robot.audio` 的 `status/play/stop`，播放参数为 `tag` 和布尔值 `mouth`；旧板端缺接口时保留 `robot.sound` 纯声音播放，并禁用未支持的联动/停止。张嘴/闭嘴使用 `robot.mouth{open:1/0}`，仍显示独立遥测角度。电源经过APP确认后只发一次 `system.reboot` 或 `robot.shutdown`；扩展模式映射至鉴权的 `POST /api/system/power{action:"reboot"|"shutdown"}`。电源请求不增加任意RPC或原生shell入口，断线不自动重试。
 

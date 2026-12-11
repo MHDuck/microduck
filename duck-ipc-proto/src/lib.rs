@@ -2020,6 +2020,9 @@ pub struct JointsResult {
     pub token: Option<String>,
     pub lease_ms: u64,
     pub fresh: bool,
+    /// Why the control loop cannot grant a new adjustment session, if blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
     pub joints: Vec<JointStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -2547,8 +2550,8 @@ pub struct SafeToRestartResult {
 pub struct HealthResult {
     pub healthy: bool,
     /// All joints, including the beak, have successfully been commanded torque-off.
-    /// False includes unknown state, a stale loop, and failed bus operations. Older
-    /// daemons omit this field, so clients must require explicit `true` before replacing models.
+    /// False includes unknown state, a stale loop, and failed bus operations.
+    /// Older daemons omit this telemetry field.
     #[serde(default)]
     pub torque_off: bool,
     /// Set when the reason is a property of the *board*, not of the running release.

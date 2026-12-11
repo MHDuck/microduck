@@ -225,8 +225,8 @@ sudo journalctl -u robotd -n 40 --no-pager -o cat
 ```toml
 [policy]
 mode = "walk"
-walk = "/opt/robot/daemon/current/policies/walk_v2.9.onnx"
-roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
+walk = "/opt/robot/daemon/current/policies/walk_v2.14.onnx"
+roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.18.onnx"
 ```
 
 先将新 `robotd`、`mediad`、键盘脚本、配置和模型一起部署；仅上传 ONNX 或只更新 APP
@@ -236,7 +236,7 @@ roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
 
 装好轮滑鞋并支撑机器人后，在 `keyboard-control.py` 长按 **M 3 秒**，或点击网页 / APP 的
 **轮滑（rollers）** 按钮。客户端先停止移动，等待模式确认；完成后应显示轮滑模式，活动
-运动模型为 `rollerswalk_v1.0.onnx`。再次长按 M 或点击步行可切回 `walk_v2.9.onnx`。
+运动模型为 `rollerswalk_v1.18.onnx`。再次长按 M 或点击步行可切回 `walk_v2.14.onnx`。
 切换只影响本次运行，重启仍使用配置中的 `mode`。
 
 第三方客户端在 WebRTC `control` DataChannel 上依次发送（8443 WebSocket 仅用于信令）：

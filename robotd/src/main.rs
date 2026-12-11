@@ -18,6 +18,7 @@
 //! publishes and never calls into the loop — a wedged loop reports itself unhealthy rather
 //! than hanging the caller.
 
+mod audio;
 #[cfg(target_os = "linux")]
 mod bno085;
 mod chorale;
@@ -33,7 +34,6 @@ mod sound;
 mod speech;
 #[cfg(feature = "testlog")]
 mod testlog;
-mod audio;
 mod theremin;
 mod torque;
 
@@ -54,7 +54,7 @@ use duck_control::fall::{FallPredictor, FallPredictorConfig};
 use duck_control::io::{ImuIo, RobotIo};
 use duck_control::obs::{BodyPose, Command as PolicyCommand};
 use duck_control::policy::{DEFAULT_STANDING_THRESHOLD, Policy, PolicyPaths};
-use duck_control::safety::{Safety, SafetyConfig};
+use duck_control::safety::{Limit, Safety, SafetyConfig};
 use duck_control::{DEFAULT_POSITION, FakeImu, FakeIo, ImuData, NUM_JOINTS};
 use duck_ipc_proto as proto;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -860,9 +860,10 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
         tracing::error!(error = %e, gain = params.gain(), "cannot set the position gain");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = io.read().and_then(|sensors| {
-        io.write(&duck_control::JointTargets::new(sensors.positions))
-    }) {
+    if let Err(e) = io
+        .read()
+        .and_then(|sensors| io.write(&duck_control::JointTargets::new(sensors.positions)))
+    {
         tracing::error!(error = %e, "cannot prepare the current pose");
         return ExitCode::FAILURE;
     }
@@ -1068,6 +1069,17 @@ impl RobotIo for BusIo {
         match self {
             BusIo::Ft(b) => b.write_joint(joint, target),
             BusIo::Dxl(b) => b.write_joint(joint, target),
+        }
+    }
+    fn write_profiled_joint(
+        &mut self,
+        joint: usize,
+        target: f64,
+        speed_rad_s: f64,
+    ) -> Option<duck_control::io::Result<()>> {
+        match self {
+            BusIo::Ft(b) => b.write_profiled_joint(joint, target, speed_rad_s),
+            BusIo::Dxl(_) => None,
         }
     }
     fn set_joint_torque(&mut self, joint: usize, on: bool) -> duck_control::io::Result<()> {
@@ -1296,9 +1308,7 @@ fn try_open_imu(bus: &std::path::Path, address: u8, mount: [f64; 4]) -> Option<I
 
 /// Open and verify the bus, waiting for a robot to answer.
 ///
-/// Same reasoning as [`adopt_startup_pose`], one step earlier: an unpowered board cannot
-/// pass `check_registers`, and that is a condition someone fixes by flipping a switch, not
-/// one to abandon the control loop over.
+/// An unpowered board cannot pass `check_registers`. Retry when servo power returns.
 ///
 /// Returns `None` only if shutdown is requested while waiting.
 async fn open_bus_waiting(port: &str, driver: Driver, state: &RobotState) -> Option<BusIo> {
@@ -1384,24 +1394,6 @@ const STARTUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Log one waiting line, then one every this many attempts — about one per 30 s.
 const STARTUP_READ_LOG_EVERY: u32 = 30;
 
-/// Adopt the pose the robot is already in, waiting for the bus to answer.
-///
-/// Never move on start: the servos hold their last commanded goal while this process is
-/// dead, so a restart mid-update leaves a standing robot standing, with no gap. That
-/// requires a successful read, so there is nothing to command until one lands.
-///
-/// This used to be a single read that logged and returned on failure — which killed the
-/// control thread for the life of the process. `robotd` stayed up and kept answering the
-/// socket, so a board booted before its servos were powered was permanently inert: powering
-/// them changed nothing and only `systemctl restart robotd` helped, with no hint anywhere
-/// that a restart was what was needed. Retrying makes the ordinary order of operations —
-/// power the board, then power the servos — just work.
-///
-/// Read through `Safety` rather than the bus directly: safety owns the only `RobotIo`, so
-/// this is the only way to reach it, and going through it keeps that invariant intact even
-/// for the one read that happens before the loop starts.
-///
-/// Returns `None` only if shutdown is requested while waiting.
 /// How far the robot has got towards being drivable.
 ///
 /// This is what made pressing Start on a fresh robot do nothing visible: the policy ran, the loop
@@ -1448,51 +1440,6 @@ impl Bringup {
         }
         Some(target)
     }
-}
-
-async fn adopt_startup_pose<T: RobotIo, U: ImuIo>(
-    safety: &mut Safety<T, U>,
-    state: &RobotState,
-    period: Duration,
-) -> Option<[f64; NUM_JOINTS]> {
-    let mut attempt = 0u32;
-
-    while !state.shutdown.load(Ordering::Relaxed) {
-        match safety.read() {
-            Ok(sensors) => {
-                state.startup_bus_failures.store(0, Ordering::Relaxed);
-                if attempt > 0 {
-                    // Only worth a line if it had to wait — otherwise "control loop running"
-                    // below already says everything, and this would just double it.
-                    tracing::warn!(
-                        attempt,
-                        hz = 1.0 / period.as_secs_f64(),
-                        "the motor bus answered; holding the pose found at startup"
-                    );
-                }
-                return Some(sensors.positions);
-            }
-            Err(e) => {
-                attempt += 1;
-                state.hardware_diagnostics.store(Some(Arc::new(
-                    diagnostics::Snapshot::waiting(true, &safety.servo_read_failures()),
-                )));
-                // Published before sleeping, so `robot.health` can name the cause on the
-                // very first failure rather than after the first log line.
-                state.startup_bus_failures.store(attempt, Ordering::Relaxed);
-                if attempt == 1 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY) {
-                    tracing::warn!(
-                        error = %e,
-                        attempt,
-                        "no answer from the motor bus; waiting, not commanding anything"
-                    );
-                }
-                tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
-            }
-        }
-    }
-
-    None
 }
 
 /// The tick.
@@ -1645,37 +1592,12 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         "fall protection settings"
     );
 
-    let Some(mut hold) = adopt_startup_pose(&mut safety, &state, period).await else {
-        return;
-    };
-
-    // Was the robot powered on already sitting? A seated duck has hips and knees folded
-    // far from the standing pose. If so, the first bring-up rises via the sitstand network
-    // instead of dragging the legs through the linear ramp — the ramp is for a robot that
-    // is roughly standing.
-    const LEG_JOINTS: [usize; 10] = [0, 1, 2, 3, 4, 10, 11, 12, 13, 14];
-    let leg_deviation = LEG_JOINTS
-        .iter()
-        .map(|&j| (hold[j] - DEFAULT_POSITION[j]).abs())
-        .sum::<f64>()
-        / LEG_JOINTS.len() as f64;
-    let mut seated_boot = leg_deviation > SEATED_BOOT_RAD;
-    if seated_boot {
-        tracing::warn!(
-            deviation = format!("{leg_deviation:.2}"),
-            "seated boot detected — will stand up via the sitstand policy"
-        );
-    }
-
-    // Loaded once here and again on a mode switch — see `build_controller`.
-    let mut controller = build_controller(&policy_cfg, params.safety.limp_fall, &state);
-
-    tracing::warn!(
-        joints = NUM_JOINTS,
-        hz = 1.0 / period.as_secs_f64(),
-        driving = controller.is_some(),
-        "control loop running"
-    );
+    // Full-body control adopts a measured pose before it can issue a target.
+    // Manual joint requests use the same IO owner even while this first read is pending.
+    let mut awaiting_startup_pose = true;
+    let mut hold = DEFAULT_POSITION;
+    let mut seated_boot = false;
+    let mut controller: Option<Controller> = None;
 
     let mut ticker = tokio::time::interval(period);
     // `Skip`, not `Burst` and not `Delay`.
@@ -1749,7 +1671,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     // moving the IMU off the servo bus in the first place.
     let mut last_imu = ImuData::default();
     let mut imu_read_errors: u32 = 0;
-    let mut hardware_tracker = diagnostics::Tracker::new(Instant::now(), 1.0 / period.as_secs_f64());
+    let mut hardware_tracker =
+        diagnostics::Tracker::new(Instant::now(), 1.0 / period.as_secs_f64());
     let mut next_hardware_report = Instant::now();
 
     // Limp-fall (`[safety] limp_fall`): the predictor that sees a fall start, and where the
@@ -1860,17 +1783,6 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         tracing::warn!("chorale: this robot will sing with others");
     }
 
-    // Say hello in this robot's own voice as the control loop comes up, as the prototype
-    // does — the greet is also the audible "robotd is running" on a headless board. Its
-    // own switch, because the reason to want it gone (restarting the daemon all day) is
-    // not a reason to give up the triggers and the mic that `audio.enabled = false` takes
-    // with it.
-    if let Some(voice) = voice.as_mut()
-        && params.audio.greet
-    {
-        voice.play("greet", false);
-    }
-
     #[cfg(feature = "testlog")]
     let mut imu_monitor = testlog::ImuMonitor::default();
     while !state.shutdown.load(Ordering::Relaxed) {
@@ -1897,6 +1809,55 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 None
             }
         };
+
+        if awaiting_startup_pose
+            && let Some(sample) = fresh.as_ref()
+            && !state.joints.active()
+        {
+            hold = sample.positions;
+            state.startup_bus_failures.store(0, Ordering::Relaxed);
+            // Was the robot powered on already sitting? A seated duck has hips and knees folded
+            // far from the standing pose. If so, the first bring-up rises via the sitstand network
+            // instead of dragging the legs through the linear ramp — the ramp is for a robot that
+            // is roughly standing.
+            const LEG_JOINTS: [usize; 10] = [0, 1, 2, 3, 4, 10, 11, 12, 13, 14];
+            let leg_deviation = LEG_JOINTS
+                .iter()
+                .map(|&j| (hold[j] - DEFAULT_POSITION[j]).abs())
+                .sum::<f64>()
+                / LEG_JOINTS.len() as f64;
+            seated_boot = leg_deviation > SEATED_BOOT_RAD;
+            if seated_boot {
+                tracing::warn!(
+                    deviation = format!("{leg_deviation:.2}"),
+                    "seated boot detected — will stand up via the sitstand policy"
+                );
+            }
+
+            // Loaded once here and again on a mode switch — see `build_controller`.
+            controller = build_controller(&policy_cfg, params.safety.limp_fall, &state);
+
+            tracing::warn!(
+                joints = NUM_JOINTS,
+                hz = 1.0 / period.as_secs_f64(),
+                driving = controller.is_some(),
+                "control loop running"
+            );
+            // Say hello in this robot's own voice as the control loop comes up, as the prototype
+            // does — the greet is also the audible "robotd is running" on a headless board. Its
+            // own switch, because the reason to want it gone (restarting the daemon all day) is
+            // not a reason to give up the triggers and the mic that `audio.enabled = false` takes
+            // with it.
+            if let Some(voice) = voice.as_mut()
+                && params.audio.greet
+            {
+                voice.play("greet", false);
+            }
+            awaiting_startup_pose = false;
+            window_start = Instant::now();
+            ticker.reset_immediately();
+            continue;
+        }
 
         // Fuse the IMU sample into the same tick's [`Sensors`]. The IMU lives on its own I²C
         // bus, so a failed read must degrade the tick rather than fail it: keep the last good
@@ -1974,12 +1935,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             fresh.as_ref().map(|sample| &sample.positions),
         );
         if tick_start >= next_hardware_report {
-            state
-                .hardware_diagnostics
-                .store(Some(Arc::new(hardware_tracker.snapshot(
-                    tick_start,
-                    &safety.servo_read_failures(),
-                ))));
+            state.hardware_diagnostics.store(Some(Arc::new(
+                hardware_tracker.snapshot(tick_start, &safety.servo_read_failures()),
+            )));
             next_hardware_report = tick_start + Duration::from_millis(200);
         }
 
@@ -1999,29 +1957,37 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 .publish(voice.status(state.has_voice || state.audio_enabled));
         }
 
-        let can_service_joints = state.torque_off.load(Ordering::SeqCst)
-            && bringup == Bringup::Limp
-            && !intents.enabled()
-            && !state.speech.enabled()
-            && safety.protection().is_none()
-            && !powered_off
-            && shutdown_sit.is_none()
-            && mode_change.is_none();
+        let protection = safety.protection();
+        let fall_paused = protection == Some(Limit::FallProtection)
+            || safety.fall_protection_deadline().is_some()
+            || limp_fall != LimpFall::Idle;
+        let joints_blocked = if protection == Some(Limit::Overcurrent) {
+            Some("过流保护已锁定，请检查舵机和供电")
+        } else if powered_off || shutdown_sit.is_some() || state.shutdown.load(Ordering::Relaxed) {
+            Some("鸭子正在关机")
+        } else if mode_change.is_some() || state.mode_switching.load(Ordering::Relaxed) {
+            Some("正在切换运动模式，请等待完成")
+        } else if stand_up_until.is_some() || intents.power_transition_pending() {
+            Some("正在切换舵机控制状态，请稍候")
+        } else if !fall_paused && matches!(bringup, Bringup::Homing { .. }) {
+            Some("整机正在回到初始姿势，请等待完成或卸力")
+        } else if !fall_paused && intents.enabled() && controller.is_some() {
+            Some("ONNX 策略正在控制舵机，请先卸力")
+        } else {
+            None
+        };
         if state.joints.run_calibration(|| {
-            if !can_service_joints
-                || fresh.is_none()
-                || stand_up_until.is_some()
-                || safety.fall_protection_deadline().is_some()
-                || state.shutdown.load(Ordering::Relaxed)
-                || state.mode_switching.load(Ordering::Relaxed)
-                || intents.power_transition_pending()
-                || intents.snapshot().mouth_generation != last_mouth_generation
-                || state.audio.while_idle(|| ()).is_none()
-            {
-                return proto::IntentResult::refused(
-                    "请先停止动作和语音，确认所有舵机已卸力且读数正常，再校零",
-                );
+            if let Some(reason) = joints_blocked {
+                return proto::IntentResult::refused(reason);
             }
+            if bringup != Bringup::Limp {
+                return proto::IntentResult::refused("一键校零前请托稳鸭子、卸力并摆好官方零位");
+            }
+            if fresh.is_none() {
+                return proto::IntentResult::refused("舵机位置读数中断，未开始校零");
+            }
+            state.audio.cancel();
+            last_mouth_generation = intents.snapshot().mouth_generation;
             let result = safety.calibrate_servos();
             // A failed operation may already have changed some joints' encoder offsets.
             coast = Coast::new();
@@ -2042,9 +2008,21 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
         // This branch owns the bus until its selected joints are confirmed off. No normal
         // policy, HOME ramp or independent mouth writer runs during a debug lease.
+        let mut released_for_adjustment = false;
         if state
             .joints
-            .prepare(fresh.as_ref(), can_service_joints, tick_start)
+            .prepare(fresh.as_ref(), joints_blocked, tick_start, || {
+                let must_release =
+                    bringup != Bringup::Limp || !state.torque_off.load(Ordering::SeqCst);
+                bringup = Bringup::Limp;
+                limp_fall = LimpFall::Idle;
+                intents.set_enabled(false);
+                if must_release {
+                    safety.set_torque(false)?;
+                    released_for_adjustment = true;
+                }
+                Ok(())
+            })
         {
             if imu_read_errors == 0
                 && let Some(sample) = fresh.as_ref()
@@ -2052,9 +2030,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 safety.observe(sample, period);
             }
             safety.update_fall_protection(tick_start, standup_timeout);
-            state
-                .joints
-                .tick(&mut safety, fresh.is_some(), period, tick_start);
+            // Finish the torque handoff before the next tick writes a selected target.
+            if !released_for_adjustment {
+                state
+                    .joints
+                    .tick(&mut safety, fresh.is_some(), period, tick_start);
+            }
+            intents.manual_input();
             intents.stop();
             intents.set_enabled(false);
             intents.set_head([0.0; 4]);
@@ -2159,6 +2141,21 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 window_ticks = 0;
                 publish_slow_sensors(&mut safety, &state);
             }
+            continue;
+        }
+
+        if awaiting_startup_pose {
+            state.startup_bus_failures.store(
+                state.consecutive_errors.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            state
+                .hardware_diagnostics
+                .store(Some(Arc::new(diagnostics::Snapshot::waiting(
+                    true,
+                    &safety.servo_read_failures(),
+                ))));
+            tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
             continue;
         }
 
@@ -3234,9 +3231,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             bringup = Bringup::Ready;
             hold = DEFAULT_POSITION;
         }
-        state
-            .homed
-            .store(protection.is_none() && bringup == Bringup::Ready, Ordering::Relaxed);
+        state.homed.store(
+            protection.is_none() && bringup == Bringup::Ready,
+            Ordering::Relaxed,
+        );
 
         // The policy must not start on an unconverged orientation filter — the first
         // seconds of projected gravity are whatever the filter is mid-way through deciding,
@@ -4293,7 +4291,7 @@ async fn handle(
 
         let response = match call {
             Ok(proto::Call::RobotCalibrateServos) => {
-                proto::Response::ok(Some(id), &request_servo_calibration(&state, &intents).await)
+                proto::Response::ok(Some(id), &request_servo_calibration(&state).await)
             }
             Ok(call) => dispatch(&state, &intents, id, &call),
             Err(e) => proto::Response::err(Some(id), e),
@@ -4302,10 +4300,7 @@ async fn handle(
     }
 }
 
-async fn request_servo_calibration(state: &RobotState, intents: &Intents) -> proto::IntentResult {
-    if !state.torque_off.load(Ordering::SeqCst) || intents.enabled() || state.speech.enabled() {
-        return proto::IntentResult::refused("请先关闭板载语音，托稳鸭子并卸力，再摆好官方零位");
-    }
+async fn request_servo_calibration(state: &RobotState) -> proto::IntentResult {
     let reply = match state.joints.request_calibration() {
         Ok(reply) => reply,
         Err(reason) => return proto::IntentResult::refused(reason),
@@ -4391,16 +4386,7 @@ fn dispatch(
     call: &proto::Call,
 ) -> proto::Response {
     if let proto::Call::RobotJoints(params) = call {
-        return proto::Response::ok(
-            Some(id),
-            &state.joints.request(
-                params,
-                state.torque_off.load(Ordering::SeqCst)
-                    && !intents.enabled()
-                    && !state.speech.enabled()
-                    && !state.protection_latched.load(Ordering::Relaxed),
-            ),
-        );
+        return proto::Response::ok(Some(id), &state.joints.request(params));
     }
     if let proto::Call::RobotAudio(params) = call {
         return proto::Response::ok(
@@ -4533,7 +4519,9 @@ fn dispatch(
                 proto::Skill::HopStable => policies.hop_stable.is_some(),
             };
             let result = if state.protection_latched.load(Ordering::Relaxed) {
-                proto::IntentResult::refused("safety protection latched; clear the fault and restart robotd")
+                proto::IntentResult::refused(
+                    "safety protection latched; clear the fault and restart robotd",
+                )
             } else if !configured {
                 proto::IntentResult::refused("no policy configured for that skill")
             } else {
@@ -4662,8 +4650,11 @@ fn dispatch(
             };
             let result = match target {
                 None => proto::IntentResult::refused("mode must be \"walk\" or \"roller\""),
-                Some(_) if state.protection_latched.load(Ordering::Relaxed) =>
-                    proto::IntentResult::refused("safety protection latched; clear the fault and restart robotd"),
+                Some(_) if state.protection_latched.load(Ordering::Relaxed) => {
+                    proto::IntentResult::refused(
+                        "safety protection latched; clear the fault and restart robotd",
+                    )
+                }
                 Some(_) if state.policies.load().walk.is_none() => proto::IntentResult::refused(
                     "no policy on this robot, so there is nothing to switch between",
                 ),
@@ -4811,7 +4802,9 @@ fn dispatch(
             // side restarting) and a stale one turns Start into a no-op every other press.
             let on = if p.toggle { !intents.enabled() } else { p.on };
             let result = if on && state.protection_latched.load(Ordering::Relaxed) {
-                proto::IntentResult::refused("safety protection latched; clear the fault and restart robotd")
+                proto::IntentResult::refused(
+                    "safety protection latched; clear the fault and restart robotd",
+                )
             } else {
                 intents.set_enabled(on);
                 // No init here: stopping is what returns the robot to its home pose (the
@@ -4840,7 +4833,9 @@ fn dispatch(
         // the bus — which is also why `robotd init` needs the daemon stopped and these do not.
         proto::Call::RobotInit => {
             let result = if state.protection_latched.load(Ordering::Relaxed) {
-                proto::IntentResult::refused("safety protection latched; clear the fault and restart robotd")
+                proto::IntentResult::refused(
+                    "safety protection latched; clear the fault and restart robotd",
+                )
             } else {
                 intents.request_init();
                 proto::IntentResult::accepted()
@@ -5104,18 +5099,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn calibration_requires_unloaded_servos_and_waits_for_bus_completion() {
+    async fn calibration_waits_for_the_bus_owner_and_blocks_motion() {
         let s = state();
         let intents = Intents::new();
-        assert!(!request_servo_calibration(&s, &intents).await.accepted);
-        assert!(!s.joints.calibrating());
 
-        s.torque_off.store(true, Ordering::SeqCst);
         for cancelled in [true, false] {
-            let (result, ()) = tokio::join!(request_servo_calibration(&s, &intents), async {
+            let (result, ()) = tokio::join!(request_servo_calibration(&s), async {
                 assert!(s.joints.calibrating());
                 assert!(!s.safe_to_restart().safe);
-                assert!(!request_servo_calibration(&s, &intents).await.accepted);
+                assert!(!request_servo_calibration(&s).await.accepted);
                 let init: proto::IntentResult =
                     dispatch(&s, &intents, proto::Id::Number(1), &proto::Call::RobotInit)
                         .result_as()
@@ -7136,6 +7128,17 @@ mod tests {
         intents: Arc<Intents>,
         period: Duration,
     ) {
+        control_loop_probe_with_params(io, imu, state, intents, Params::default(), period).await
+    }
+
+    async fn control_loop_probe_with_params<T: RobotIo, U: ImuIo>(
+        io: &mut T,
+        imu: &mut U,
+        state: Arc<RobotState>,
+        intents: Arc<Intents>,
+        params: Params,
+        period: Duration,
+    ) {
         struct BorrowedIo<'a, T>(&'a mut T);
         impl<T: RobotIo> RobotIo for BorrowedIo<'_, T> {
             fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
@@ -7147,11 +7150,7 @@ mod tests {
             fn write_joint(&mut self, joint: usize, target: f64) -> duck_control::io::Result<()> {
                 self.0.write_joint(joint, target)
             }
-            fn set_joint_torque(
-                &mut self,
-                joint: usize,
-                on: bool,
-            ) -> duck_control::io::Result<()> {
+            fn set_joint_torque(&mut self, joint: usize, on: bool) -> duck_control::io::Result<()> {
                 self.0.set_joint_torque(joint, on)
             }
             fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
@@ -7181,7 +7180,7 @@ mod tests {
             BorrowedImu(imu),
             state,
             intents,
-            Params::default(),
+            params,
             period,
             noop_poweroff(),
         )
@@ -7265,29 +7264,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joints_session_uses_only_selected_joint_and_exits_limp_without_home() {
-        let state = Arc::new(RobotState::new(&Params::default(), false, false));
+    async fn joints_session_can_take_over_at_boot_after_relax_and_in_fall_protection() {
+        for (relaxed, fallen, missing_at_boot) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            check_joints_session(relaxed, fallen, missing_at_boot).await;
+        }
+    }
+
+    async fn check_joints_session(relaxed: bool, fallen: bool, missing_at_boot: bool) {
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        params.audio.enabled = false;
+        params.safety.fall_protection = true;
+        params.safety.fall_hold_s = Some(0.02);
+        params.safety.auto_standup_timeout_s = 0.04;
+        let state = Arc::new(RobotState::new(&params, false, false));
         let intents = Arc::new(Intents::new());
         let loop_state = state.clone();
         let loop_intents = intents.clone();
         let task = tokio::spawn(async move {
-            let mut io = FakeIo::new().frozen();
-            control_loop_probe_with(
+            let mut io = FakeIo::new()
+                .frozen()
+                .failing_reads(u32::from(missing_at_boot));
+            let mut imu = FakeImu::new();
+            if fallen {
+                imu.set_imu(ImuData {
+                    gravity: [0.0, 1.0, 0.0],
+                    ..ImuData::default()
+                });
+            }
+            control_loop_probe_with_params(
                 &mut io,
-                &mut FakeImu::new(),
+                &mut imu,
                 loop_state,
                 loop_intents,
-                Duration::from_millis(2),
+                params,
+                Duration::from_millis(5),
             )
             .await;
             io
         });
         let deadline = Instant::now() + Duration::from_secs(3);
-        intents.request_relax();
-        while !state.health().torque_off && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        if relaxed {
+            intents.request_relax();
         }
-        assert!(state.health().torque_off);
         let call = |p| {
             dispatch(
                 &state,
@@ -7298,11 +7322,31 @@ mod tests {
             .result_as::<proto::JointsResult>()
             .unwrap()
         };
+        loop {
+            let status = call(proto::JointsParams::default());
+            if status.fresh != missing_at_boot
+                && status.blocked_reason.is_none()
+                && (!relaxed || state.torque_off.load(Ordering::Relaxed))
+                && (!fallen || state.protection_latched.load(Ordering::Relaxed))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "relaxed={relaxed}, fallen={fallen}: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(state.protection_latched.load(Ordering::Relaxed), fallen);
+        assert_eq!(state.torque_off.load(Ordering::Relaxed), relaxed || fallen);
         let begin = call(proto::JointsParams {
             op: proto::JointsOp::Begin,
             ..Default::default()
         });
         assert!(begin.accepted, "{:?}", begin.reason);
+        if missing_at_boot {
+            assert!(begin.joints.iter().all(|joint| joint.position.is_none()));
+        }
         let token = begin.token.unwrap();
         assert!(
             call(proto::JointsParams {
@@ -7347,6 +7391,7 @@ mod tests {
         }
         assert!(!intents.enabled());
         assert!(!state.homed.load(Ordering::Relaxed));
+        assert_eq!(state.protection_latched.load(Ordering::Relaxed), fallen);
         state.shutdown.store(true, Ordering::Relaxed);
         let io = task.await.unwrap();
         assert_eq!(
@@ -7369,19 +7414,17 @@ mod tests {
             state.torque_off.store(true, Ordering::SeqCst);
             state.joints.prepare(
                 Some(&duck_control::Sensors::default()),
-                true,
+                None,
                 Instant::now(),
+                || Ok(()),
             );
             assert!(
                 state
                     .joints
-                    .request(
-                        &proto::JointsParams {
-                            op: proto::JointsOp::Begin,
-                            ..Default::default()
-                        },
-                        true
-                    )
+                    .request(&proto::JointsParams {
+                        op: proto::JointsOp::Begin,
+                        ..Default::default()
+                    })
                     .accepted
             );
             let result: proto::IntentResult =
@@ -7444,8 +7487,14 @@ mod tests {
                 duck_control::model::mouth_target(0.6),
             ))
         );
-        assert_eq!(io.last_written, None, "a mouth cue wrote a full-body target");
-        assert!(!intents.snapshot().enabled, "a mouth cue enabled the policy");
+        assert_eq!(
+            io.last_written, None,
+            "a mouth cue wrote a full-body target"
+        );
+        assert!(
+            !intents.snapshot().enabled,
+            "a mouth cue enabled the policy"
+        );
         assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
     }
 

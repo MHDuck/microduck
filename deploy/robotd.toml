@@ -154,7 +154,7 @@ enabled = true
 gain = 5
 mode = "walk"
 walk = "/opt/robot/daemon/current/policies/walk_v2.14.onnx"
-roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.0.onnx"
+roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.18.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_v3.4.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
 ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
@@ -221,7 +221,7 @@ ground_pick_mouth_close_s = 2.5
 
 # 前翻滚策略每次运行的秒数，以此值为准。到时松开 X 会交还给常规策略，
 # 到时仍按住 X 则续开一个窗口。运行时长不会改变模型的相位输入周期。
-roulade_duration = 5.0
+roulade_duration = 3.0
 # roulade_action_scale = 1.0
 # roulade_gain_ratio = 1.0
 

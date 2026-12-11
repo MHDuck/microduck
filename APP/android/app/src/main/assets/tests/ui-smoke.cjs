@@ -45,7 +45,7 @@ window.__audioLibrarySupported=false;window.__audioLibrary={uploads:true,builtin
 window.__uploadName='phone-selected.wav';window.__uploadError='';window.__uploadHold=false;window.__uploadReply=null;
 window.__servoSupported=false;window.__servoActive=false;window.__servoFresh=true;window.__servoToken='';window.__servoSeq=0;window.__servoCount=0;window.__servoExpires=0;
 window.__servoIds=[20,21,22,23,24,30,31,32,33,34,10,11,12,13,14];window.__servoPositions=window.__servoIds.map((id,index)=>id===34?.1:(index-7)*.04);window.__servoTargets={};window.__servoEnabled={};
-window.__jointState=()=>({accepted:true,active:window.__servoActive,lease_ms:1500,fresh:window.__servoFresh,joints:window.__servoIds.map((id,index)=>({id,index,name:'servo-'+id,min:id===34?0:id===20?-.5:-.7,max:id===34?.6:id===20?.5:.7,position:window.__servoPositions[index],target:window.__servoTargets[id]??window.__servoPositions[index],enabled:!!window.__servoEnabled[id]}))});
+window.__jointState=()=>({accepted:true,active:window.__servoActive,lease_ms:1500,fresh:window.__servoFresh,blocked_reason:window.__servoBlockedReason,joints:window.__servoIds.map((id,index)=>({id,index,name:'servo-'+id,min:id===34?0:id===20?-.5:-.7,max:id===34?.6:id===20?.5:.7,position:window.__servoPositions[index],target:window.__servoTargets[id]??window.__servoPositions[index],enabled:!!window.__servoEnabled[id]}))});
 window.__health={healthy:true,imu:{ready:true},torque_off:false,battery:{percent:85,volts:7.6},motors:{max_c:38,hottest:'左腿'},cpu_temp_c:45};
 window.__policy='stand';window.__rpcDelay={};window.__timedMotions=false;
 window.__robotState=()=>({t:performance.now()/1000,policy:window.__policy,safety:{limp:false,gravity:[0,0,-1]},move:{requested:[0,0,0],applied:[0,0,0]},joints:[...window.__servoPositions]});
@@ -102,7 +102,7 @@ const p=r.params;
 if(window.__servoActive&&performance.now()>window.__servoExpires){window.__servoActive=false;window.__servoEnabled={};window.__health.torque_off=true;}
 if(p.op==='status')result=window.__jointState();
 else if(p.op==='begin'){
-if(window.__voice||window.__health.torque_off!==true)result={accepted:false,reason:'voice off and confirmed torque-off required'};
+if(window.__servoBlockedReason)result={accepted:false,reason:window.__servoBlockedReason};
 else{window.__servoActive=true;window.__servoToken='fake-servo-'+(++window.__servoCount);window.__servoSeq=0;window.__servoExpires=performance.now()+1500;result={...window.__jointState(),token:window.__servoToken};}
 }else if(!window.__servoActive||p.token!==window.__servoToken||!Number.isInteger(p.seq)||p.seq<=window.__servoSeq)result={accepted:false,reason:'invalid or expired servo lease/sequence'};
 else{
@@ -165,6 +165,7 @@ if(r.path==='/api/status'){result=window.__status();window.__nativeSerial=result
 if(r.path==='/api/models')result={ok:true,...window.__models};
 if(r.method==='POST'&&r.path==='/api/models/apply'){
 const finish=()=>{const model=window.__models.items[0];model.in_use=!r.body.rollback;model.needs_named_path=false;window.__models.rollback_available=!r.body.rollback;
+window.__models.slots[model.slot]=r.body.rollback?{path:'roller.onnx'}:{path:'/models/'+model.slot+'/'+model.name,id:model.id};
 window.duckNativeResult({id:r.id,result:{ok:true,message:r.body.rollback?'板端确认已回滚':'轮滑槽配置已保存，切换轮滑模式时加载'}});};
 if(window.__holdModelApply)window.__finishModelApply=finish;else setTimeout(finish,5);return;}
 if(r.method==='DELETE'&&r.path.startsWith('/api/models/'))window.__models.items=window.__models.items.filter(item=>r.path!=='/api/models/'+item.id);
@@ -325,32 +326,29 @@ async function robotRestartCases() {
 async function servoCalibrationCases() {
   const click = () => evaluate(`document.getElementById('calibrateServos').click()`);
   const calls = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.calibrateServos')`);
-  await evaluate(`window.__servoSupported=true;window.__voice=false;window.__health.torque_off=false;document.getElementById('refreshServos').click();document.getElementById('refreshSystem').click()`);
-  await waitFor(`!document.getElementById('calibrateServos').disabled&&!document.getElementById('voiceToggle').checked`, '舵机状态应就绪');
-  await click();
-  await waitFor(`document.getElementById('toast').textContent.includes('卸力')`, '校零前需要确认卸力');
-  assert.deepEqual(await calls(), []);
-
-  await evaluate(`window.__health.torque_off=true;window.confirm=message=>{window.__servoConfirm=message;return false;};document.getElementById('refreshSystem').click()`);
-  await waitFor(`document.getElementById('policyBadge').textContent==='已卸力'`, '板端应已确认卸力');
+  assert.equal(await evaluate(`document.querySelector('#page-control #calibrateServos')`), null);
+  await evaluate(`document.querySelector('.bottom-nav [data-tab="features"]').click();window.__servoSupported=true;window.__health.torque_off=false;document.getElementById('refreshServos').click();document.getElementById('refreshSystem').click()`);
+  assert.equal(await evaluate(`!!document.querySelector('#page-features.active #calibrateServos.danger')`), true);
+  await waitFor(`!document.getElementById('calibrateServos').disabled&&document.getElementById('voiceToggle').checked`, '语音开关和旧卸力标志不决定是否可提交校零');
+  await evaluate(`window.confirm=message=>{window.__servoConfirm=message;return false;};`);
   await click();
   await waitFor(`window.__servoConfirm?.includes('官方零位')`, '校零需要确认已手摆到官方零位');
   assert.deepEqual(await calls(), []);
 
   await evaluate(`window.confirm=()=>true;window.__rpcDelay['robot.calibrateServos']=400;document.getElementById('calibrateServos').click()`);
-  await waitFor(`document.getElementById('calibrateServos').disabled&&document.getElementById('servoStatus').textContent.includes('正在校零')`, '校零期间按钮应禁用');
+  await waitFor(`document.getElementById('calibrateServos').disabled&&document.getElementById('servoCalibrationStatus').textContent.includes('正在校零')`, '校零期间按钮应禁用');
   await click();
-  await waitFor(`document.getElementById('servoStatus').textContent.includes('15 颗舵机校零完成')`, '收到板端确认才显示完成');
+  await waitFor(`document.getElementById('servoCalibrationStatus').textContent.includes('15 颗舵机校零完成')`, '收到板端确认才显示完成');
   const [request] = await calls();
   assert.deepEqual(await calls(), [{ jsonrpc: '2.0', id: request.id, method: 'robot.calibrateServos' }]);
 
   await waitFor(`!document.getElementById('calibrateServos').disabled`, '校零后应恢复实时读数');
   await evaluate(`window.__servoCalibrationResult={accepted:false,reason:'已确认 4/15 颗。ID 14 未确认'};document.getElementById('calibrateServos').click()`);
-  await waitFor(`document.getElementById('servoStatus').textContent.includes('ID 14 未确认')`, '部分失败应保留板端原因');
+  await waitFor(`document.getElementById('servoCalibrationStatus').textContent.includes('ID 14 未确认')`, '部分失败应保留板端原因');
   assert.equal((await calls()).length, 2);
   assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.init','robot.enable','robot.mouth'].includes(r.method)||r.method==='robot.joints'&&r.params.op==='set')`), false);
   assert.deepEqual(await evaluate(`window.__errors`), []);
-  console.log('PASS: APP calibration requires torque off and pose confirmation, sends one RPC, and displays verified success or partial failure.');
+  console.log('PASS: APP calibration uses board admission and pose confirmation, sends one RPC, and displays verified success or partial failure.');
 }
 
 async function modelLibraryCases() {
@@ -358,40 +356,45 @@ async function modelLibraryCases() {
   await click('.bottom-nav [data-tab="settings"]');
   assert.equal(await evaluate("document.querySelector('#uploadModel').disabled"), true);
   assert.equal(await evaluate("document.querySelector('#extensionNotice').hidden"), false);
-  await evaluate(`window.__models.models_manage=true;window.__models.slots.roller={path:'roller.onnx'};window.__calls=[];window.confirm=()=>true`);
+  await evaluate(`window.__models.models_manage=true;window.__models.slots.roller={path:'roller.onnx'};window.__models.slots.walk={path:'/models/walk/walk_v2.14.onnx'};window.__models.loaded={walk:'walk_v2.14.onnx'};window.__models.loaded_mode='walk';window.__calls=[];window.confirm=()=>true`);
   await click('#refreshModels');
   assert.equal(await evaluate("document.querySelector('#modelPinField').hidden"), false);
   assert.equal(await evaluate("document.querySelector('#extensionNotice').hidden"), true);
-  await evaluate("document.querySelector('#modelSlot').value='roller'");
+  assert.equal(await evaluate("document.querySelector('#loadedModelFile').textContent"), 'walk_v2.14.onnx');
+  assert.equal(await evaluate("document.querySelector('#configuredModelFile').textContent"), 'walk_v2.14.onnx');
+  assert.equal(await evaluate("document.querySelector('#trainingInfo').textContent.includes(window.__models.training)"), false);
+  await evaluate("document.querySelector('#modelSlot').value='roller';document.querySelector('#modelSlot').onchange()");
+  assert.equal(await evaluate("document.querySelector('#loadedModelFile').textContent"), '切换到轮滑模式时加载');
   await click('#uploadModel');
   assert.equal(await evaluate(`window.__calls.some(r=>r.op==='pickUpload'&&r.kind==='model'&&r.slot==='roller'&&r.modelPin==='000000')`), true);
   await evaluate(`window.__models.items=[{id:'0123456789abcdef01234567',slot:'roller',name:'test.onnx'}];document.querySelector('#modelPin').value='021234'`);
   await click('#refreshModels');
-  await evaluate("window.__modelConfirms=[];window.confirm=text=>{window.__modelConfirms.push(text);return false;}");
-  await click('#modelList button');
-  assert.equal(await evaluate("window.__calls.some(r=>r.path==='/api/models/apply')"), false);
-  assert.match(await evaluate("window.__modelConfirms[0]"), /卸力.*托稳/);
-  await evaluate("window.__holdModelApply=true;window.confirm=text=>{window.__modelConfirms.push(text);return true;}");
+  await evaluate("window.__holdModelApply=true;window.__modelConfirms=[];window.confirm=text=>{window.__modelConfirms.push(text);return false;}");
   await click('#modelList button');
   assert.equal(await evaluate(`window.__calls.some(r=>r.path==='/api/models/apply'&&r.body.slot==='roller'&&r.modelPin==='021234'&&r.modelLibrary===true)`), true);
+  assert.match(await evaluate("document.querySelector('#modelResult').textContent"), /正在应用 test\.onnx/);
   await click('#modelList button');
   assert.equal(await evaluate("window.__calls.filter(r=>r.path==='/api/models/apply').length"), 1);
   assert.equal(await evaluate("document.querySelector('[data-control=enable]').disabled"), true);
   assert.equal(await evaluate("document.querySelector('[data-control=relax]').disabled"), false);
   await evaluate('window.__finishModelApply();window.__holdModelApply=false');
   await waitFor("document.querySelector('#modelResult').textContent.includes('切换轮滑模式时加载')", 'Show board-reported pending slot load');
+  assert.equal(await evaluate("document.querySelector('#configuredModelFile').textContent"), 'test.onnx');
   assert.equal(await evaluate("document.querySelector('#modelList .destructive').disabled"), true);
   assert.equal(await evaluate("document.querySelector('#modelList button').disabled"), true);
-  await evaluate("Object.assign(window.__models.items[0],{name:'walk_v2.14.onnx',needs_named_path:true})");
+  await evaluate("Object.assign(window.__models.items[0],{name:'walking_2.14.onnx',needs_named_path:true});window.__models.slots.roller.path='/old/'+window.__models.items[0].id+'.onnx'");
   await click('#refreshModels');
+  assert.equal(await evaluate("document.querySelector('#configuredModelFile').textContent"), 'walking_2.14.onnx');
   assert.equal(await evaluate("document.querySelector('#modelList button').textContent"), '使用原文件名');
   assert.equal(await evaluate("document.querySelector('#modelList .destructive').disabled"), true);
   await click('#modelList button');
-  assert.match(await evaluate("window.__modelConfirms.at(-1)"), /使用原文件名「walk_v2\.14\.onnx」.*卸力/);
+  assert.deepEqual(await evaluate("window.__modelConfirms"), []);
   assert.equal(await evaluate("document.querySelector('#modelList button').disabled"), true);
   assert.equal(await evaluate("document.querySelector('#modelList button').textContent"), '已应用');
   await click('#rollbackModel');
   assert.match(await evaluate("document.querySelector('#modelResult').textContent"), /板端确认已回滚/);
+  assert.equal(await evaluate("document.querySelector('#configuredModelFile').textContent"), 'roller.onnx');
+  await evaluate("window.confirm=()=>true");
   await click('#modelList .destructive');
   assert.equal(await evaluate("window.__models.items.length"), 0);
   assert.equal(await evaluate(`window.__calls.some(r=>r.method==='GET'&&'modelPin' in r)`), false);
@@ -1055,18 +1058,16 @@ async function reconnectCases() {
     assert.deepEqual(liveServos.map(j=>j.id),[20,21,22,23,24,30,31,32,33,34,10,11,12,13,14]);
     for(const joint of liveServos){assert.equal(joint.text,(joint.position*180/Math.PI).toFixed(1)+'°');assert.equal(joint.min,'-180');assert.equal(joint.max,'180');assert.equal(joint.disabled,true);}
     assert.match(await evaluate(`document.getElementById('servo-limit-34').textContent`),/独立嘴部舵机/);
-    await evaluate(`document.getElementById('servo-check-20').click()`);await sleep(50);
-    assert.equal(await servoBeginCount(),0,'Without confirmed torque-off, checking must not begin a session');
-    assert.deepEqual(await selectedServos(),[]);
-    assert.match(await evaluate(`document.getElementById('toast').textContent`),/卸力/);
-    await evaluate(`window.__voice=true;window.__health.torque_off=true;document.getElementById('refreshSystem').click()`);await sleep(80);
-    await evaluate(`document.getElementById('servo-check-20').click()`);await sleep(50);
-    assert.equal(await servoBeginCount(),0,'Voice must be off before unlocking servo controls');
-    assert.match(await evaluate(`document.getElementById('toast').textContent`),/关闭.*语音/);
-    await evaluate(`window.__voice=false;document.getElementById('refreshSystem').click()`);await sleep(80);
+    await evaluate(`window.__servoBlockedReason='ONNX 策略正在控制舵机，请先卸力';document.getElementById('refreshServos').click()`);
+    await waitFor(`document.getElementById('servo-check-20').disabled&&document.getElementById('servoStatus').textContent.includes('ONNX')`, 'APP 应显示板端拒绝原因');
+    assert.equal(await servoBeginCount(),0);
+    await evaluate(`window.__servoBlockedReason=null;window.__servoFresh=false;window.__policy='protection';window.__voice=true;window.__health.torque_off=false;document.getElementById('refreshServos').click();document.getElementById('refreshSystem').click()`);
+    await waitFor(`!document.getElementById('servo-check-20').disabled&&document.getElementById('voiceToggle').checked`, '倾倒保护下，板端许可应优先于语音和卸力标志');
     await evaluate(`document.getElementById('servo-check-20').click()`);await sleep(50);
     assert.deepEqual(await selectedServos(),[20]);assert.equal(await servoBeginCount(),1);assert.equal(await servoSetCount(),0,'Checking opens only the lease; no motor target is sent');
     assert.equal(await evaluate(`document.getElementById('servo-number-20').disabled`),false);
+    assert.equal(await evaluate(`document.getElementById('servo-number-20').value`),'');
+    assert.equal(await evaluate(`document.getElementById('servo-live-20').textContent`),'—');
     assert.equal(await evaluate(`document.querySelector('[data-control="enable"]').disabled`),true,'Posture/actions must be gated while servo controls are unlocked');
     await evaluate(`{const range=document.getElementById('servo-range-20');range.value='8';range.dispatchEvent(new Event('input',{bubbles:true}));}`);
     assert.equal(await evaluate(`document.getElementById('servo-number-20').value`),'8');
@@ -1080,6 +1081,9 @@ async function reconnectCases() {
     assert.equal(await servoSetCount(),1);
     const servoSet=await evaluate(`window.__rpcCalls.find(r=>r.method==='robot.joints'&&r.params.op==='set').params`);
     assert.equal(servoSet.id,20);assert.ok(Math.abs(servoSet.radians-12.5*Math.PI/180)<1e-10);assert.ok(servoSet.token&&Number.isInteger(servoSet.seq));
+    assert.deepEqual(await selectedServos(),[20],'Missing position feedback must not cancel the submitted target');
+    await evaluate(`window.__servoFresh=true;window.__voice=false;window.__policy='held';document.getElementById('refreshSystem').click();document.getElementById('refreshServos').click()`);
+    await waitFor(`document.getElementById('servo-live-20').textContent!=='—'`, '恢复回报后显示实测角度');
     assert.equal(await evaluate(`document.getElementById('servo-live-20').textContent`),'-16.0°','Live position must not be replaced by the submitted target');
     await evaluate(`document.getElementById('servo-check-21').click()`);await sleep(50);
     assert.deepEqual(await selectedServos(),[20,21]);assert.equal(await servoBeginCount(),1);assert.equal(await servoSetCount(),1);

@@ -39,6 +39,8 @@ try {
                 Where-Object { $_.Extension -eq '.onnx' } | Sort-Object Name)
             if ($models.Count -eq 0) { throw 'policies 目录没有 ONNX 文件。' }
             $models
+            $companion = Join-Path $PSScriptRoot 'scripts/duck_app_server.py'
+            if (Test-Path -LiteralPath $companion -PathType Leaf) { Get-Item -LiteralPath $companion }
         }
     )
     if ($Quick) {

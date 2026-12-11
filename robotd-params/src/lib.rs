@@ -1912,7 +1912,7 @@ mod tests {
         let mut params = Params::load(&path, true).unwrap();
         let walking = params.resolved_policy();
         assert_eq!(walking.mode, Mode::Walk);
-        assert!(walking.walk.ends_with("walk_v2.9.onnx"));
+        assert!(walking.walk.ends_with("walk_v2.14.onnx"));
         let configured_walk = params.policy.walk.clone();
         let configured_roller = params.policy.roller.clone();
 
@@ -1920,7 +1920,7 @@ mod tests {
         std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
         params = Params::load(&path, true).unwrap();
         let roller = params.resolved_policy();
-        assert!(roller.walk.ends_with("rollerswalk_v1.0.onnx"));
+        assert!(roller.walk.ends_with("rollerswalk_v1.18.onnx"));
         assert_eq!(roller.ground_pick, walking.ground_pick);
         assert_eq!(roller.gain, walking.gain);
         assert_eq!(roller.action_scale, walking.action_scale);

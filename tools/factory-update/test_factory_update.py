@@ -39,6 +39,7 @@ class FactoryTests(unittest.TestCase):
         self.current = self.root / 'daemon/current'
         self.current.symlink_to(self.release)
         self.installed_web = self.root / 'home/radxa/microduck/tools/servo-web'
+        self.companion = self.root / 'opt/duck-app/duck_app_server.py'
         self.config = self.root / 'etc/robotd.toml'
         self.unit_dir = self.root / 'etc/systemd/system'
         self.sysusers_dir = self.root / 'usr/lib/sysusers.d'
@@ -62,7 +63,7 @@ class FactoryTests(unittest.TestCase):
         self.states = {}
         for name, value in [('CURRENT', self.current), ('CONFIG', self.config), ('BACKUPS', self.backups),
                             ('UNIT_DIR', self.unit_dir), ('SYSUSERS_DIR', self.sysusers_dir),
-                            ('SBIN_DIR', self.sbin_dir)]:
+                            ('SBIN_DIR', self.sbin_dir), ('COMPANION_SCRIPT', self.companion)]:
             self.start_patch(patch.object(installer, name, value))
         self.start_patch(patch.object(installer, 'is_immutable', side_effect=lambda p: p in self.locks))
         self.start_patch(patch.object(installer, 'set_immutable', side_effect=self.set_lock))
@@ -273,6 +274,19 @@ class FactoryTests(unittest.TestCase):
         self.assertFalse(self.installed_web.exists())
         self.assertEqual([call.args for call in self.services.call_args_list if call.args[0] != 'show'],
                          [('daemon-reload',)])
+
+    def test_companion_update_preserves_its_service_state_and_write_protection(self):
+        quick = self.quick_upload()
+        source = quick / 'scripts/duck_app_server.py'
+        self.write(source, 'new 8081 worker')
+        self.write(self.companion, 'old 8081 worker')
+        self.locks.add(self.companion)
+        self.states['duck-app.service'] = 'active'
+        installer.apply(quick, {}, quick=True)
+        self.assertEqual(self.companion.read_bytes(), source.read_bytes())
+        self.assertIn(self.companion, self.locks)
+        self.assertIn(('systemctl', 'stop', 'duck-app.service'), self.events)
+        self.assertIn(('systemctl', 'start', '--job-mode=ignore-requirements', 'duck-app.service'), self.events)
 
     def test_quick_web_rejects_board_local_data_before_stopping_services(self):
         quick = self.quick_upload()

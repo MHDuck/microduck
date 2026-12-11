@@ -1,4 +1,4 @@
-//! Leased adjustment of selected joints. Only the control thread performs IO.
+//! Exclusive servo adjustment and calibration. Only the control thread performs IO.
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7,7 +7,7 @@ use duck_control::io::{ImuIo, RobotIo};
 use duck_control::model::{
     JOINT_IDS, JOINT_NAMES, MOUTH_CLOSED, MOUTH_INDEX, MOUTH_OPEN, NUM_JOINTS,
 };
-use duck_control::safety::Safety;
+use duck_control::safety::{Limit, Safety};
 use duck_ipc_proto::{Call, IntentResult, JointStatus, JointsOp, JointsParams, JointsResult};
 use tokio::sync::oneshot;
 
@@ -18,7 +18,7 @@ const SPEED: f64 = 0.5;
 
 struct Session {
     token: String,
-    seq: u64,
+    last: Option<JointsParams>,
     seen: Instant,
     entered: bool,
 }
@@ -32,6 +32,7 @@ struct Inner {
     session: Option<Session>,
     calibration: Option<Calibration>,
     sample: Option<([f64; NUM_JOINTS], Instant)>,
+    blocked: Option<&'static str>,
     desired: [Option<f64>; NUM_JOINTS],
     written: [Option<f64>; NUM_JOINTS],
     powered: [bool; NUM_JOINTS],
@@ -46,6 +47,7 @@ impl Default for Inner {
             session: None,
             calibration: None,
             sample: None,
+            blocked: Some("正在等待运动控制循环就绪"),
             desired: [None; NUM_JOINTS],
             written: [None; NUM_JOINTS],
             powered: [false; NUM_JOINTS],
@@ -97,6 +99,15 @@ impl Inner {
             self.error = error;
         }
     }
+    fn expire(&mut self, now: Instant) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| now.saturating_duration_since(s.seen) >= LEASE)
+        {
+            self.stop(Some("舵机调试会话超时，正在卸力".into()));
+        }
+    }
     fn result(&self, now: Instant, reason: Option<String>, token: Option<String>) -> JointsResult {
         JointsResult {
             accepted: reason.is_none(),
@@ -105,6 +116,7 @@ impl Inner {
             token,
             lease_ms: LEASE.as_millis() as u64,
             fresh: self.fresh(now),
+            blocked_reason: self.blocked.map(str::to_owned),
             error: self.error.clone(),
             joints: (0..NUM_JOINTS)
                 .map(|index| {
@@ -193,17 +205,12 @@ impl Joints {
                     })
             )
     }
-    pub fn request(&self, p: &JointsParams, can_begin: bool) -> JointsResult {
-        self.request_at(p, can_begin, Instant::now())
+    pub fn request(&self, p: &JointsParams) -> JointsResult {
+        self.request_at(p, Instant::now())
     }
-    fn request_at(&self, p: &JointsParams, can_begin: bool, now: Instant) -> JointsResult {
+    fn request_at(&self, p: &JointsParams, now: Instant) -> JointsResult {
         let mut s = self.inner.lock().unwrap();
-        if s.session
-            .as_ref()
-            .is_some_and(|session| now.saturating_duration_since(session.seen) >= LEASE)
-        {
-            s.stop(Some("舵机调试会话超时，正在卸力".into()));
-        }
+        s.expire(now);
         let result = (|| -> Result<Option<String>, String> {
             match p.op {
                 JointsOp::Status | JointsOp::Begin => {
@@ -217,10 +224,8 @@ impl Joints {
                     if s.active() {
                         return Err("已有舵机调试会话或卸力尚未完成".into());
                     }
-                    if !can_begin || !s.fresh(now) {
-                        return Err(
-                            "进入调试前请关闭语音、停止策略并确认已卸力，等待新鲜舵机读数".into(),
-                        );
+                    if let Some(reason) = s.blocked {
+                        return Err(reason.into());
                     }
                     s.serial += 1;
                     let token = format!(
@@ -233,7 +238,7 @@ impl Joints {
                     );
                     s.session = Some(Session {
                         token: token.clone(),
-                        seq: 0,
+                        last: None,
                         seen: now,
                         entered: false,
                     });
@@ -244,12 +249,20 @@ impl Joints {
                     Ok(Some(token))
                 }
                 op => {
-                    let session = s.session.as_ref().ok_or("舵机调试会话未开启或已过期")?;
+                    let session = s.session.as_ref().ok_or_else(|| {
+                        s.error
+                            .clone()
+                            .unwrap_or_else(|| "舵机调试会话未开启或已过期".into())
+                    })?;
                     if p.token.as_deref() != Some(session.token.as_str()) {
                         return Err("舵机调试会话不匹配".into());
                     }
                     let seq = p.seq.ok_or("缺少 seq")?;
-                    if seq <= session.seq {
+                    if session.last.as_ref() == Some(p) {
+                        // The previous acknowledgement may have been lost. No write or lease renewal.
+                        return Ok(None);
+                    }
+                    if seq <= session.last.as_ref().and_then(|last| last.seq).unwrap_or(0) {
                         return Err("已忽略过期或重复的舵机指令".into());
                     }
                     let joint =
@@ -277,11 +290,11 @@ impl Joints {
                                     JOINT_IDS[index]
                                 ));
                             }
-                            if !s.fresh(now) {
-                                return Err("舵机读数已过期，拒绝动作".into());
-                            }
-                            let position = s.sample.as_ref().unwrap().0[index];
-                            if position < min - 0.002 || position > max + 0.002 {
+                            if s.fresh(now)
+                                && s.sample.is_some_and(|(positions, _)| {
+                                    positions[index] < min - 0.002 || positions[index] > max + 0.002
+                                })
+                            {
                                 return Err("当前实测角度超出机械限位，请先检查姿态和校准".into());
                             }
                             s.desired[index] = Some(radians.clamp(min, max));
@@ -302,7 +315,7 @@ impl Joints {
                         _ => unreachable!(),
                     }
                     let session = s.session.as_mut().unwrap();
-                    session.seq = seq;
+                    session.last = Some(p.clone());
                     session.seen = now;
                     Ok(None)
                 }
@@ -314,9 +327,17 @@ impl Joints {
         }
     }
 
-    /// Recheck admission in the IO thread: a previously queued init may have run since begin.
-    pub fn prepare(&self, sample: Option<&Sensors>, can_enter: bool, now: Instant) -> bool {
+    /// Publish admission from the IO owner and recheck it when transferring control.
+    pub fn prepare(
+        &self,
+        sample: Option<&Sensors>,
+        blocked: Option<&'static str>,
+        now: Instant,
+        take_bus: impl FnOnce() -> duck_control::io::Result<()>,
+    ) -> bool {
         let mut s = self.inner.lock().unwrap();
+        s.expire(now);
+        s.blocked = blocked;
         if sample.is_some_and(|sample| sample.positions.iter().any(|v| !v.is_finite())) {
             s.sample = None;
         }
@@ -325,8 +346,10 @@ impl Joints {
             s.sample = Some((sample.positions, now));
         }
         if s.session.as_ref().is_some_and(|session| !session.entered) {
-            if !can_enter || sample.is_none() {
-                s.stop(Some("进入条件已变化，未执行任何舵机调试动作".into()));
+            if let Some(reason) = blocked {
+                s.stop(Some(reason.into()));
+            } else if let Err(error) = take_bus() {
+                s.stop(Some(format!("接管舵机时卸力失败：{error}")));
             } else {
                 s.session.as_mut().unwrap().entered = true;
             }
@@ -342,43 +365,54 @@ impl Joints {
         now: Instant,
     ) {
         let mut s = self.inner.lock().unwrap();
-        if !fresh
-            || !s.fresh(now)
-            || safety.protection().is_some()
-            || s.session
-                .as_ref()
-                .is_some_and(|session| now.saturating_duration_since(session.seen) >= LEASE)
-        {
-            s.stop(Some(
-                "会话超时、读数中断或保护触发，已取消目标并卸力".into(),
-            ));
+        s.expire(now);
+        if safety.protection() == Some(Limit::Overcurrent) {
+            s.stop(Some("触发过流保护，已取消调节并请求卸力".into()));
         }
         Self::power_off(&mut s, safety);
-        if s.session.is_some() && safety.fall_protection_deadline().is_none() {
+        let measured = s
+            .sample
+            .filter(|_| fresh && s.fresh(now))
+            .map(|(positions, _)| positions);
+        if s.session.as_ref().is_some_and(|session| session.entered) {
             for index in 0..NUM_JOINTS {
                 let Some(goal) = s.desired[index] else {
                     continue;
                 };
                 let (min, max) = range(index);
-                let measured = s.sample.as_ref().unwrap().0[index];
-                if measured < min - 0.002 || measured > max + 0.002 {
+                let position = measured.map(|positions| positions[index]);
+                if position.is_some_and(|v| v < min - 0.002 || v > max + 0.002) {
                     s.stop(Some("当前实测角度超出机械限位，已取消目标并卸力".into()));
                     break;
                 }
+                if s.written[index] == Some(goal) {
+                    continue;
+                }
                 let result = (|| {
+                    let enable = !s.powered[index];
+                    if let Some(result) = safety.adjust_profiled_joint(index, goal, SPEED, enable) {
+                        // A failed write may still have armed the servo before its ACK was lost.
+                        s.powered[index] = true;
+                        result?;
+                        s.written[index] = Some(goal);
+                        return Ok(());
+                    }
+                    // Buses without a hardware velocity profile need a measured pose for the ramp.
+                    let Some(measured) = position else {
+                        return Ok(());
+                    };
                     if !s.powered[index] {
                         let initial = measured.clamp(min, max);
                         // WritePosEx itself can power HD1910: own it before any attempted write.
                         s.powered[index] = true;
-                        safety.write_joint(index, initial)?;
-                        safety.set_joint_torque(index, true)?;
+                        safety.adjust_joint(index, initial, true)?;
                         s.written[index] = Some(initial);
                     }
                     let previous = s.written[index].unwrap();
                     let step = SPEED * dt.as_secs_f64().min(0.1);
                     let next = previous + (goal - previous).clamp(-step, step);
                     if next != previous {
-                        safety.write_joint(index, next)?;
+                        safety.adjust_joint(index, next, false)?;
                         s.written[index] = Some(next);
                     }
                     Ok::<_, duck_control::io::IoError>(())
@@ -440,6 +474,7 @@ mod tests {
     #[derive(Default)]
     struct Bus {
         events: Mutex<Vec<Event>>,
+        profiled: AtomicBool,
         fail_write: AtomicBool,
         fail_off: AtomicBool,
     }
@@ -472,6 +507,18 @@ mod tests {
                 Ok(())
             }
         }
+        fn write_profiled_joint(
+            &mut self,
+            index: usize,
+            goal: f64,
+            speed: f64,
+        ) -> Option<Result<()>> {
+            assert_eq!(speed, SPEED);
+            self.0
+                .profiled
+                .load(Ordering::SeqCst)
+                .then(|| self.write_joint(index, goal))
+        }
         fn set_joint_torque(&mut self, index: usize, on: bool) -> Result<()> {
             self.0.events.lock().unwrap().push(Event::Torque(index, on));
             if !on && self.0.fail_off.swap(false, Ordering::SeqCst) {
@@ -484,17 +531,16 @@ mod tests {
     fn fixture() -> (Joints, Safety<Io, FakeImu>, Arc<Bus>, Instant, String) {
         let joints = Joints::default();
         let now = Instant::now();
-        joints.prepare(Some(&Sensors::default()), true, now);
+        joints.prepare(Some(&Sensors::default()), None, now, || Ok(()));
         let begin = joints.request_at(
             &JointsParams {
                 op: JointsOp::Begin,
                 ..Default::default()
             },
-            true,
             now,
         );
         assert!(begin.accepted);
-        joints.prepare(Some(&Sensors::default()), true, now);
+        joints.prepare(Some(&Sensors::default()), None, now, || Ok(()));
         let bus = Arc::new(Bus::default());
         let safety = Safety::new(Io(bus.clone()), FakeImu::new(), SafetyConfig::default());
         (joints, safety, bus, now, begin.token.unwrap())
@@ -515,23 +561,33 @@ mod tests {
         }
     }
     fn status(joints: &Joints, now: Instant) -> JointsResult {
-        joints.request_at(&JointsParams::default(), false, now)
+        joints.request_at(&JointsParams::default(), now)
     }
 
     #[test]
-    fn admission_requires_confirmed_off_and_fresh_positions_and_rechecks_before_io() {
+    fn admission_uses_the_control_loop_reason_even_without_positions() {
         let joints = Joints::default();
         let now = Instant::now();
         let begin = JointsParams {
             op: JointsOp::Begin,
             ..Default::default()
         };
-        assert!(!joints.request_at(&begin, true, now).accepted);
-        joints.prepare(Some(&Sensors::default()), true, now);
-        assert!(!joints.request_at(&begin, false, now).accepted);
-        assert!(!joints.request_at(&begin, true, now + FRESH).accepted);
-        let accepted = joints.request_at(&begin, true, now);
+        assert!(!joints.request_at(&begin, now).accepted);
+        let blocked = "ONNX 策略正在控制舵机，请先卸力";
+        let sample = Sensors::default();
+        joints.prepare(Some(&sample), Some(blocked), now, || panic!());
+        assert_eq!(
+            status(&joints, now).blocked_reason.as_deref(),
+            Some(blocked)
+        );
+        assert_eq!(
+            joints.request_at(&begin, now).reason.as_deref(),
+            Some(blocked)
+        );
+        joints.prepare(Some(&sample), None, now, || panic!());
+        let accepted = joints.request_at(&begin, now + FRESH);
         assert!(accepted.accepted);
+        assert!(!accepted.fresh);
         assert!(
             accepted
                 .joints
@@ -539,8 +595,13 @@ mod tests {
                 .all(|j| !j.enabled && j.target.is_none())
         );
         assert!(status(&joints, now).token.is_none());
-        assert!(!joints.prepare(Some(&Sensors::default()), false, now));
-        assert!(status(&joints, now).error.is_some());
+        assert!(!joints.prepare(Some(&sample), Some(blocked), now, || panic!()));
+        assert_eq!(status(&joints, now).error.as_deref(), Some(blocked));
+
+        joints.prepare(Some(&sample), None, now, || panic!());
+        assert!(joints.request_at(&begin, now).accepted);
+        assert!(!joints.prepare(Some(&sample), None, now, || Err(IoError::Simulated)));
+        assert!(status(&joints, now).error.unwrap().contains("卸力失败"));
     }
 
     #[test]
@@ -553,11 +614,7 @@ mod tests {
         );
         assert!(
             joints
-                .request_at(
-                    &op(JointsOp::Set, &token, 1, Some(30), Some(0.5)),
-                    false,
-                    now
-                )
+                .request_at(&op(JointsOp::Set, &token, 1, Some(30), Some(0.5)), now)
                 .accepted
         );
         assert!(
@@ -594,25 +651,21 @@ mod tests {
             op(JointsOp::Set, &token, 1, Some(34), Some(f64::NAN)),
             op(JointsOp::Set, "old-token", 1, Some(34), Some(0.0)),
         ] {
-            assert!(!joints.request_at(&p, false, now).accepted);
+            assert!(!joints.request_at(&p, now).accepted);
         }
         assert!(
             joints
-                .request_at(&op(JointsOp::Keepalive, &token, 2, None, None), false, now)
+                .request_at(&op(JointsOp::Keepalive, &token, 2, None, None), now)
                 .accepted
         );
         assert!(
             !joints
-                .request_at(
-                    &op(JointsOp::Set, &token, 1, Some(34), Some(0.1)),
-                    false,
-                    now
-                )
+                .request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.1)), now)
                 .accepted
         );
         assert!(
-            !joints
-                .request_at(&op(JointsOp::Keepalive, &token, 2, None, None), false, now)
+            joints
+                .request_at(&op(JointsOp::Keepalive, &token, 2, None, None), now)
                 .accepted
         );
         joints.tick(&mut safety, true, Duration::from_millis(20), now);
@@ -629,11 +682,7 @@ mod tests {
         for (seq, id) in [(1, 30), (2, 34)] {
             assert!(
                 joints
-                    .request_at(
-                        &op(JointsOp::Set, &token, seq, Some(id), Some(0.0)),
-                        false,
-                        now
-                    )
+                    .request_at(&op(JointsOp::Set, &token, seq, Some(id), Some(0.0)), now)
                     .accepted
             );
         }
@@ -641,11 +690,7 @@ mod tests {
         bus.events.lock().unwrap().clear();
         assert!(
             joints
-                .request_at(
-                    &op(JointsOp::Release, &token, 3, Some(30), None),
-                    false,
-                    now
-                )
+                .request_at(&op(JointsOp::Release, &token, 3, Some(30), None), now)
                 .accepted
         );
         joints.tick(&mut safety, true, Duration::from_millis(20), now);
@@ -653,7 +698,7 @@ mod tests {
         assert!(status(&joints, now).joints[MOUTH_INDEX].enabled);
         assert!(
             joints
-                .request_at(&op(JointsOp::Release, &token, 4, None, None), false, now)
+                .request_at(&op(JointsOp::Release, &token, 4, None, None), now)
                 .accepted
         );
         assert!(joints.active(), "reserve bus until shutdown completes");
@@ -664,31 +709,26 @@ mod tests {
                 op: JointsOp::Begin,
                 ..Default::default()
             },
-            true,
             now,
         );
         assert!(new.accepted);
         assert_ne!(new.token.as_ref(), Some(&token));
         assert!(
             !joints
-                .request_at(&op(JointsOp::Release, &token, 5, None, None), false, now)
+                .request_at(&op(JointsOp::Release, &token, 5, None, None), now)
                 .accepted
         );
         assert!(joints.active());
     }
 
     #[test]
-    fn lease_expiry_and_lost_read_only_cut_power_and_never_resume_policy() {
-        for (fresh, elapsed) in [(true, LEASE), (false, Duration::from_millis(20))] {
+    fn lease_expiry_cuts_power_even_without_feedback() {
+        for fresh in [true, false] {
             let (joints, mut safety, bus, now, token) = fixture();
-            joints.request_at(
-                &op(JointsOp::Set, &token, 1, Some(34), Some(0.2)),
-                false,
-                now,
-            );
+            joints.request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.2)), now);
             joints.tick(&mut safety, true, Duration::from_millis(20), now);
             bus.events.lock().unwrap().clear();
-            joints.tick(&mut safety, fresh, Duration::from_millis(20), now + elapsed);
+            joints.tick(&mut safety, fresh, Duration::from_millis(20), now + LEASE);
             assert_eq!(
                 *bus.events.lock().unwrap(),
                 vec![Event::Torque(MOUTH_INDEX, false)]
@@ -696,11 +736,7 @@ mod tests {
             assert!(!joints.active());
             assert!(
                 !joints
-                    .request_at(
-                        &op(JointsOp::Keepalive, &token, 2, None, None),
-                        false,
-                        now + elapsed
-                    )
+                    .request_at(&op(JointsOp::Keepalive, &token, 2, None, None), now + LEASE)
                     .accepted
             );
         }
@@ -711,11 +747,7 @@ mod tests {
         let (joints, mut safety, bus, now, token) = fixture();
         bus.fail_write.store(true, Ordering::SeqCst);
         bus.fail_off.store(true, Ordering::SeqCst);
-        joints.request_at(
-            &op(JointsOp::Set, &token, 1, Some(34), Some(0.1)),
-            false,
-            now,
-        );
+        joints.request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.1)), now);
         joints.tick(&mut safety, true, Duration::from_millis(20), now);
         assert!(joints.active());
         assert!(status(&joints, now).error.is_some());
@@ -733,32 +765,80 @@ mod tests {
     }
 
     #[test]
-    fn nonfinite_or_stale_sample_cannot_continue_writing_old_targets() {
+    fn software_ramp_waits_for_a_valid_read_without_losing_the_target() {
         for invalid in [false, true] {
             let (joints, mut safety, bus, now, token) = fixture();
-            joints.request_at(
-                &op(JointsOp::Set, &token, 1, Some(34), Some(0.2)),
-                false,
-                now,
-            );
+            joints.request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.2)), now);
             joints.tick(&mut safety, true, Duration::from_millis(20), now);
             bus.events.lock().unwrap().clear();
             let at = if invalid {
                 let mut sample = Sensors::default();
                 sample.positions[0] = f64::NAN;
-                joints.prepare(Some(&sample), false, now);
+                joints.prepare(Some(&sample), None, now, || Ok(()));
                 now
             } else {
                 now + FRESH
             };
             // A transport-success flag cannot override an invalid/old measurement.
             joints.tick(&mut safety, true, Duration::from_millis(20), at);
+            assert!(bus.events.lock().unwrap().is_empty());
+            assert!(joints.active());
+            joints.prepare(Some(&Sensors::default()), None, at, || panic!());
+            joints.tick(&mut safety, true, Duration::from_millis(20), at);
             assert_eq!(
                 *bus.events.lock().unwrap(),
-                vec![Event::Torque(MOUTH_INDEX, false)]
+                vec![Event::Position(MOUTH_INDEX, 0.02)]
             );
-            assert!(!joints.active());
         }
+    }
+
+    #[test]
+    fn profiled_servo_accepts_a_target_without_any_position_and_deduplicates_lost_replies() {
+        let joints = Joints::default();
+        let now = Instant::now();
+        joints.prepare(None, None, now, || panic!());
+        let begin = joints.request_at(
+            &JointsParams {
+                op: JointsOp::Begin,
+                ..Default::default()
+            },
+            now,
+        );
+        let token = begin.token.unwrap();
+        assert!(begin.joints.iter().all(|j| j.position.is_none()));
+        joints.prepare(None, None, now, || Ok(()));
+        let bus = Arc::new(Bus::default());
+        bus.profiled.store(true, Ordering::SeqCst);
+        let mut safety = Safety::new(Io(bus.clone()), FakeImu::new(), SafetyConfig::default());
+        let set = op(JointsOp::Set, &token, 1, Some(34), Some(0.2));
+        assert!(joints.request_at(&set, now).accepted);
+        joints.tick(&mut safety, false, Duration::from_millis(20), now);
+        let later = now + Duration::from_millis(500);
+        assert!(joints.request_at(&set, later).accepted);
+        assert!(
+            !joints
+                .request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.1)), later)
+                .accepted
+        );
+        joints.tick(&mut safety, false, Duration::from_millis(20), later);
+        assert_eq!(
+            *bus.events.lock().unwrap(),
+            vec![
+                Event::Position(MOUTH_INDEX, 0.2),
+                Event::Torque(MOUTH_INDEX, true)
+            ]
+        );
+        assert!(
+            joints
+                .request_at(&op(JointsOp::Release, &token, 2, None, None), later)
+                .accepted
+        );
+        joints.tick(&mut safety, false, Duration::from_millis(20), later);
+        assert!(!joints.request_at(&set, later).accepted);
+        assert_eq!(
+            bus.events.lock().unwrap().last(),
+            Some(&Event::Torque(MOUTH_INDEX, false))
+        );
     }
 
     #[test]
@@ -766,16 +846,12 @@ mod tests {
         let (joints, mut safety, bus, now, token) = fixture();
         assert!(
             joints
-                .request_at(
-                    &op(JointsOp::Set, &token, 1, Some(34), Some(0.2)),
-                    false,
-                    now
-                )
+                .request_at(&op(JointsOp::Set, &token, 1, Some(34), Some(0.2)), now)
                 .accepted
         );
         let mut sample = Sensors::default();
         sample.positions[MOUTH_INDEX] = MOUTH_OPEN + 0.2;
-        joints.prepare(Some(&sample), false, now);
+        joints.prepare(Some(&sample), None, now, || Ok(()));
         joints.tick(&mut safety, true, Duration::from_millis(20), now);
         assert!(
             bus.events.lock().unwrap().is_empty(),

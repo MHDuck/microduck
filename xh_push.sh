@@ -139,7 +139,7 @@ else
     set -- "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" "$bin_dir/configd" deploy/robotd.toml \
         configd/systemd/configd.service mediad/systemd/60-duck-audio.conf \
         scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
-        scripts/standup-test.py scripts/capture-stand-calibration.py \
+        scripts/standup-test.py scripts/capture-stand-calibration.py APP/board/duck_app_server.py \
         "$@"
 fi
 binary_hashes=$(cd "$bin_dir" && sha256sum $daemons)
@@ -189,6 +189,8 @@ else
     done
     # Direct Update protects individual files in the resolved release, not the boot config.
     set -- /etc/robot/robotd.toml "$audio_dropin" "$configd_unit"
+    companion=/opt/duck-app/duck_app_server.py
+    if [ -f "$companion" ]; then set -- "$@" "$companion"; fi
     for daemon in robotd mediad padd configd; do
         set -- "$@" "$release/bin/$daemon"
     done
@@ -265,6 +267,12 @@ for model in "$incoming"/*.onnx; do
 done
 sudo install -m 644 "$incoming/robotd.toml" /etc/robot/robotd.toml.xh-new
 sudo install -D -m 644 "$incoming/configd.service" "$configd_unit.xh-new"
+if [ -f "$companion" ]; then
+    sudo cp -p "$companion" "$companion.xh-backup"
+    sudo install -m 644 "$incoming/duck_app_server.py" "$companion.xh-new"
+    sudo mv -f "$companion.xh-new" "$companion"
+    sudo cmp "$incoming/duck_app_server.py" "$companion"
+fi
 echo "==> installing mediad audio-library write permissions"
 sudo install -D -m 644 "$incoming/60-duck-audio.conf" "$audio_dropin.xh-new"
 sudo install -D -m 644 "$incoming/keyboard-control.py" "$release/scripts/keyboard-control.py.xh-new"
@@ -315,6 +323,10 @@ sudo systemctl restart configd
 systemctl is-active --quiet configd
 sudo systemctl start robotd
 systemctl is-active --quiet robotd
+if [ -f "$companion" ] && systemctl is-active --quiet duck-app.service; then
+    sudo systemctl restart duck-app.service
+    systemctl is-active --quiet duck-app.service
+fi
 for daemon in $restart_clients; do
     sudo systemctl start "$daemon"
     systemctl is-active --quiet "$daemon"
