@@ -84,7 +84,21 @@
         <label class="field-label" for="modelSlot">目标动作槽</label><select id="modelSlot"></select>
         <dl class="info-list model-files"><div><dt>当前运行版本</dt><dd id="loadedModelFile">连接后读取</dd></div><div><dt>已配置版本</dt><dd id="configuredModelFile">连接后读取</dd></div></dl>
         <label id="modelPinField" class="field-label" hidden>模型写入 PIN（自定义时填写）<input id="modelPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="使用默认 PIN 时留空"></label><p class="hint">应用或回滚会自动卸力并重启运动服务，请先托稳鸭子。</p><div class="button-row"><button class="primary" id="uploadModel" data-online>＋ 导入模型</button><button class="secondary" id="rollbackModel" data-online>回滚上次配置</button></div><p id="modelResult" class="hint" role="status" aria-live="polite"></p><div id="modelList" class="list"><p class="empty">连接后读取模型库</p></div><p class="hint" id="trainingInfo">训练配置：未读取</p></article>
-      <article class="card" id="updateCard"><div class="card-heading"><h2>软件更新</h2><span class="badge">鸭子主板</span></div><p class="hint">按鸭子的硬件渠道获取更新：V1 与 V2 分开发布。板端检测不到 UART5 时拒绝安装 V2 软件；手机 APP 本身不会被替换。</p><dl class="info-list"><div><dt>硬件版本</dt><dd id="updateHardware">未识别（检查更新后读取）</dd></div><div><dt>当前版本</dt><dd id="updateInstalled">—</dd></div><div><dt>可用版本</dt><dd id="updateCandidate">—</dd></div></dl><p class="hint update-source" id="updateSource"></p><h3>更新内容</h3><pre class="update-notes" id="updateNotes">检查更新后显示版本说明。</pre><p class="hint update-state" id="updateState" role="status" aria-live="polite">连接鸭子蓝牙后检查更新。</p><progress id="updateProgress" max="100" hidden aria-label="升级进度"></progress><div class="button-row"><button class="secondary" id="checkUpdate" disabled>检查更新 / 查询结果</button><button class="primary" id="installUpdate" disabled>安装更新</button></div><p class="hint">升级前将鸭子放稳、停止运动并关闭语音。升级期间退出遥控；完成后重新连接。蓝牙断开后可重新连接查询结果。</p></article>
+      <article class="card" id="updateCard">
+        <div class="card-heading"><h2>软件更新</h2><span class="badge">鸭子主板</span></div>
+        <dl class="info-list">
+          <div><dt>硬件版本</dt><dd id="updateHardware">V1</dd></div>
+          <div><dt>当前版本</dt><dd id="updateInstalled">—</dd></div>
+          <div><dt>可用版本</dt><dd id="updateCandidate">—</dd></div>
+        </dl>
+        <p class="hint update-source" id="updateSource"></p>
+        <h3>更新内容</h3>
+        <pre class="update-notes" id="updateNotes">检查更新后显示版本说明。</pre>
+        <p class="hint update-state" id="updateState" role="status" aria-live="polite">连接鸭子的 Wi-Fi 或蓝牙后检查更新。</p>
+        <progress id="updateProgress" max="100" hidden aria-label="升级进度"></progress>
+        <div class="button-row"><button class="secondary" id="checkUpdate" disabled>检查更新 / 查询结果</button><button class="primary" id="installUpdate">连接蓝牙安装</button></div>
+        <p class="hint">安装前请放稳鸭子、停止运动并关闭语音。安装期间会退出遥控，之后可重新连接查询结果。</p>
+      </article>
     </section>
   </main>
   <nav class="bottom-nav" aria-label="主导航"><button class="active" data-tab="control"><span>⌘</span>控制</button><button data-tab="features"><span>◈</span>功能</button><button data-tab="system"><span>◉</span>系统</button><button data-tab="settings"><span>⚙</span>设置</button></nav>

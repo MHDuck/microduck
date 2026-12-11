@@ -35,6 +35,8 @@ async function screenshot(name) {
 const mock = `
 window.__errors=[];addEventListener('error',e=>window.__errors.push(e.message));addEventListener('unhandledrejection',e=>window.__errors.push(String(e.reason)));
 window.__hardwareRevision=2;window.__v2Incompatible=false;
+window.__updateStatus=()=>[{component:'daemon',installed:window.__updated?'0.10.0':'0.9.0',phase:'idle',hardware_revision:window.__hardwareRevision}];
+window.__updateCheck=()=>window.__v2Incompatible?{state:'incompatible',candidate:'0.10.0',reason:'未检测到 /dev/ttyS5，V1 硬件不可安装 V2 更新'}:window.__updated?{state:'up_to_date',installed:'0.10.0'}:{state:'available',installed:'0.9.0',candidate:'0.10.0',changelog:'修复蓝牙连接；新增升级入口 <img src=x onerror=alert(1)>',mandatory:false};
 window.__calls=[]; window.__rpcCalls=[]; window.__signalCalls=[]; window.__stopLatched=false; window.__voice=true; window.__mode='web'; window.__driveMode='walk';
 window.__loginTimes=[];window.__loginHold=false;window.__finishLogin=null;
 window.__phoneRequests=[];window.__phonePending=null;window.__phoneLast=null;window.__phoneError='';window.__phoneHoldLoading=false;
@@ -66,6 +68,8 @@ async addIceCandidate(){}
 async setLocalDescription(){setTimeout(()=>{if(this.closed)return;const dc=this.dc={label:'control',readyState:'connecting',send:text=>{for(const line of text.trim().split(/\\r?\\n/)){const r=JSON.parse(line);window.__rpcCalls.push(r);let result={accepted:true};let error;
 if(r.method==='media.video')result={width:1280,height:720,rotate:0};
 else if(r.method==='system.info')result={name:'橙子鸭',serial:window.__deviceSerial};
+else if(r.method==='update.status')result=window.__updateStatus();
+else if(r.method==='update.check')result=window.__updateCheck();
 else if(r.method==='robot.subscribe'){result=Object.fromEntries(Object.entries(window.__models.slots).map(([k,v])=>[k,v.path]));setTimeout(()=>dc.onmessage&&dc.onmessage({data:JSON.stringify({jsonrpc:'2.0',method:'robot.state',params:window.__robotState()})+'\\n'}),8);}
 else if(r.method==='robot.health'){if(window.__healthError)error=window.__healthError;else result=window.__health;}
 else if(r.method==='robot.enable'){
@@ -136,8 +140,8 @@ if(r.op==='phoneSpeechCancel'&&window.__phonePending&&(!r.session||r.session===w
 const old=window.__phonePending;window.__phonePending=null;setTimeout(()=>window.duckNativeResult({id:old.id,error:'语音识别已取消'}),5);
 }
 if(r.op==='bleRpc'){
-if(r.method==='update.status')result={value:[{component:'daemon',installed:window.__updated?'0.10.0':'0.9.0',phase:'idle',hardware_revision:window.__hardwareRevision}]};
-if(r.method==='update.check')result=window.__v2Incompatible?{state:'incompatible',candidate:'0.10.0',reason:'未检测到 /dev/ttyS5，V1 硬件不可安装 V2 更新'}:window.__updated?{state:'up_to_date',installed:'0.10.0'}:{state:'available',installed:'0.9.0',candidate:'0.10.0',changelog:'修复蓝牙连接；新增升级入口 <img src=x onerror=alert(1)>',mandatory:false};
+if(r.method==='update.status')result={value:window.__updateStatus()};
+if(r.method==='update.check')result=window.__updateCheck();
 if(r.method==='update.apply'){window.__applyReply=r.id;setTimeout(()=>window.duckNativeEvent({type:'updateProgress',progress:{component:'daemon',phase:'downloading',percent:42}}),20);return;}
 }
 if(r.op==='loadSettings'){window.__loadingSettings++;result=JSON.parse(JSON.stringify(window.__settingsBySerial[window.__nativeSerial]||{}));}
@@ -779,12 +783,31 @@ async function reconnectCases() {
     if (process.env.DUCK_TEST_RESTART_ONLY === '1') { await robotRestartCases(); return; }
     if (process.env.DUCK_TEST_SERVO_CALIBRATION_ONLY === '1') { await servoCalibrationCases(); return; }
     if (process.env.DUCK_TEST_OTA_ONLY === '1') {
-      await evaluate(`window.__hardwareRevision=undefined;document.querySelector('.bottom-nav [data-tab="settings"]').click();document.getElementById('checkUpdate').click()`);
+      await evaluate(`window.__hardwareRevision=undefined;window.__calls=[];window.__rpcCalls=[];
+        window.duckNativeEvent({type:'disconnected',transport:'ble'});
+        document.querySelector('.bottom-nav [data-tab="settings"]').click()`);
+      assert.equal(await evaluate(`document.getElementById('checkUpdate').disabled`), false, 'A live Wi-Fi connection can check updates without BLE');
+      assert.equal(await evaluate(`document.getElementById('updateHardware').textContent`), 'V1');
+      assert.doesNotMatch(await evaluate(`document.getElementById('updateCard').textContent`), /分开发布|未识别/);
+      await evaluate(`document.getElementById('checkUpdate').click()`);
       await waitFor(`document.getElementById('updateCandidate').textContent==='0.10.0'`, 'Old firmware check must finish');
-      assert.match(await evaluate(`document.getElementById('updateHardware').textContent`), /未识别.*不视为 V2/);
+      assert.equal(await evaluate(`document.getElementById('updateHardware').textContent`), 'V1');
+      assert.equal(await evaluate(`document.getElementById('updateInstalled').textContent`), '0.9.0');
+      assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method.startsWith('update.')).map(r=>[r.method,r.params])`), [
+        ['update.status', {}], ['update.check', {component:'daemon'}],
+      ]);
+      assert.equal(await evaluate(`window.__calls.some(r=>r.op==='bleRpc')`), false);
+      assert.equal(await evaluate(`document.getElementById('installUpdate').textContent`), '连接蓝牙安装');
+      await evaluate(`document.getElementById('installUpdate').click()`);
+      assert.equal(await evaluate(`document.getElementById('deviceDialog').open`), true);
+      await waitFor(`!!document.querySelector('.device-button')`, 'Update must offer a BLE device scan');
+      await evaluate(`document.querySelector('.device-button').click()`);
+      await waitFor(`window.__calls.some(r=>r.op==='bleRpc'&&r.method==='update.check')&&document.getElementById('connectionLabel').textContent==='已连接'&&!document.getElementById('checkUpdate').disabled`, 'Selected duck must check its version over BLE');
+      assert.equal(await evaluate(`document.getElementById('updateDialog').open`), false);
+      assert.equal(await evaluate(`window.__calls.some(r=>r.method==='update.apply')`), false, 'BLE selection only authorizes the read');
       await evaluate(`window.__hardwareRevision=1;window.__v2Incompatible=true;document.getElementById('checkUpdate').click()`);
       await waitFor(`document.getElementById('updateState').textContent.includes('/dev/ttyS5')`, 'V1 rejection must be visible');
-      assert.match(await evaluate(`document.getElementById('updateHardware').textContent`), /V1.*不可安装 V2/);
+      assert.equal(await evaluate(`document.getElementById('updateHardware').textContent`), 'V1');
       assert.equal(await evaluate(`document.getElementById('installUpdate').disabled`), true);
       assert.equal(await evaluate(`window.__calls.some(r=>r.method==='update.apply')`), false);
       assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '已连接', 'Rejected update preserves the current control connection');
@@ -793,7 +816,7 @@ async function reconnectCases() {
       await evaluate(`document.querySelector('.bottom-nav [data-tab="settings"]').click();document.getElementById('checkUpdate').click()`); await sleep(100);
       assert.equal(await evaluate(`document.querySelector('#page-settings > article:last-of-type').id`),'updateCard');
       assert.equal(await evaluate(`document.getElementById('updateInstalled').textContent`),'0.9.0');
-      assert.match(await evaluate(`document.getElementById('updateHardware').textContent`),/V2.*UART5/);
+      assert.equal(await evaluate(`document.getElementById('updateHardware').textContent`), 'V2');
       assert.equal(await evaluate(`document.getElementById('updateCandidate').textContent`),'0.10.0');
       assert.match(await evaluate(`document.getElementById('updateSource').textContent`),/gitee.com\/offerexe\/microduck_rust\/releases/);
       assert.equal(await evaluate(`document.querySelectorAll('#updateNotes img').length`),0,'Release notes must remain plain text');
@@ -822,7 +845,7 @@ async function reconnectCases() {
       await evaluate(`document.getElementById('checkUpdate').click()`); await sleep(100);
       assert.match(await evaluate(`document.getElementById('updateState').textContent`),/最新版本/);
       assert.deepEqual(await evaluate(`window.__errors`),[]);
-      console.log('PASS: OTA settings, notes, confirmation/cancel, voice guard, exact-version apply, progress, completion and recheck.');
+      console.log('PASS: Wi-Fi OTA lookup, V1 fallback, Bluetooth handoff, blocked incompatible install, confirmation, exact-version apply, progress and recheck.');
       console.log('Screenshots: '+output); return;
     }
 

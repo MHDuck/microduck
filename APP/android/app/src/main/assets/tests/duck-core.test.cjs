@@ -278,7 +278,7 @@ test('WebRTC explicitly allows existing web RPCs and refuses arbitrary motor/con
     await assert.rejects(rtc.rpc(method), /白名单/);
   }
   assert.deepEqual(sent, []);
-  for (const method of ['media.video', 'system.info', 'robot.subscribe', 'robot.health', 'robot.setMode', 'robot.speech', 'robot.vision', 'robot.move', 'robot.audio', 'system.reboot', 'system.restartRobot', 'robot.shutdown']) {
+  for (const method of ['media.video', 'system.info', 'robot.subscribe', 'robot.health', 'robot.setMode', 'robot.speech', 'robot.vision', 'robot.move', 'robot.audio', 'system.reboot', 'system.restartRobot', 'robot.shutdown', 'update.status', 'update.check']) {
     const response = rtc.rpc(method);
     assert.equal(sent.at(-1).method, method);
     if (method === 'system.restartRobot') assert.deepEqual(sent.at(-1), { jsonrpc: '2.0', id: sent.at(-1).id, method, params: {} });

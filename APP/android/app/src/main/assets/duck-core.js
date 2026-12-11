@@ -290,7 +290,7 @@
       if (!['media.video', 'app.control', 'system.info', 'net.status', 'robot.subscribe', 'robot.health', 'robot.mode', 'robot.setMode',
         'robot.speech', 'robot.vision', 'robot.move', 'robot.stop', 'robot.head', 'robot.mouth', 'robot.enable',
         'robot.init', 'robot.relax', 'robot.do', 'robot.sound', 'robot.audio', 'robot.joints', 'robot.calibrateServos',
-        'system.reboot', 'system.restartRobot', 'robot.shutdown'].includes(method)) return Promise.reject(new Error('此方法不在网页客户端协议白名单中'));
+        'system.reboot', 'system.restartRobot', 'robot.shutdown', 'update.status', 'update.check'].includes(method)) return Promise.reject(new Error('此方法不在网页客户端协议白名单中'));
       if (!this.isOpen()) return Promise.reject(new Error('控制通道未连接'));
       const id = this.nextId++;
       return new Promise((resolve, reject) => {

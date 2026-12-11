@@ -2,6 +2,8 @@
 
 Android、iOS 和其他客户端接入请看 [移动端 OTA 协议](app-ota-protocol.md)，包含 BLE 分包、认证、JSON-RPC 示例、错误处理和断线恢复。
 
+Android APP 0.1.27 起可通过已连接的 WebRTC 控制通道调用 `update.status` 和 `update.check`。安装使用板端现有的蓝牙接口。Wi-Fi 查到新版本后，「连接蓝牙安装」会打开设备选择，连上所选设备后重新检查版本。
+
 当前在线更新源是 `origin` 对应的 [microduck_rust 发行版](https://gitee.com/offerexe/microduck_rust/releases)。`origin` 保持 `https://gitee.com/offerexe/microduck_rust.git`。不再提供 GitHub Releases 或 Hugging Face 更新源；本地签名包 `--from` 保留用于首次迁移和离线恢复。
 
 ## APP 中使用

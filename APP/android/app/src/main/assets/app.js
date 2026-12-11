@@ -4,7 +4,7 @@
   const C = window.DuckCore;
   const state = {
     online: false, ble: false, connecting: false, scanning: false, devices: [], mode: 'web', signallingPort: 8443, foreground: true,
-    settings: C.settings(), host: '', name: '', serial: '', network: {},
+    settings: C.settings(), host: '', name: '', serial: '', bleSerial: '', network: {},
     phoneNetwork: null, phoneReason: '', duckNetworkAt: 0, networkSource: '', networkError: null,
     connectionPhase: '', discoveryWarning: '', connectionRoute: null, loginEpoch: null,
     networkBinding: null, connectionPin: '',
@@ -22,6 +22,7 @@
   let webBackend = null;
   let updater = null;
   let updateIntent = null;
+  let checkAfterBle = false;
   let phoneReadEpoch = 0;
   let standUpTask = null;
   let standUpRobotTime = null;
@@ -184,7 +185,8 @@
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
   function renderEnabled() {
-    updater?.connection(state.serial, state.ble);
+    const updateBle = state.ble && (!state.bleSerial || !state.serial || state.bleSerial === state.serial);
+    updater?.connection(state.serial || state.host, updateBle ? 'ble' : state.online && rtc.isOpen() ? 'lan' : null);
     const updating = Boolean(updater?.applying);
     document.querySelectorAll('[data-online]').forEach(item => { item.disabled = !state.online || state.powerBusy; });
     document.querySelectorAll('[data-ble]').forEach(item => { item.disabled = !state.ble; });
@@ -244,8 +246,10 @@
       for (const id of ['openDevices', 'bannerConnect', 'scanDevices', 'retryNetwork', 'lanConnect', 'disconnectDevice']) $(id).disabled = true;
     }
     if (updater) {
-      $('checkUpdate').disabled = !state.ble || updater.busy || state.powerBusy;
-      $('installUpdate').disabled = !state.ble || updater.busy || !updater.candidate || state.powerBusy || servos.calibrating;
+      $('checkUpdate').disabled = !updater.transport || updater.busy || state.powerBusy || state.connecting;
+      $('installUpdate').textContent = updater.canInstall ? '安装更新' : '连接蓝牙安装';
+      $('installUpdate').disabled = updater.busy || state.powerBusy || state.connecting || servos.calibrating
+        || (updater.canInstall && !updater.candidate);
     }
     if (standUpTask) {
       document.querySelectorAll('[data-control]:not([data-control=relax]), .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
@@ -409,6 +413,7 @@
     if (!state.devices.length) empty(list, '未发现 DUCK\n请确认鸭子已开机且蓝牙可用，再次扫描。');
     for (const device of state.devices) {
       const item = button(list, '', 'device-button', async () => {
+        const checkUpdateOnConnect = checkAfterBle;
         cancelWebReconnect();
         state.connecting = true; renderEnabled();
         $('deviceHelp').textContent = `正在连接 ${device.name}…`;
@@ -424,10 +429,11 @@
           const result = await native('connect', { address: device.address });
           if (selectionEpoch !== sessionEpoch) return;
           state.ble = true; state.name = result.name || result.system && result.system.name || device.name;
-          state.serial = result.serial || result.system && result.system.serial || '';
+          state.bleSerial = state.serial = result.serial || result.system && result.system.serial || '';
           setDuckNetwork(result.network || result.net || {}, '蓝牙');
           state.host = result.host || firstIp(state.network);
           $('deviceDialog').close(); renderConnection();
+          if (checkUpdateOnConnect) updater.check();
           if (duckNeedsWifi()) {
             openWifiDialog(networkComparison());
             readPhoneNetwork(false).catch(() => {});
@@ -644,10 +650,15 @@
     if (!host) { if (state.ble) openWifiDialog(networkComparison()); else throw new Error('请先填写鸭子 IP'); return; }
     await login(host, '', state.mode);
   }
-  function openDevices() { cancelWebReconnect(); resetPads(); webBackend?.cancelMouth(); servos.release(); if (!$('deviceDialog').open) $('deviceDialog').showModal(); }
+  function openDevices() {
+    checkAfterBle = false;
+    cancelWebReconnect(); resetPads(); webBackend?.cancelMouth(); servos.release();
+    if (!$('deviceDialog').open) $('deviceDialog').showModal();
+  }
   $('openDevices').onclick = openDevices;
   $('bannerConnect').onclick = openDevices;
   $('closeDevices').onclick = () => $('deviceDialog').close();
+  $('deviceDialog').onclose = () => { checkAfterBle = false; };
   $('scanDevices').onclick = () => scan();
   $('showLan').onclick = () => { $('deviceDialog').close(); selectTab('settings'); $('hostInput').focus(); };
   $('disconnectDevice').onclick = () => busy($('disconnectDevice'), async () => {
@@ -659,7 +670,7 @@
     diagnostics.stop();
     sessionEpoch++; state.statusPending = null;
     closeRtc(); state.camera = false; state.online = false; state.ble = false; state.status = null;
-    state.name = ''; state.serial = ''; state.host = ''; state.connectionPin = '';
+    state.name = ''; state.serial = ''; state.bleSerial = ''; state.host = ''; state.connectionPin = '';
     state.network = {}; state.duckNetworkAt = 0; state.networkError = null; state.wifiTarget = ''; state.networkBinding = null;
     cameraState('相机未开启'); renderConnection(); renderStatus();
     $('deviceHelp').textContent = '连接已断开，可再次选择鸭子。';
@@ -1317,8 +1328,10 @@
   setInterval(() => servos.tick(), 250);
 
   updater = new window.DuckUpdate.Controller({
-    rpc: (method, params, timeout) => native('bleRpc', { method, params }, timeout || 125000),
+    rpc: (method, params, timeout = 125000) => updater.transport === 'lan'
+      ? rtc.rpc(method, params, timeout) : native('bleRpc', { method, params }, timeout),
     prepare: async () => {
+      if (!state.foreground) throw new Error('请在 APP 前台安装更新');
       if (state.modelTask) throw new Error('模型配置正在更新，请等待板端确认。');
       if (servos.calibrating) throw new Error('请等待舵机校零结束');
       if (state.powerBusy) throw new Error('电源操作尚未完成');
@@ -1345,15 +1358,25 @@
   $('updateSource').textContent = `发布地址：${window.DuckUpdate.RELEASES_URL}`;
   $('checkUpdate').onclick = () => updater.check();
   $('installUpdate').onclick = () => {
-    if (!updater.candidate || updater.busy || !state.ble) return;
-    updateIntent = { version: updater.candidate, serial: state.serial };
-    $('updateConfirmText').textContent = `将鸭子软件从 ${updater.installed || '未知版本'} 升级到 ${updateIntent.version}。请先放稳鸭子并停止运动。安装时会关闭当前遥控连接，失败可能回退；完成后请重新连接。`;
+    if (updater.busy) return;
+    if (!updater.canInstall) {
+      openDevices();
+      checkAfterBle = true;
+      $('deviceHelp').textContent = state.name
+        ? `请选择 ${state.name} 的蓝牙。连接后会重新检查该鸭子的更新。`
+        : '请选择要更新的鸭子。蓝牙连接后会检查更新。';
+      if (!state.scanning) scan();
+      return;
+    }
+    if (!updater.candidate) return;
+    updateIntent = { version: updater.candidate, epoch: updater.epoch };
+    $('updateConfirmText').textContent = `将 ${state.name || '当前鸭子'} 从 ${updater.installed || '未知版本'} 升级到 ${updateIntent.version}。请先放稳鸭子并停止运动。安装时会关闭当前遥控连接，完成后请重新连接。`;
     $('updateDialog').showModal();
   };
   $('cancelUpdate').onclick = () => { updateIntent = null; $('updateDialog').close(); };
   $('confirmUpdate').onclick = () => {
     const intent = updateIntent; updateIntent = null; $('updateDialog').close();
-    if (intent && intent.serial === state.serial) updater.apply(intent.version);
+    if (intent && updater.valid(intent.epoch)) updater.apply(intent.version);
   };
 
   async function persistSettings() {

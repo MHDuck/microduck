@@ -9,7 +9,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
 function setup(respond = method => method === 'update.status' ? idle : available, prepare = async () => {}) {
   const calls = [];
   const controller = new Controller({ rpc: async (...args) => { calls.push(args); return respond(...args); }, prepare });
-  controller.connection('duck-a', true);
+  controller.connection('duck-a', 'ble');
   return { controller, calls };
 }
 
@@ -44,13 +44,13 @@ test('disconnected and switched devices ignore stale responses and never replay 
   const result = deferred();
   const { controller: c, calls } = setup(method => method === 'update.apply' ? result.promise : method === 'update.status' ? idle : available);
   await c.check(); const applying = c.apply('0.10.0'); await flush();
-  c.connection('duck-a', false); assert.match(c.text, /可能仍在继续/);
-  c.connection('duck-b', true);
+  c.connection('duck-a', 'lan'); assert.match(c.text, /可能仍在继续/);
+  c.connection('duck-b', 'ble');
   result.resolve({ outcome: 'applied', to: '0.10.0' }); await applying;
   assert.equal(c.installed, null); assert.equal(c.candidate, null);
   assert.equal(calls.filter(c => c[0] === 'update.apply').length, 1);
   const status = deferred(); const other = setup(() => status.promise).controller;
-  const checking = other.check(); other.connection('duck-b', true);
+  const checking = other.check(); other.connection('duck-b', 'ble');
   status.resolve(idle); await checking;
   assert.equal(other.installed, null); assert.equal(other.candidate, null);
 });
@@ -84,18 +84,30 @@ test('reconnection can show a completed rollback from persistent board history',
   await c.check(); assert.match(c.text, /最近一次：已回退（健康检查失败）/);
 });
 
-test('hardware is reported by the board, never inferred from the APK or connection name', async () => {
+test('hardware displays V1 for older boards and V2 only when reported explicitly', async () => {
   for (const revision of [1, 2, undefined, '2', 3]) {
     const { controller: c } = setup(method => method === 'update.status'
       ? [{ ...idle.value[0], hardware_revision: revision }] : available);
+    assert.equal(hardwareText(c.hardwareRevision), 'V1');
     await c.check();
-    assert.equal(c.hardwareRevision, revision === 1 || revision === 2 ? revision : null);
-    if (revision === 1) assert.match(hardwareText(c.hardwareRevision), /V1.*不可安装 V2/);
-    else if (revision === 2) assert.match(hardwareText(c.hardwareRevision), /V2.*UART5/);
-    else assert.match(hardwareText(c.hardwareRevision), /未识别.*不视为 V2/);
-    c.connection('duck-v2-in-name', false);
-    assert.equal(c.hardwareRevision, null);
+    assert.equal(hardwareText(c.hardwareRevision), revision === 2 ? 'V2' : 'V1');
+    c.connection('duck-v2-in-name', null);
+    assert.equal(hardwareText(c.hardwareRevision), 'V1');
   }
+});
+
+test('LAN can look up an update and a new BLE connection must check it again before installing', async () => {
+  const { controller: c, calls } = setup();
+  c.connection('duck-a', 'lan');
+  await c.check();
+  assert.equal(c.candidate, available.candidate);
+  assert.match(c.text, /连接蓝牙后可安装/);
+  await c.apply(available.candidate);
+  assert.deepEqual(calls.map(call => call[0]), ['update.status', 'update.check']);
+  c.connection('duck-a', 'ble');
+  await c.apply(available.candidate);
+  assert.equal(c.candidate, null);
+  assert.equal(calls.length, 2);
 });
 
 test('V1 incompatible V2 candidate never enables install or submits apply', async () => {
