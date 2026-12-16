@@ -883,3 +883,64 @@ test('library outage never breaks control connection, refresh recovers, and clos
   finish({ uploads: true, items: [{ id: 'late', name: 'wrong duck' }], overrides: {} }); await pending;
   assert.equal(backend.audioStatus().items[0].name, 'hello.wav');
 });
+
+test('only explicit ESP32 no-speech capability skips the joystick preflight', async () => {
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc);
+  rtc.speech = { available: false, enabled: false, state: 'unavailable' };
+  await b.initialize();
+  b.info.serial = 'AABBCCDDEEFF';
+  assert.equal(b.directJoystick, false);
+  b.models.roller = 'rollerswalk_v1.0';
+  assert.equal(b.directJoystick, true);
+  rtc.calls = [];
+  await b.control({ kind: 'manual', vx: .2 });
+  assert.deepEqual(rtc.calls.map(([method]) => method), ['robot.move']);
+  b.setVoice({ ...rtc.speech, accepted: false });
+  assert.equal(b.directJoystick, false);
+  rtc.speech = { available: true, enabled: true, state: 'on' };
+  await b.refreshStatus();
+  assert.equal(b.directJoystick, false);
+  await assert.rejects(b.control({ kind: 'manual', vx: .2 }), /不支持语音/);
+  assert.equal(rtc.calls.at(-1)[0], 'robot.speech');
+});
+
+test('ESP32 sends latest values with bounded replies and immediate release even under backpressure', async () => {
+  const { ManualSender } = require('../duck-core.js');
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc);
+  rtc.dc = { ordered: true, bufferedAmount: 0 };
+  b.info.serial = '000000000000';
+  b.models.roller = null;
+  b.setVoice({ available: false, enabled: false, state: 'unavailable' });
+  const sent = [], replies = [], errors = [];
+  rtc.rpc = (method, params) => {
+    assert.equal(method, 'robot.move');
+    sent.push(params.vx);
+    return params.vx ? new Promise((resolve, reject) => replies.push({ resolve, reject })) : Promise.resolve({ accepted: true });
+  };
+  const sender = new ManualSender(body => b.control(body), e => errors.push(e),
+    () => { b.cancelManual(); return true; }, () => b.joystickWindow());
+  sender.allowed = true;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const tick = async vx => { sender.set({ vx, vy: 0, vyaw: 0 }); sender.tick(); await flush(); };
+  for (const vx of [.1, .2, .3, .4, .15]) await tick(vx);
+  assert.deepEqual(sent, [.1, .2, .3, .4]);
+  replies[2].resolve({ accepted: true }); await flush();
+  replies[0].resolve({ accepted: true }); await flush();
+  assert.equal(b.status().control.velocity[0], .3);
+  rtc.dc.bufferedAmount = 100;
+  await tick(.25);
+  rtc.dc.bufferedAmount = 0;
+  await tick(-.2);
+  assert.deepEqual(sent, [.1, .2, .3, .4, -.2]);
+  rtc.dc.bufferedAmount = 100;
+  sender.reset(); await flush();
+  assert.equal(sent.at(-1), 0);
+  replies[1].reject(new Error('old request'));
+  replies[3].resolve({ accepted: true });
+  replies[4].resolve({ accepted: true });
+  await flush();
+  assert.equal(sender.pending, null);
+  assert.deepEqual(errors, []);
+  assert.equal(b.status().control.manual_active, false);
+  assert.deepEqual(b.status().control.velocity, [0, 0, 0]);
+});

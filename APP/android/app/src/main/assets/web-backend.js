@@ -51,6 +51,8 @@
       this.controlState = { manual_active: false, stop_latched: false, velocity: [0, 0, 0], maintenance: false };
       this.manualUntil = 0;
       this.motionEpoch = 0;
+      this.moveSequence = 0;
+      this.lastMoveAck = 0;
       this.timedSkill = null;
       this.standUpVersion = 0; this.standUpActive = false;
       this.voiceVersion = 0;
@@ -215,9 +217,25 @@
 
     setVoice(value, version = this.voiceVersion) {
       if (version !== this.voiceVersion) return;
+      // Only trust an explicit response. A missing RPC also makes feature() return
+      // unavailable, but cannot establish that this device lacks voice control.
+      this.noBoardSpeech = value.available === false && value.enabled === false
+        && value.state === 'unavailable' && value.accepted !== false;
       this.voice = { ...value, available: value.available === true, enabled: value.enabled === true,
         running: value.enabled === true && value.state === 'on', paused_for_audio: false, status: value.state || 'unknown', reason: value.reason || '' };
       this.capabilities.voice = this.voice.available;
+    }
+
+    get directJoystick() {
+      // The ESP32 firmware identifies itself by MAC serial and a dedicated roller slot.
+      return this.noBoardSpeech === true && /^[0-9a-f]{12}$/i.test(this.info.serial || '')
+        && Object.prototype.hasOwnProperty.call(this.models, 'roller') && !this.voice.enabled && !this.voiceChanging;
+    }
+
+    joystickWindow() {
+      if (!this.directJoystick || this.rtc.dc?.ordered !== true) return 1;
+      // At 10 Hz allow up to four unacknowledged samples. Never queue behind unsent data.
+      return this.rtc.dc.bufferedAmount > 0 ? 0 : 4;
     }
 
     async initialize() {
@@ -561,7 +579,9 @@
       }
       requireValue(!this.standUpActive || ['stop', 'relax', 'release'].includes(kind), '起身请求正在处理，请稍后操作');
       if (kind === 'mode') requireValue(['walk', 'roller'].includes(body.mode), '运动模式无效');
-      if (['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
+      // Direct samples can overlap. Stop and release invalidate the entire gesture.
+      const direct = kind === 'manual' && this.directJoystick;
+      if (!direct && ['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
       const epoch = this.motionEpoch;
       if (kind === 'manual') {
         const queuedAt = Date.now(), voiceVersion = this.voiceVersion;
@@ -569,13 +589,16 @@
           finite(body.vy === undefined ? 0 : body.vy, -.3, .3, '横向速度'), finite(body.vyaw === undefined ? 0 : body.vyaw, -1.5, 1.5, '转向速度')];
         if (velocity.some(value => value !== 0)) {
           requireValue(!this.voiceChanging, '语音开关正在切换，请稍后手动操作');
-          this.setVoice(await this.feature('speech'), voiceVersion);
-          requireValue(epoch === this.motionEpoch && Date.now() - queuedAt <= 250, '摇杆指令已取消或过期，请重新操作');
+          if (!direct) {
+            this.setVoice(await this.feature('speech'), voiceVersion);
+            requireValue(epoch === this.motionEpoch && Date.now() - queuedAt <= 250, '摇杆指令已取消或过期，请重新操作');
+          }
           if (this.voice.enabled) unsupported(UNSUPPORTED.voiceManual);
         }
-        const sentAt = Date.now();
+        const sentAt = Date.now(), sequence = ++this.moveSequence;
         await this.call('robot.move', { vx: velocity[0], vy: velocity[1], vyaw: velocity[2] });
-        if (epoch === this.motionEpoch) {
+        if (epoch === this.motionEpoch && sequence > this.lastMoveAck) {
+          this.lastMoveAck = sequence;
           this.manualUntil = velocity.some(value => value !== 0) ? sentAt + 500 : 0;
           this.controlState.velocity = velocity;
         }

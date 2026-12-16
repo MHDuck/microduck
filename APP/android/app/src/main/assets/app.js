@@ -968,7 +968,7 @@
   }, () => {
     if (state.mode === 'web' && webBackend) { webBackend.cancelManual(); return true; }
     return false;
-  });
+  }, () => state.mode === 'web' && webBackend && !phoneMotion ? webBackend.joystickWindow() : 1);
   function centered() { return pointerIds.move == null && pointerIds.turn == null; }
   function voiceBlocksManual() {
     return state.mode === 'web' && state.status && state.status.voice && state.status.voice.enabled

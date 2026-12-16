@@ -91,7 +91,7 @@
   }
 
   class ManualSender {
-    constructor(send, onError, cancel) {
+    constructor(send, onError, cancel, sendWindow = () => 1) {
       this.send = send;
       this.onError = onError;
       this.cancel = cancel;
@@ -99,7 +99,8 @@
       this.value = { vx: 0, vy: 0, vyaw: 0 };
       this.allowed = false;
       this.sent = false;
-      this.pending = null;
+      this.sendWindow = sendWindow;
+      this.inFlight = new Set();
       this.releasing = false;
     }
     set(value) {
@@ -107,20 +108,24 @@
       if (!this.moving()) this.release();
     }
     moving() { return Boolean(this.value.vx || this.value.vy || this.value.vyaw); }
+    get pending() {
+      return this.inFlight.size ? Promise.allSettled(this.inFlight) : null;
+    }
     tick() {
-      if (!this.allowed || !this.moving() || this.pending || this.releasing) return;
+      if (!this.allowed || !this.moving() || this.releasing || this.inFlight.size >= this.sendWindow()) return;
       this.sent = true;
       const generation = this.generation;
-      this.pending = Promise.resolve().then(() => {
+      const request = Promise.resolve().then(() => {
         if (generation !== this.generation || !this.allowed || !this.moving()) return;
         return this.send({ kind: 'manual', ...this.value });
       });
-      this.pending.catch(error => {
+      this.inFlight.add(request);
+      request.catch(error => {
         if (generation !== this.generation) return;
         this.allowed = false;
         this.value = { vx: 0, vy: 0, vyaw: 0 };
         if (this.onError) this.onError(error);
-      }).finally(() => { this.pending = null; });
+      }).finally(() => { this.inFlight.delete(request); });
     }
     release() {
       this.generation++;
