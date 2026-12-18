@@ -523,6 +523,10 @@ class RobotdDiagnostics:
                 status = "保护已触发"
             elif fall.get("recovery_active") or policy == "standup":
                 status = "起身中"
+                if self.drive_mode == "roller":
+                    status = "已回位，请扶正" if fall.get("recovery_active") else "轮滑固定回位中"
+            elif policy == "stand" and self.drive_mode == "roller":
+                status = "轮滑待命"
             elif fall.get("imu_ready", (self._health.get("imu") or {}).get("ready")) is False:
                 status = "IMU 未就绪"
             elif safety.get("limp") or policy == "limp_fall":
@@ -547,6 +551,8 @@ class RobotdDiagnostics:
         return self.last_error or self._health_warning or status
 
     def model_name(self, policy):
+        if policy in ("standup", "stand") and self._models.get("stand") == "fixed_roller_home":
+            return "无（轮滑固定角度）"
         if policy in ("held", "protection", "homing", "limp_fall", "limp_pose", "handstand_setup", "motion_hold"):
             return "无（当前未执行运动模型）"
         key = {"standup": "stand", "sit": "sitstand", "rise": "sitstand", "roller": "walk"}.get(policy, policy)
@@ -786,7 +792,7 @@ class WalkTestLog:
                     diagnostic = line.startswith((b'{"type":"standup_status",', b'{"type":"servo_error",',
                                                   b'{"type":"imu_diagnostic",'))
                     # Retain the seconds before a sudden power loss without syncing every control tick.
-                    motion = line.startswith((b'{"type":"roulade",', b'{"type":"roller",'))
+                    motion = line.startswith((b'{"type":"roulade",', b'{"type":"roller",', b'{"type":"roller_home",'))
                     if motion or (last_motion_sync is not None and diagnostic):
                         now = time.monotonic()
                         if last_motion_sync is None or now - last_motion_sync >= 0.5:
@@ -1145,6 +1151,7 @@ def main():
                                     phase = "select_model"
                                     identity = call("robot.subscribe", {"hz": 20})
                                     log_standup("models", models=identity)
+                                    roller_home = identity.get("stand") == "fixed_roller_home"
                                     if identity.get("unavailable") or not identity.get("stand"):
                                         raise RuntimeError(identity.get("unavailable") or "未配置 StandUp 模型")
                                     call("robot.stop", {})
@@ -1154,8 +1161,11 @@ def main():
                                     call("robot.enable", {"on": True, "toggle": False, "stand_up": True})
                                     log_standup("request_accepted", model=identity["stand"])
                                     phase = "wait_for_completion"
-                                    print("\r\033[K起身中……", flush=True)
-                                    diagnostics.report(f"StandUp 模型：{identity['stand']}", fault=False)
+                                    if roller_home:
+                                        print("\r\033[K轮滑固定回位中，请托住机身，保持摇杆回中。", flush=True)
+                                    else:
+                                        print("\r\033[K起身中……", flush=True)
+                                        diagnostics.report(f"StandUp 模型：{identity['stand']}", fault=False)
                                     requested_at = time.monotonic()
                                     deadline = time.monotonic() + 14.0
                                     saw_standup = False
@@ -1167,6 +1177,9 @@ def main():
                                         policy = (latest_state or {}).get("policy")
                                         fall = ((latest_state or {}).get("safety", {}).get("fall") or {})
                                         active = policy == "standup" or fall.get("recovery_active")
+                                        if roller_home and fall.get("recovery_active") and phase != "placing":
+                                            phase = "placing"
+                                            print("\r\033[K已回到固定角度，现在请放直鸭子。", flush=True)
                                         if response.get("method") == "robot.state" and active:
                                             remaining = fall.get("recovery_remaining_s")
                                             if isinstance(remaining, (int, float)) and 0 <= remaining < math.inf:
@@ -1198,7 +1211,7 @@ def main():
                                     enabled = True
                                     log_standup("completed")
                                     diagnostics.clear()
-                                    print("\r\033[K起身完成，可继续行走。", flush=True)
+                                    print("\r\033[K起身完成，轮滑待命。" if roller_home else "\r\033[K起身完成，可继续行走。", flush=True)
                                 except KeyboardInterrupt:
                                     log_standup("interrupted", stage=phase)
                                     raise
@@ -1214,7 +1227,7 @@ def main():
                             elif key == "l" and pressed and (mode == "drive" or not connected):
                                 diagnostics.toggle_runtime()
                                 next_runtime = time.monotonic() + 1.0
-                            elif diagnostics.recovery_failed and key != "c":
+                            elif diagnostics.recovery_failed and key not in ("c", "m"):
                                 continue
                             elif not connected and key != "c":
                                 continue

@@ -6,9 +6,10 @@ license.workspace = true
 description = "Robot control daemon — skeleton"
 
 [features]
-testlog = ["duck-control/testlog", "dep:sha2"]
+testlog = ["duck-control/testlog", "dep:sha2", "dep:nix", "dep:time"]
 
 [dependencies]
+tempfile = "3.27.0"
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 duck-control = { path = "../duck-control" }
 robotd-params = { path = "../robotd-params" }
@@ -23,6 +24,8 @@ clap = { workspace = true, features = ["derive"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2 = { version = "0.11.0", optional = true }
+nix = { version = "0.31", features = ["fs", "user"], optional = true }
+time = { version = "0.3", features = ["local-offset"], optional = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
@@ -64,5 +67,4 @@ minisign = "0.9.1"
 semver.workspace = true
 sha2 = "0.11.0"
 tar = "0.4.46"
-tempfile = "3.27.0"
 zstd = "0.13"

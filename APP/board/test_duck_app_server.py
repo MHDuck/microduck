@@ -579,7 +579,7 @@ class AppTests(unittest.TestCase):
         with patch.object(self.backend, "rpc", side_effect=[{"mode":"roller"}, {"healthy": True}, {"walk":"轮滑_v2.1.onnx"}]):
             status = self.app.model_status(with_loaded=True)
         self.assertEqual(status["loaded"]["roller"], "轮滑_v2.1.onnx")
-        self.assertNotIn("walk", status["loaded"])
+        self.assertEqual(set(status["loaded"]), {"roller"})
         self.assertEqual(status["slots"]["walk"]["path"], "/old/walk.onnx")
         with patch.object(self.backend, "rpc", side_effect=appmod.ApiError("offline", 503)):
             self.assertIsNone(self.app.model_status(with_loaded=True)["loaded"])
@@ -631,6 +631,9 @@ class AppTests(unittest.TestCase):
             rpc.side_effect = [{"mode": "roller"}, {"healthy": True, "torque_off": False}, {"accepted": True, "walk": "chosen.onnx"}]
             self.assertTrue(self.app._verify_model("roller", {}, "/data/chosen.onnx"))
             self.assertEqual(rpc.call_args.args, ("robot.subscribe", {"hz": 1}))
+            for slot in appmod.SLOTS:
+                rpc.side_effect = [{"mode": "roller"}]
+                self.assertFalse(self.app._verify_model(slot, {}, "/data/shoe.onnx"))
             rpc.side_effect = [{"mode": "walk"}]
             self.assertFalse(self.app._verify_model("roller", {}, "/data/chosen.onnx"))
             rpc.side_effect = [{"mode": "walk"}, {"healthy": True}, {"accepted": True, "walk": "previous.onnx"}]

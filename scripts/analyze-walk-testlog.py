@@ -27,6 +27,10 @@ def load(path):
                 if (record["schema"], record["observation_len"], record["action_len"]) != (1, 61, 14):
                     raise ValueError("不支持的日志版本或 ONNX 张量维度")
                 sessions.append((record, []))
+            elif kind == "roller_home":
+                if not sessions or any(len(record[key]) != 15 for key in ("positions_rad", "requested_rad")):
+                    raise ValueError("轮滑回位记录应含 15 路反馈和目标")
+                sessions[-1][1].append(record)
             elif kind in ("walk", "roller", "standup", "roulade"):
                 if not sessions or len(record["observation"]) != 61 or (
                     record["action"] is not None and len(record["action"]) != 14
@@ -152,6 +156,27 @@ def report_hardware(sessions, events):
               f"角速度 Δ{event['gyro_delta_rad_s']:.2f} rad/s。")
 
 
+def report_roller_home(sessions):
+    count = 0
+    for header, frames in sessions:
+        home = [f for f in frames if f["type"] == "roller_home"]
+        if not home:
+            continue
+        count += len(home)
+        idle = [f for f in home if f["policy"] == "stand"]
+        errors = sum(f["write_error"] is not None for f in home)
+        print(f"\n## robotd {header['pid']} 轮滑固定回位")
+        waiting = sum(f["policy"] == "roller_wait" for f in home)
+        print(f"回位 {len(home)-len(idle)-waiting} 帧，等待放直 {waiting} 帧，待命 {len(idle)} 帧，写入错误 {errors} 帧。")
+        if idle:
+            print("待命时目标与实测角度的绝对误差 P95（rad），含独立嘴部。")
+            for i, ident in enumerate(header["joint_ids"]):
+                error = p95(delta(value(f, "requested_rad", i), value(f, "positions_rad", i))
+                            for f in idle if f["currents_ma"] is not None)
+                print(f"- ID {ident} {header['joint_names'][i]}  {error}")
+    return count
+
+
 def report_standup(sessions, events):
     if not events and not any(f["type"] == "standup" for _, frames in sessions for f in frames):
         return 0
@@ -227,6 +252,7 @@ def report_motion(sessions, kind, title, feedback):
 def report(sessions, events, standup_events, hardware_events):
     print("# Walk、轮滑、起身与前翻滚诊断")
     report_hardware(sessions, hardware_events)
+    home_samples = report_roller_home(sessions)
     diagnosed = report_standup(sessions, standup_events)
     roll_samples = report_motion(sessions, "roulade", "前翻滚", "roll_feedback")
     roller_samples = report_motion(sessions, "roller", "轮滑", "roller_feedback")
@@ -266,7 +292,7 @@ def report(sessions, events, standup_events, hardware_events):
             print(f"拍间隔中位数 {median(periods) / 1000:.2f} ms，最长 {max(periods) / 1000:.2f} ms，限制事件 {dict(limits)}。")
         for twist, pairs in sorted(groups.items(), key=lambda item: len(item[1]), reverse=True):
             compare(header, twist, pairs)
-    return samples or roll_samples or roller_samples or diagnosed or len(hardware_events)
+    return samples or roll_samples or roller_samples or home_samples or diagnosed or len(hardware_events)
 
 
 def replay(path, sessions):
@@ -275,7 +301,7 @@ def replay(path, sessions):
 
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     frames = [f for _, group in sessions for f in group
-              if f["model"]["sha256"] == digest and f["action"] is not None
+              if f["type"] != "roller_home" and f["model"]["sha256"] == digest and f["action"] is not None
               and None not in f["action"] and None not in f["observation"]]
     if not frames:
         raise ValueError("没有 SHA-256 匹配且输入输出均可重放的帧")

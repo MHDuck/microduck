@@ -28,7 +28,8 @@ class DeploymentTests(unittest.TestCase):
         self.log = self.root / "calls"
         self.env = dict(os.environ, HOME=str(self.home), REMOTE=str(self.remote), STUB_BIN=str(self.bin),
                         CALLS=str(self.log), PATH=f"{self.bin}:/usr/bin:/bin")
-        for key in ("PYTHON", "VIRTUAL_ENV", "PYTHONPATH", "DUCK_DEV_SECRET_KEY", "DUCK_PACKAGE_OUT"):
+        for key in ("PYTHON", "VIRTUAL_ENV", "PYTHONPATH", "DUCK_DEV_SECRET_KEY", "DUCK_PACKAGE_OUT",
+                    "DUCK_BUILD_TESTLOG", "DUCK_TESTLOG_USER"):
             self.env.pop(key, None)
 
     def write(self, path, contents):
@@ -108,7 +109,7 @@ if sys.argv[1] == 'metadata':
     print(json.dumps({'packages': [{'name': 'updater', 'version': '0.10.6'}]}))
 elif sys.argv[1] == 'board':
     target = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-unknown-linux-gnu/release'
-    target.mkdir(parents=True)
+    target.mkdir(parents=True, exist_ok=True)
     for name in ('updaterd', 'robotctl', 'robotd', 'configd', 'btd', 'padd', 'mediad',
                  'sounds', 'pet-detect', 'pet-features', 'tofd'):
         (target / name).write_bytes(b'stub binary')
@@ -134,6 +135,8 @@ else:
                         CARGO_TARGET_DIR=str(self.root / "build"), DUCK_PACKAGE_OUT=str(package_output))
         self.run_script(script, "--unsigned", "--package-only")
         package_call = next(call for call in self.calls() if call[0] == "cargo" and "package" in call)
+        build = next(call for call in self.calls() if call[:2] == ["cargo", "board"])
+        self.assertNotIn("--features=robotd/testlog", build)
         self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
         for source, destination in (
             ("docs/robot/walk-testlog.md", "docs/walk-testlog.md"),
@@ -151,6 +154,12 @@ else:
         self.assertEqual(factory_marker.read_text(), "keep factory")
         self.assertFalse(any(call[0] in ("ssh", "scp") for call in self.calls()))
         self.assertFalse((self.home / ".duck-keys").exists())
+        self.env["DUCK_BUILD_TESTLOG"] = "1"
+        self.env["DUCK_PACKAGE_OUT"] = str(self.root / "diagnostic artifacts")
+        self.run_script(script, "--unsigned", "--package-only")
+        builds = [call for call in self.calls() if call[:2] == ["cargo", "board"]]
+        self.assertIn("--features=robotd/testlog", builds[-1])
+        del self.env["DUCK_BUILD_TESTLOG"]
         self.env["DUCK_PACKAGE_OUT"] = str(self.root / "signed artifacts")
         result = self.run_script(script, "--package-only", success=False)
         self.assertIn("set DUCK_DEV_SECRET_KEY", result.stderr)
@@ -540,6 +549,10 @@ path = pathlib.Path(os.environ['SERVICE_STATES'])
 states = json.loads(path.read_text())
 action = sys.argv[1]
 if action == 'is-active': sys.exit(0 if states.get(sys.argv[-1], False) else 3)
+if action == 'show':
+    assert sys.argv[2:] == ['-p', 'MainPID', '--value', 'robotd']
+    print(1234)
+    sys.exit(0)
 if action == 'daemon-reload':
     root = pathlib.Path(os.environ['BOARD_ROOT'])
     dropin = root / 'etc/systemd/system/mediad.service.d/60-duck-audio.conf'
@@ -555,6 +568,15 @@ if action == 'start' and os.environ.get('INTERRUPT_PUSH'):
     sys.exit(0)
 for service in sys.argv[2:]:
     if action in ('start', 'restart') and service == os.environ.get('FAIL_SERVICE'): sys.exit(1)
+    if action == 'start' and service == 'robotd':
+        daemon = pathlib.Path(os.environ['BOARD_ROOT']) / 'opt/robot/daemon/current/bin/robotd'
+        if daemon.read_text() == 'recording robotd':
+            logs = pathlib.Path.home() / 'log'
+            logs.mkdir(exist_ok=True)
+            header = dict(type='robotd', schema=1, pid=int(os.environ.get('LOG_PID', '1234')),
+                          observation_len=61, action_len=14)
+            (logs / 'walk-testlog-20261218-075959-123456.jsonl').write_text(
+                json.dumps(dict(type='session', recorder='robotd')) + '\\n' + json.dumps(header) + '\\n')
     if action in ('start', 'restart') and service in ('configd', 'mediad'):
         root = pathlib.Path(os.environ['BOARD_ROOT'])
         assert (root / 'systemd-reloaded').is_file(), 'service started before daemon-reload'
@@ -801,6 +823,63 @@ for i, arg in enumerate(sys.argv):
         self.run_script(script, "--build", "radxa@board")
         for name in ("robotd", "mediad", "padd", "configd"):
             self.assertEqual((release / "bin" / name).read_text(), f"built {name}")
+
+    def recording_push_fixture(self):
+        script, _, release, services = self.push_fixture()
+        self.write(self.root / "build.sh", (ROOT / "build.sh").read_text())
+        self.write(self.root / "scripts/cross-sysroot.sh", "echo 'export PKG_CONFIG_SYSROOT_DIR=/fixture'\n")
+        self.fake("git", "print('abcdef0') if sys.argv[1] == 'rev-parse' else None\n")
+        self.fake("cargo", """
+recording = 'robotd/testlog' in sys.argv
+assert sys.argv[1:4] == ['board', '--locked', '--bins'] and '--offline' in sys.argv
+assert ('--features' in sys.argv) == recording
+target = pathlib.Path(os.environ['CARGO_TARGET_DIR'])
+assert target.name == ('native-testlog' if recording else 'native')
+if recording:
+    assert os.environ['DUCK_TESTLOG_USER'] == 'tester'
+    assert os.environ['DUCK_REVISION'] == 'abcdef0'
+out = target / 'aarch64-unknown-linux-gnu/release'
+out.mkdir(parents=True, exist_ok=True)
+for i, arg in enumerate(sys.argv):
+    if arg == '-p':
+        name = sys.argv[i + 1]
+        (out / name).write_text(('recording ' if recording else 'plain ') + name)
+""")
+        return script, release, services
+
+    def test_full_recording_build_then_plain_build(self):
+        script, release, services = self.recording_push_fixture()
+        self.write(self.root / "policies/new roller.onnx", "trained model")
+        self.write(Path(self.env["BOARD_ROOT"]) / "opt/duck-app/duck_app_server.py", "old worker")
+        services.write_text(json.dumps({"mediad": True, "duck-app.service": True, "padd": False}))
+        result = self.run_script(script, "--build", "--testlog", "tester@board")
+        self.assertIn("verified automatic testlog for robotd 1234", result.stdout)
+        self.assertIn("Get-Walk-TestLog.sh tester@board", result.stdout)
+        self.assertIn(["systemctl", "restart", "duck-app.service"], self.calls())
+        self.assertFalse(json.loads(services.read_text())["padd"])
+        self.assertEqual((release / "policies/new roller.onnx").read_text(), "trained model")
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), "new config")
+        for name in ("robotd", "mediad", "padd", "configd"):
+            self.assertEqual((release / "bin" / name).read_text(), "recording " + name)
+        log, = (self.remote / "log").glob("walk-testlog-*.jsonl")
+        original = log.read_bytes()
+        self.log.unlink()
+        result = self.run_script(script, "--build", "tester@board")
+        self.assertIn("policy recording disabled", result.stdout)
+        self.assertFalse(any(call[:2] == ["systemctl", "show"] for call in self.calls()))
+        self.assertEqual(log.read_bytes(), original)
+        for name in ("robotd", "mediad", "padd", "configd"):
+            self.assertEqual((release / "bin" / name).read_text(), "plain " + name)
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_recording_push_rejects_a_log_from_another_robotd(self):
+        script, _, _ = self.recording_push_fixture()
+        self.env["LOG_PID"] = "5678"
+        result = self.run_script(script, "--testlog", "--build", "tester@board", success=False)
+        self.assertIn("Automatic testlog verification failed", result.stderr)
+        self.assertNotIn("==> verified:", result.stdout)
+        self.assertEqual(list((self.remote / ".cache/xh-push").iterdir()), [])
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
 
     def test_diagnostic_push_preserves_the_setup_of_the_comparison_board(self):
         script, _, release, services = self.push_fixture()

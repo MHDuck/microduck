@@ -1,4 +1,7 @@
-//! Opt-in locomotion, StandUp and Roulade telemetry. Serialization runs on the IPC task.
+//! Opt-in locomotion, StandUp and Roulade telemetry. Only subscribers serialize records.
+
+mod recorder;
+pub use recorder::Recorder;
 
 use std::io;
 use std::path::Path;
@@ -165,6 +168,21 @@ pub struct Inference {
     pub scale: Option<f64>,
     pub unfiltered_rad: Option<[f64; NUM_JOINTS]>,
     pub filtered_rad: Option<[f64; NUM_JOINTS]>,
+}
+
+// The fixed roller ramp has no model input or action to replay.
+#[derive(Serialize, Clone)]
+pub struct RollerHome {
+    pub unix_us: u64,
+    pub tick: u64,
+    pub policy: &'static str,
+    pub positions_rad: [f64; NUM_JOINTS],
+    pub requested_rad: [f64; NUM_JOINTS],
+    pub written_rad: Option<[f64; NUM_JOINTS]>,
+    pub write_error: Option<String>,
+    pub currents_ma: Option<[f64; NUM_JOINTS]>,
+    pub imu: ImuData,
+    pub imu_fresh: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -458,11 +476,30 @@ mod imu_tests {
 pub enum Record {
     Walk(Frame),
     Roller(Frame),
+    RollerHome(RollerHome),
     Standup(Frame),
     Roulade(Frame),
     StandupStatus(StandupStatus),
     ServoError(ServoError),
     ImuDiagnostic(ImuDiagnostic),
+}
+
+fn header(mode: Mode) -> serde_json::Value {
+    serde_json::json!({
+        "type": "robotd",
+        "schema": 1,
+        "unix_us": unix_us(),
+        "pid": std::process::id(),
+        "build": proto::build_info!(),
+        "drive_mode": mode.as_str(),
+        "streams": ["walk", "roller", "roller_home", "standup", "roulade", "standup_status", "servo_error", "imu_diagnostic"],
+        "joint_ids": JOINT_IDS,
+        "joint_names": JOINT_NAMES,
+        "action_joint_ids": JOINT_IDS.into_iter().enumerate()
+            .filter_map(|(i, id)| (i != MOUTH_INDEX).then_some(id)).collect::<Vec<_>>(),
+        "observation_len": OBS_LEN,
+        "action_len": ACTION_LEN,
+    })
 }
 
 pub async fn stream(
@@ -472,22 +509,7 @@ pub async fn stream(
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     mut writer: OwnedWriteHalf,
 ) -> io::Result<()> {
-    let header = serde_json::json!({
-        "type": "robotd",
-        "schema": 1,
-        "unix_us": unix_us(),
-        "pid": std::process::id(),
-        "build": proto::build_info!(),
-        "drive_mode": mode.as_str(),
-        "streams": ["walk", "roller", "standup", "roulade", "standup_status", "servo_error", "imu_diagnostic"],
-        "joint_ids": JOINT_IDS,
-        "joint_names": JOINT_NAMES,
-        "action_joint_ids": JOINT_IDS.into_iter().enumerate()
-            .filter_map(|(i, id)| (i != MOUTH_INDEX).then_some(id)).collect::<Vec<_>>(),
-        "observation_len": OBS_LEN,
-        "action_len": ACTION_LEN,
-    });
-    super::write_line(&mut writer, &proto::Response::ok(Some(id), &header)).await?;
+    super::write_line(&mut writer, &proto::Response::ok(Some(id), &header(mode))).await?;
 
     loop {
         tokio::select! {

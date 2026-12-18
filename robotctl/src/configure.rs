@@ -260,7 +260,7 @@ impl Model {
                 input.into()
             }
             Kind::Text | Kind::OptionalPath => input.into(),
-            Kind::JointOffsets => {
+            Kind::JointAngles(count) => {
                 let numbers = input
                     .strip_prefix('[')
                     .and_then(|value| value.strip_suffix(']'))
@@ -269,9 +269,9 @@ impl Model {
                     .split(',')
                     .map(|word| word.trim().parse::<f64>())
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "give 14 comma-separated radians".to_owned())?;
-                if values.len() != 14 || values.iter().any(|value| !value.is_finite()) {
-                    return Err("give exactly 14 finite radians; omit the mouth".to_owned());
+                    .map_err(|_| format!("give {count} comma-separated radians"))?;
+                if values.len() != count || values.iter().any(|value| !value.is_finite()) {
+                    return Err(format!("give exactly {count} finite radians"));
                 }
                 let mut array = toml_edit::Array::new();
                 for value in values {
@@ -1227,11 +1227,7 @@ mod tests {
             Some("false"),
             "the roller does not"
         );
-        let crouch = hint(&m, "policy.ground_pick").expect("resolves");
-        assert!(
-            crouch.contains("crouch") || crouch.contains("roller"),
-            "{crouch}"
-        );
+        assert_eq!(hint(&m, "policy.ground_pick").as_deref(), Some("disabled"));
         // A set key hints nothing — the value speaks for itself.
         m.edit(entry("policy.legs_lowpass"), "0.6").expect("edits");
         assert_eq!(hint(&m, "policy.legs_lowpass"), None);

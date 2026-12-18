@@ -16,7 +16,7 @@ Rebuild the complete daemon and Android APK, then publish a new Gitee release.
 --notes FILE: release notes; default docs/releases/daemon-v<VERSION>.md.
 Version comes from Cargo.toml. Bump it and commit changes before a real publication.
 Environment: DUCK_DEV_SECRET_KEY, DUCK_RELEASE_PUBLIC_KEY, GITEE_TOKEN / GITEE_TOKEN_FILE.
-DUCK_BUILD_TESTLOG=1 includes the Walk, StandUp and Roulade recorder when rebuilding.
+DUCK_BUILD_TESTLOG=1 enables automatic robotd APP and keyboard recording when rebuilding (default off).
 Requires Linux/WSL build tools, python3 with requests, and minisign.
 EOF
 }

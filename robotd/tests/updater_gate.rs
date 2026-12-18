@@ -51,6 +51,8 @@ impl Robotd {
         // No Dynamixel bus here, and there must never need to be: this test runs in CI and
         // on a laptop. `--fake` is the whole reason `RobotIo` is a trait.
         command.arg("--fake");
+        // Diagnostic builds write recordings under HOME, alongside this test's socket.
+        command.env("HOME", socket.parent().unwrap());
         // And no policy: ONNX Runtime is not installed in CI or on a dev laptop, and a
         // robotd that wanted a policy and could not load one correctly reports unhealthy —
         // which is the behaviour these tests would otherwise trip over. What is under test

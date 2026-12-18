@@ -41,8 +41,8 @@ pub enum Kind {
     OptionalPath,
     /// A list of whole numbers, edited as comma-separated text ("4, 5, 9").
     IntegerList,
-    /// Fourteen fixed joint offsets, edited as comma-separated radians.
-    JointOffsets,
+    /// Joint offsets or a full pose in radians, with the given joint count.
+    JointAngles(usize),
 }
 
 /// One key of `robotd.toml`.
@@ -141,8 +141,17 @@ pub const REGISTRY: &[Entry] = &[
     feature(
         "policy.mode",
         Kind::Choice(&["walk", "roller"]),
-        "Legs or the roller: picks policies and tuning. Held DPad-Up switches it live; this is \
-         the mode a reboot comes back in",
+        "Initial mode, used until a live mode is remembered",
+    ),
+    entry(
+        "policy.remember_mode",
+        Kind::Bool,
+        "Restore the last successful drive mode on restart",
+    ),
+    entry(
+        "policy.roller_home",
+        Kind::JointAngles(15),
+        "Fixed roller pose in radians, including the mouth at slot 10",
     ),
     entry(
         "policy.walk",
@@ -167,7 +176,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.ground_pick",
         Kind::OptionalPath,
-        "Ground-pick policy (roller: the crouch)",
+        "Ground-pick policy for shoes",
     ),
     entry("policy.kick_left", Kind::OptionalPath, "Left-kick policy"),
     entry("policy.kick_right", Kind::OptionalPath, "Right-kick policy"),
@@ -180,7 +189,7 @@ pub const REGISTRY: &[Entry] = &[
     ),
     entry(
         "policy.joint_offset",
-        Kind::JointOffsets,
+        Kind::JointAngles(14),
         "14 fixed extra radians; no mouth; added after action scaling and removed from feedback",
     ),
     entry(
@@ -649,8 +658,8 @@ mod tests {
                     format!("[{section}]\n{key} = \"probe\"\n")
                 }
                 Kind::IntegerList => format!("[{section}]\n{key} = [1, 2]\n"),
-                Kind::JointOffsets => {
-                    format!("[{section}]\n{key} = [{}]\n", ["0.0"; 14].join(", "))
+                Kind::JointAngles(count) => {
+                    format!("[{section}]\n{key} = [{}]\n", vec!["0.0"; count].join(", "))
                 }
             };
             let parsed: Result<Params, _> = toml::from_str(&probe);

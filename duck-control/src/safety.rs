@@ -150,6 +150,9 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
             Err(e) => {
                 self.overcurrent_ticks = 0;
                 self.falling_for = Duration::ZERO;
+                // ReportedIo also revokes its all-off confirmation on a bus
+                // error. A protected robot must send a fresh torque-off write.
+                self.protection_torque_off = false;
                 return Err(e);
             }
         };
@@ -180,6 +183,22 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
 
     pub fn protection(&self) -> Option<Limit> {
         self.protection
+    }
+
+    /// The user starts wheel positioning with the duck in their hands.
+    /// A previous fall needs a confirmed torque-off first. Never exempt the
+    /// fixed ramp from overcurrent detection or clear an overcurrent latch.
+    pub fn begin_roller_home(&mut self) -> bool {
+        match self.protection {
+            None => {}
+            Some(Limit::FallProtection) if self.protection_torque_off => {
+                self.protection = None;
+                self.protection_torque_off = false;
+            }
+            _ => return false,
+        }
+        self.reset_fall_detection();
+        true
     }
 
     pub fn begin_standup(&mut self) {
@@ -223,7 +242,9 @@ impl<T: RobotIo, U: ImuIo> Safety<T, U> {
     /// sensors and IMU diagnostics read rather than write, so they are no threat to that, but
     /// handing out the handle to reach them would be.
     pub fn slow_sensors(&mut self) -> Result<crate::io::SlowSensors, IoError> {
-        self.io.slow_sensors()
+        self.io.slow_sensors().inspect_err(|_| {
+            self.protection_torque_off = false;
+        })
     }
 
     pub fn imu_stale(&self) -> crate::io::ImuStale {
@@ -647,6 +668,39 @@ mod tests {
         s.enforce_protection().unwrap();
         assert_eq!(s.io().torque_writes, 2);
         assert_eq!(s.io().torque, Some(false));
+    }
+
+    #[test]
+    fn protected_bus_recovery_reconfirms_torque_off_before_roller_home() {
+        let mut s = safety();
+        s.latch_fall_protection();
+        s.enforce_protection().unwrap();
+        s.io.fail_next_read = true;
+        assert!(s.read().is_err());
+        s.read().unwrap();
+        assert!(!s.begin_roller_home());
+        assert_eq!(s.io().torque_writes, 1);
+        s.enforce_protection().unwrap();
+        s.enforce_protection().unwrap();
+        assert_eq!(s.io().torque_writes, 2);
+        assert_eq!(s.io().torque, Some(false));
+        assert!(s.begin_roller_home());
+    }
+
+    #[test]
+    fn roller_home_accepts_manual_placement_without_masking_overcurrent() {
+        let mut s = current_limited();
+        s.latch_fall_protection();
+        assert!(!s.begin_roller_home());
+        s.enforce_protection().unwrap();
+        s.observe(&on_its_side(), Duration::from_millis(500));
+        assert!(s.begin_roller_home());
+        assert_eq!(s.io().torque, Some(false));
+        s.read().unwrap();
+        s.read().unwrap();
+        s.enforce_protection().unwrap();
+        assert!(!s.begin_roller_home());
+        assert_eq!(s.protection(), Some(Limit::Overcurrent));
     }
 
     #[test]

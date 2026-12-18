@@ -24,6 +24,7 @@ mod bno085;
 mod chorale;
 mod control;
 mod diagnostics;
+mod drive_mode;
 #[cfg(target_os = "linux")]
 mod imu_calibration;
 mod intents;
@@ -205,7 +206,12 @@ impl LimpFall {
     /// purpose: that ramp is bring-up from limp at the policy gain over a fixed two
     /// seconds, this one is a landed robot being put back into shape, and both its
     /// duration and its gain are tunable because both depend on how the robot lands.
-    fn pose_target(&self, now: Instant, over: Duration) -> Option<[f64; NUM_JOINTS]> {
+    fn pose_target(
+        &self,
+        now: Instant,
+        over: Duration,
+        home: [f64; NUM_JOINTS],
+    ) -> Option<[f64; NUM_JOINTS]> {
         let LimpFall::Posing { from, since } = self else {
             return None;
         };
@@ -215,7 +221,7 @@ impl LimpFall {
         }
         let mut target = [0.0; NUM_JOINTS];
         for (i, slot) in target.iter_mut().enumerate() {
-            *slot = from[i] + (DEFAULT_POSITION[i] - from[i]) * t;
+            *slot = from[i] + (home[i] - from[i]) * t;
         }
         Some(target)
     }
@@ -320,10 +326,10 @@ fn mode_of(code: u8) -> Mode {
 ///
 /// `None` in a skill slot doubles as "this robot cannot do that", which is what lets `dispatch`
 /// refuse a `robot.do` for a skill this mode has no network for instead of queueing a request the
-/// loop will drop — and roller mode is exactly that case: no standing network, a crouch where the
-/// ground pick was.
+/// loop will drop. Roller mode only has locomotion.
 #[derive(Debug, Clone, Default)]
 struct PolicyNames {
+    fixed_roller: bool,
     walk: Option<String>,
     stand: Option<String>,
     sitstand: Option<String>,
@@ -343,6 +349,7 @@ impl PolicyNames {
         }
         let name = |path: &Option<std::path::PathBuf>| path.as_deref().and_then(file_name);
         Self {
+            fixed_roller: policy.mode == Mode::Roller,
             walk: file_name(&policy.walk),
             stand: name(&policy.stand),
             sitstand: name(&policy.sitstand),
@@ -452,11 +459,13 @@ struct RobotState {
     /// rather than read from the params it started as. An `AtomicU8` over [`Mode`] because it is
     /// read on the IPC side and written by the control loop, and there is nothing to allocate.
     mode: AtomicU8,
+    mode_file: Option<PathBuf>,
     /// Set before acknowledging a request; cleared after publishing its result or cancellation.
     mode_switching: AtomicBool,
     /// Published by the loop so the IPC side can answer without consulting it.
     fallen: AtomicBool,
     protection_latched: AtomicBool,
+    roller_fall_released: AtomicBool,
     /// The policy is driving and has been asked for a non-zero velocity.
     moving: AtomicBool,
     /// Torque is on and the joints are at the home pose, so the policy can drive.
@@ -512,9 +521,11 @@ impl RobotState {
             theremin_ready: AtomicBool::new(false),
             chorale_accepted: params.chorale.accept,
             mode: AtomicU8::new(mode_code(params.policy.mode)),
+            mode_file: None,
             mode_switching: AtomicBool::new(false),
             fallen: AtomicBool::new(false),
             protection_latched: AtomicBool::new(false),
+            roller_fall_released: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
             torque_off: Arc::new(AtomicBool::new(false)),
@@ -765,11 +776,20 @@ async fn main() -> ExitCode {
         params.policy.enabled = false;
     }
 
+    let mode_file = match drive_mode::restore(&mut params.policy, &params_path, args.fake) {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot determine the saved hardware mode");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(Command::Init { duration }) = args.command {
         return run_init(&params, duration);
     }
 
-    let state = Arc::new(RobotState::new(&params, args.unhealthy, args.busy));
+    let mut state = RobotState::new(&params, args.unhealthy, args.busy);
+    state.mode_file = mode_file;
+    let state = Arc::new(state);
 
     if args.unhealthy {
         tracing::warn!("--unhealthy: will report unhealthy, so updates will roll back");
@@ -790,6 +810,9 @@ async fn main() -> ExitCode {
             tracing::error!(error = %e, "cannot power off");
         }
     });
+
+    #[cfg(feature = "testlog")]
+    let recorder = testlog::Recorder::start(&state, args.socket.clone(), args.fake);
 
     let control = match spawn_control_thread(
         &args,
@@ -829,6 +852,8 @@ async fn main() -> ExitCode {
     speech_task.abort();
     let _ = speech_task.await;
     let _ = control.join();
+    #[cfg(feature = "testlog")]
+    recorder.finish().await;
     let _ = std::fs::remove_file(&args.socket);
     code
 }
@@ -871,7 +896,8 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
         tracing::error!(error = %e, "cannot enable torque");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = io.interpolate_to(&DEFAULT_POSITION, duration, Duration::from_millis(20)) {
+    let home = drive_mode::home(&params.policy, params.policy.mode);
+    if let Err(e) = io.interpolate_to(&home, duration, Duration::from_millis(20)) {
         tracing::error!(error = %e, "interpolation to the home pose failed");
         return ExitCode::FAILURE;
     }
@@ -1426,7 +1452,7 @@ impl Bringup {
     ///
     /// Linear, like `DynamixelIo::interpolate_to` which `robotd init` uses — same shape, except this
     /// one is computed per tick instead of blocking the thread, because here the loop is running.
-    fn homing_target(&self, now: Instant) -> Option<[f64; NUM_JOINTS]> {
+    fn homing_target(&self, now: Instant, home: [f64; NUM_JOINTS]) -> Option<[f64; NUM_JOINTS]> {
         let Bringup::Homing { from, since } = self else {
             return None;
         };
@@ -1436,7 +1462,7 @@ impl Bringup {
         }
         let mut target = [0.0; NUM_JOINTS];
         for (i, slot) in target.iter_mut().enumerate() {
-            *slot = from[i] + (DEFAULT_POSITION[i] - from[i]) * t;
+            *slot = from[i] + (home[i] - from[i]) * t;
         }
         Some(target)
     }
@@ -1631,6 +1657,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     // A mode switch in flight: the mode to end up in, once the robot is home. `None` the rest of
     // the time, which is nearly always.
     let mut mode_change: Option<Mode> = None;
+    let mut roller_start = drive_mode::RollerStart::default();
+    let mut placing_roller = false;
+    let mut home_mouth_generation = 0;
     // The policy params this loop is running, which a mode switch replaces. Owned rather than
     // borrowed from `params` because the mode is no longer what the file said.
     let mut policy_params = params.policy.clone();
@@ -1826,7 +1855,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 .map(|&j| (hold[j] - DEFAULT_POSITION[j]).abs())
                 .sum::<f64>()
                 / LEG_JOINTS.len() as f64;
-            seated_boot = leg_deviation > SEATED_BOOT_RAD;
+            seated_boot = policy_cfg.mode == Mode::Walk && leg_deviation > SEATED_BOOT_RAD;
             if seated_boot {
                 tracing::warn!(
                     deviation = format!("{leg_deviation:.2}"),
@@ -2196,11 +2225,44 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 }));
         };
         let mut power_request = intents.take_power_request();
+        // The APP's rise button and keyboard Enter request a fixed pose on
+        // wheels. The operator places the duck upright *after* positioning.
+        if policy_cfg.mode == Mode::Roller
+            && matches!(
+                power_request,
+                Some(intents::PowerRequest::StandUp | intents::PowerRequest::Init)
+            )
+        {
+            let enable = power_request == Some(intents::PowerRequest::StandUp);
+            power_request = None;
+            if !powered_off
+                && shutdown_sit.is_none()
+                && !state.mode_switching.load(Ordering::Acquire)
+                && (!enable || controller.is_some())
+                && fresh.is_some()
+                && (safety.protection().is_none() || state.torque_off.load(Ordering::SeqCst))
+                && safety.begin_roller_home()
+            {
+                stand_up_failed = false;
+                placing_roller = true;
+                roller_start = drive_mode::RollerStart::default();
+                intents.stop();
+                if enable {
+                    intents.set_enabled(true);
+                }
+                power_request = Some(intents::PowerRequest::Init);
+            } else {
+                tracing::warn!("roller home refused: check protection, sensors and mode");
+            }
+        }
         if power_request == Some(intents::PowerRequest::StandUp) {
             power_request = None;
             let result = if stand_up_until.is_some() {
                 Err("stand-up recovery already in progress")
-            } else if powered_off || shutdown_sit.is_some() || mode_change.is_some() {
+            } else if powered_off
+                || shutdown_sit.is_some()
+                || state.mode_switching.load(Ordering::Acquire)
+            {
                 Err("shutdown or mode switch in progress")
             } else if !safety.imu_ready() || imu_read_errors != 0 || fresh.is_none() {
                 Err("stand-up requires fresh sensors and a ready IMU")
@@ -2457,7 +2519,22 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         if !safety.fallen() && stand_up_until.is_none() {
             auto_recovery_attempted = false;
         }
-        let fall_deadline = safety.update_fall_protection(tick_start, standup_timeout);
+        // Tilt while the operator positions the chassis is not a fall from
+        // standing. Resume the normal fall timer as soon as it is upright,
+        // before any gait command can run. Never re-enter this phase on a fall.
+        if policy_cfg.mode != Mode::Roller
+            || mode_change.is_some()
+            || safety.protection().is_some()
+            || power_request == Some(intents::PowerRequest::Relax)
+            || (power_request.is_none() && bringup == Bringup::Limp)
+        {
+            placing_roller = false;
+        }
+        let fall_deadline = if placing_roller {
+            None
+        } else {
+            safety.update_fall_protection(tick_start, standup_timeout)
+        };
         if let Some(deadline) = fall_deadline
             && auto_recovery_allowed
             && !auto_recovery_attempted
@@ -2516,6 +2593,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
         let protection = safety.protection();
+        state.roller_fall_released.store(
+            protection == Some(Limit::FallProtection) && state.torque_off.load(Ordering::SeqCst),
+            Ordering::Relaxed,
+        );
         state
             .protection_latched
             .store(protection.is_some(), Ordering::Relaxed);
@@ -2528,9 +2609,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             intents.take_power_request();
             power_request = None;
             intents.take_skills();
-            let queued_mode = intents.take_mode_switch();
-            if mode_change.take().is_some() || queued_mode.is_some() {
-                state.mode_switching.store(false, Ordering::Release);
+            // Switching hardware while torque is confirmed off cannot move a
+            // joint. Keep the protection latched and cancel any powered swap.
+            if mode_change.is_some() || !state.torque_off.load(Ordering::SeqCst) {
+                let queued_mode = intents.take_mode_switch();
+                if mode_change.take().is_some() || queued_mode.is_some() {
+                    state.mode_switching.store(false, Ordering::Release);
+                }
             }
             bringup = Bringup::Limp;
             mouth_only_torqued = false;
@@ -2604,7 +2689,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             snapshot.enabled = false;
             snapshot.command.twist = [0.0; 3];
         }
-        let (gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
+        let (mut gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
         let mut limits: Vec<duck_control::safety::Limit> = deadman.into_iter().collect();
         limits.extend(protection);
 
@@ -2631,6 +2716,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         match power_request {
             Some(intents::PowerRequest::Init) if fall_waiting => {
                 tracing::warn!("robot.init refused while waiting for fall recovery");
+            }
+            Some(intents::PowerRequest::Init) if state.mode_switching.load(Ordering::Acquire) => {
+                tracing::warn!("robot.init refused during a mode switch");
             }
             Some(intents::PowerRequest::Init) => match (bringup, sensors.as_ref()) {
                 // Unlike `enable`, this needs no policy: "stand up" is a reasonable thing to ask of
@@ -2700,7 +2788,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
         // One-shot skill requests, taken once per tick like the power request. They need a
         // driving robot — the prototype's buttons likewise did nothing until the policy ran.
-        if requests.any() && protection.is_none() {
+        if requests.any() && protection.is_none() && policy_cfg.mode == Mode::Walk {
             match controller.as_mut() {
                 Some(controller)
                     if snapshot.enabled
@@ -2885,10 +2973,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
 
         // A drive-mode switch: `robot.setMode`, which the pad's held D-pad up sends.
         //
-        // The robot goes back to its home pose first and the policies load there, for the reason
-        // the prototype relaunched into pose 0: swapping the network under a moving gait means the
-        // next tick is a different policy's idea of what the legs were doing. Torque stays on
-        // throughout — the robot holds itself up across the swap rather than sitting down.
+        // A limp HD1910 must never receive a goal write just to change hardware.
+        // If already powered, ramp to the target mode's own pose before swapping.
         if let Some(code) = intents.take_mode_switch() {
             let target = mode_of(code);
             if mode_change.is_some() {
@@ -2899,7 +2985,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     "already in that mode; nothing to switch"
                 );
                 state.mode_switching.store(false, Ordering::Release);
-            } else if stand_up_until.is_some() || fall_waiting {
+            } else if stand_up_until.is_some() || (fall_waiting && bringup != Bringup::Limp) {
                 tracing::warn!("mode switch refused during fall recovery");
                 state.mode_switching.store(false, Ordering::Release);
             } else if powered_off || shutdown_sit.is_some() || sensors.is_none() {
@@ -2909,7 +2995,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 tracing::warn!(
                     from = policy_params.mode.as_str(),
                     to = target.as_str(),
-                    "mode switch: going home before loading the other policies"
+                    "switching drive mode"
                 );
                 // The prototype's cue, and worth keeping: one quack for walking, two for roller,
                 // so the robot says which mode it is going to without anybody reading a log.
@@ -2920,9 +3006,15 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     }
                 }
                 mode_change = Some(target);
-                // Home the robot with the machinery `init` and a fall recovery already use: it
-                // ramps per tick, and `driving` is false until it reaches Ready.
-                if let Some(sensors) = sensors.as_ref() {
+                intents.stop();
+                gated = PolicyCommand::default();
+                twist_ema = [0.0; 3];
+                head_ema = [0.0; 4];
+                body_ema = [0.0; 3];
+                if bringup == Bringup::Limp {
+                    intents.set_enabled(false);
+                    snapshot.enabled = false;
+                } else if let Some(sensors) = sensors.as_ref() {
                     bringup = Bringup::Homing {
                         from: sensors.positions,
                         since: tick_start,
@@ -2930,6 +3022,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 }
             }
         }
+        let target_mode = mode_change.unwrap_or(policy_cfg.mode);
+        let home = drive_mode::home(&policy_params, target_mode);
 
         // The sit-then-power-off sequence: `robot.shutdown`, or a genuinely empty pack.
         // The battery reading is a ~10 s EMA refreshed once a second, so a load sag cannot
@@ -3024,6 +3118,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     // Only on a fresh sample: a coasted one is the same reading twice, and
                     // feeding it to a debounce would let one bad tick count three times.
                     let eligible = was_driving
+                        && !placing_roller
                         // Already down. There is no fall left to catch, and this is what
                         // stops the sequence firing at a robot on the floor working its way
                         // upright: a stand-up rocks, and a rock is a tilt with a rate on it.
@@ -3096,7 +3191,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         tracing::warn!("posed — resuming the selected policy");
                         limp_fall = LimpFall::Idle;
                         falling.reset();
-                        hold = DEFAULT_POSITION;
+                        hold = home;
                         // Reset feedback without changing the selected model.
                         if let Some(controller) = controller.as_mut() {
                             controller.reset();
@@ -3157,7 +3252,14 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         // should stand without a policy is what `robotd init` is for.
         if let (Bringup::Limp, true, true, Some(sensors)) = (
             bringup,
-            snapshot.enabled && !fall_waiting,
+            snapshot.enabled
+                && !fall_waiting
+                && mode_change.is_none()
+                && (policy_cfg.mode != Mode::Roller
+                    || (fresh.is_some()
+                        && safety.imu_ready()
+                        && safety.imu_stale().run == 0
+                        && imu_read_errors == 0)),
             controller.is_some(),
             sensors.as_ref(),
         ) {
@@ -3196,26 +3298,32 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
         }
 
-        // The ramp finishing is what makes the policy eligible to drive.
-        if let Bringup::Homing { .. } = bringup
-            && bringup.homing_target(tick_start).is_none()
-        {
-            // Home, and a switch waiting: load the other mode's bundle here, where the robot is
-            // standing still at a known pose with torque on. `Policy::load` validates and warms
-            // up each network, so this blocks the loop for a moment — deliberately, and in the one
-            // place where a stalled command stream costs nothing, because the robot is holding a
-            // pose rather than mid-stride. Missed ticks in that window are expected.
+        let homed = matches!(bringup, Bringup::Homing { .. })
+            && bringup.homing_target(tick_start, home).is_none();
+        if homed || (bringup == Bringup::Limp && mode_change.is_some()) {
+            // Only load networks while stationary. Publish a switch once its model
+            // is usable and the next daemon will restore the same hardware mode.
             if let Some(target) = mode_change.take() {
                 let mut next_params = policy_params.clone();
                 next_params.mode = target;
                 let cfg = next_params.resolved_for(params.platform.variant);
                 state.policy_error.store(None);
                 controller = build_controller(&cfg, params.safety.limp_fall, &state);
+                if controller.is_some()
+                    && let Some(path) = state.mode_file.as_deref()
+                    && let Err(e) = drive_mode::save(path, target)
+                {
+                    state
+                        .policy_error
+                        .store(Some(Arc::new(format!("saving drive mode: {e}"))));
+                    controller = None;
+                }
                 if controller.is_some() {
                     // Publish the new mode only after its model actually loaded. A failed load
                     // leaves the robot holding HOME and exposes the cause via robot.health.
                     state.policies.store(Arc::new(PolicyNames::of(&cfg)));
                     state.mode.store(mode_code(target), Ordering::Relaxed);
+                    seated_boot = false;
                     policy_params = next_params;
                     policy_cfg = cfg;
                     tracing::warn!(mode = target.as_str(), "mode switch complete");
@@ -3227,9 +3335,18 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 }
                 state.mode_switching.store(false, Ordering::Release);
             }
-            tracing::warn!("at the home pose; the policy has the robot");
-            bringup = Bringup::Ready;
-            hold = DEFAULT_POSITION;
+            if homed {
+                tracing::warn!("at the home pose");
+                bringup = Bringup::Ready;
+                hold = home;
+            }
+            if target_mode == Mode::Roller {
+                intents.stop();
+                gated = PolicyCommand::default();
+                twist_ema = [0.0; 3];
+                command = PolicyCommand::default();
+                home_mouth_generation = snapshot.mouth_generation;
+            }
         }
         state.homed.store(
             protection.is_none() && bringup == Bringup::Ready,
@@ -3284,7 +3401,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 // ("policy DISABLED - returning to default pose"). Commanded directly, no
                 // ramp: the servos do the travel at their own speed, and the robot is
                 // standing at home when Start next hands it to the policy.
-                hold = DEFAULT_POSITION;
+                hold = home;
             } else {
                 // Any other stop — IMU cooling, a blind bus, the armed fall gate — freezes
                 // where the robot *is*, from the last sample that arrived. Captured once,
@@ -3314,6 +3431,35 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             &mut twist_ema[0],
         );
         command.twist[0] = twist_ema[0];
+
+        // First finish the fixed ramp. Only later samples count towards
+        // confirmation, even when the duck was upright throughout the ramp.
+        if policy_cfg.mode == Mode::Roller
+            && bringup == Bringup::Ready
+            && (driving || placing_roller)
+            && !homed
+        {
+            let ready = roller_start.ready();
+            if let Some(z) = motion_gravity {
+                let stable = !safety.fallen()
+                    && z < -0.9
+                    && last_imu.gyro.iter().map(|w| w * w).sum::<f64>() < 1.0;
+                roller_start.observe(stable, period, if driving { gated.twist[0] } else { 0.0 });
+            }
+            if !ready || !roller_start.ready() {
+                intents.stop();
+            }
+            if roller_start.ready() {
+                placing_roller = false;
+            }
+        } else {
+            roller_start = drive_mode::RollerStart::default();
+        }
+        let fixed_roller = target_mode == Mode::Roller && !roller_start.rolling;
+        if fixed_roller {
+            command = PolicyCommand::default();
+            twist_ema = [0.0; 3];
+        }
 
         let ground_pick_elapsed = controller
             .as_ref()
@@ -3347,14 +3493,18 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     // machine above clears `Posing` on the same tick, so this is the one
                     // frame where the two can disagree.
                     limp_fall
-                        .pose_target(tick_start, limp_fall_pose)
-                        .unwrap_or(DEFAULT_POSITION),
+                        .pose_target(tick_start, limp_fall_pose, home)
+                        .unwrap_or(home),
                     params.safety.limp_fall_pose_gain.min(params.gain()),
                     true,
                     "limp_pose",
                 ),
                 LimpFall::Idle => unreachable!("in_limp_fall excludes Idle"),
             },
+            _ if placing_roller && bringup == Bringup::Ready => {
+                (home, policy_cfg.gain, true, "roller_wait")
+            }
+            (true, _) if fixed_roller => (home, policy_cfg.gain, false, "stand"),
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 #[cfg(feature = "testlog")]
@@ -3390,9 +3540,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             }
             // Ramping to the home pose. `moving` is true, because it is: the joints are travelling,
             // and `safeToRestart` must not say yes in the middle of it.
-            _ if bringup.homing_target(tick_start).is_some() => (
+            _ if bringup.homing_target(tick_start, home).is_some() => (
                 bringup
-                    .homing_target(tick_start)
+                    .homing_target(tick_start, home)
                     .expect("just checked it is Some"),
                 policy_cfg.gain,
                 true,
@@ -3672,7 +3822,15 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     }
                 }
             } else {
-                targets[duck_control::model::MOUTH_INDEX] = mouth;
+                // Include ID 34 in the fixed ramp. Later explicit beak/voice
+                // commands still use the independent mouth path.
+                if !fixed_roller
+                    || (bringup == Bringup::Ready
+                        && (mouth_snapshot.mouth_generation != home_mouth_generation
+                            || cue.is_some()))
+                {
+                    targets[duck_control::model::MOUTH_INDEX] = mouth;
+                }
                 last_mouth_generation = mouth_snapshot.mouth_generation;
                 mouth_only_torqued = false;
             }
@@ -3712,7 +3870,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                 }
                 Err(e) => {
                     #[cfg(feature = "testlog")]
-                    if policy_log.is_some() {
+                    if policy_log.is_some() || fixed_roller {
                         write_error = Some(e.to_string());
                     }
                     tracing::warn!(error = %e, "bus write failed");
@@ -3721,7 +3879,26 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         }
 
         #[cfg(feature = "testlog")]
-        if let Some((sample, sensors)) = policy_log {
+        if fixed_roller
+            && matches!(policy_label, "homing" | "roller_wait" | "stand")
+            && state.testlog_tx.receiver_count() > 0
+            && let Some(sample) = sensors.as_ref()
+        {
+            let _ = state
+                .testlog_tx
+                .send(testlog::Record::RollerHome(testlog::RollerHome {
+                    unix_us: testlog::unix_us(),
+                    tick: state.ticks.load(Ordering::Relaxed),
+                    policy: policy_label,
+                    positions_rad: sample.positions,
+                    requested_rad: targets,
+                    written_rad,
+                    write_error,
+                    currents_ma: fresh.as_ref().map(|s| s.currents_ma),
+                    imu: sample.imu,
+                    imu_fresh: motion_gravity.is_some(),
+                }));
+        } else if let Some((sample, sensors)) = policy_log {
             use testlog::FrameKind;
             let feedback =
                 matches!(sample.kind, FrameKind::Roulade | FrameKind::Roller).then(|| {
@@ -3794,7 +3971,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         .collect(),
                 },
                 head: command.head,
-                policy: policy_label.to_owned(),
+                // The installed APP observes standup -> stand for both types of rise.
+                policy: if fixed_roller && matches!(policy_label, "homing" | "roller_wait") {
+                    "standup"
+                } else {
+                    policy_label
+                }
+                .to_owned(),
                 safety: proto::SafetyState {
                     fallen: safety.fallen(),
                     // Limp means "the robot is actually at limp gain" — which now happens
@@ -3808,10 +3991,16 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         gravity_z_threshold: fall_gravity_z,
                         debounce_ms: fall_debounce_ms,
                         elapsed_ms: safety.fall_elapsed().as_millis() as u64,
-                        recovery_active: stand_up_until.is_some(),
-                        recovery_remaining_s: stand_up_until
-                            .or(fall_deadline)
-                            .map(|end| end.saturating_duration_since(tick_start).as_secs_f64()),
+                        recovery_active: stand_up_until.is_some() || policy_label == "roller_wait",
+                        recovery_remaining_s: if policy_label == "roller_wait" {
+                            // Only the remaining stable time, with no deadline
+                            // on how long the operator can take to place it.
+                            Some(roller_start.remaining().as_secs_f64())
+                        } else {
+                            stand_up_until
+                                .or(fall_deadline)
+                                .map(|end| end.saturating_duration_since(tick_start).as_secs_f64())
+                        },
                         recovery_failed: stand_up_failed,
                         limp_enabled: params.safety.limp_fall && !params.safety.fall_protection,
                         imu_ready: safety.imu_ready(),
@@ -4650,7 +4839,10 @@ fn dispatch(
             };
             let result = match target {
                 None => proto::IntentResult::refused("mode must be \"walk\" or \"roller\""),
-                Some(_) if state.protection_latched.load(Ordering::Relaxed) => {
+                Some(_)
+                    if state.protection_latched.load(Ordering::Relaxed)
+                        && !state.torque_off.load(Ordering::SeqCst) =>
+                {
                     proto::IntentResult::refused(
                         "safety protection latched; clear the fault and restart robotd",
                     )
@@ -4749,7 +4941,13 @@ fn dispatch(
                 &proto::SubscribeResult {
                     accepted: true,
                     walk: policies.walk.clone(),
-                    stand: policies.stand.clone(),
+                    // Like the ESP32, advertise the *action* to the existing APP.
+                    // It checks for a non-empty stand slot before sending robot.enable.
+                    stand: if policies.fixed_roller {
+                        Some("fixed_roller_home".into())
+                    } else {
+                        policies.stand.clone()
+                    },
                     sitstand: policies.sitstand.clone(),
                     ground_pick: policies.ground_pick.clone(),
                     kick_left: policies.kick_left.clone(),
@@ -4784,12 +4982,28 @@ fn dispatch(
                     &proto::IntentResult::refused("ignore_protection requires stand_up=true"),
                 );
             }
+            if (p.on || p.toggle) && state.mode_switching.load(Ordering::Acquire) {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused("mode switch in progress"),
+                );
+            }
             if p.stand_up {
+                let policies = state.policies.load();
+                let roller = policies.fixed_roller;
+                let can_rise = if roller {
+                    policies.walk.is_some()
+                } else {
+                    policies.stand.is_some()
+                };
                 let result = if !p.on || p.toggle {
                     proto::IntentResult::refused("stand_up requires on=true and toggle=false")
-                } else if state.policies.load().stand.is_none()
-                    || state.policy_error.load().is_some()
+                } else if roller
+                    && state.protection_latched.load(Ordering::Relaxed)
+                    && !state.roller_fall_released.load(Ordering::Relaxed)
                 {
+                    proto::IntentResult::refused("请确认卸力状态，过流时先排查故障")
+                } else if !can_rise || state.policy_error.load().is_some() {
                     proto::IntentResult::refused("no stand-up policy loaded")
                 } else {
                     intents.request_stand_up();
@@ -4832,7 +5046,10 @@ fn dispatch(
         // Both only *ask*. The control loop owns the only `RobotIo` handle, so nothing here touches
         // the bus — which is also why `robotd init` needs the daemon stopped and these do not.
         proto::Call::RobotInit => {
-            let result = if state.protection_latched.load(Ordering::Relaxed) {
+            let result = if state.protection_latched.load(Ordering::Relaxed)
+                && !(state.policies.load().fixed_roller
+                    && state.roller_fall_released.load(Ordering::Relaxed))
+            {
                 proto::IntentResult::refused(
                     "safety protection latched; clear the fault and restart robotd",
                 )
@@ -4977,11 +5194,13 @@ mod tests {
             since,
         };
 
-        let start = posing.pose_target(since, over).expect("t = 0");
+        let start = posing
+            .pose_target(since, over, DEFAULT_POSITION)
+            .expect("t = 0");
         assert_eq!(start, landed, "the ramp starts from where the robot landed");
 
         let half = posing
-            .pose_target(since + over / 2, over)
+            .pose_target(since + over / 2, over, DEFAULT_POSITION)
             .expect("mid-ramp");
         for (i, value) in half.iter().enumerate() {
             let expected = landed[i] + (DEFAULT_POSITION[i] - landed[i]) * 0.5;
@@ -4989,7 +5208,9 @@ mod tests {
         }
 
         assert!(
-            posing.pose_target(since + over, over).is_none(),
+            posing
+                .pose_target(since + over, over, DEFAULT_POSITION)
+                .is_none(),
             "a finished ramp is None, not the endpoint held forever"
         );
     }
@@ -5000,13 +5221,17 @@ mod tests {
     fn only_the_posing_phase_ramps() {
         let over = Duration::from_secs(1);
         let now = Instant::now();
-        assert!(LimpFall::Idle.pose_target(now, over).is_none());
+        assert!(
+            LimpFall::Idle
+                .pose_target(now, over, DEFAULT_POSITION)
+                .is_none()
+        );
         assert!(
             LimpFall::Limp {
                 since: now,
                 landing: Landing::default(),
             }
-            .pose_target(now, over)
+            .pose_target(now, over, DEFAULT_POSITION)
             .is_none()
         );
     }
@@ -5319,6 +5544,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn roller_home_completes_while_tilted_and_only_rolls_after_placement() {
+        let Some(model) = std::env::var_os("MICRODUCK_ROLLER_VERIFY_MODEL") else {
+            return;
+        };
+        struct Placement(Arc<AtomicBool>);
+        impl ImuIo for Placement {
+            fn stale(&self) -> duck_control::io::ImuStale {
+                Default::default()
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+            fn read(&mut self) -> duck_control::io::Result<ImuData> {
+                let mut imu = ImuData::default();
+                if !self.0.load(Ordering::Relaxed) {
+                    imu.gravity = [0.0, 1.0, 0.0];
+                }
+                Ok(imu)
+            }
+        }
+        let mut params = Params::default();
+        params.policy.mode = Mode::Roller;
+        params.policy.roller = Some(model.into());
+        let mut home = DEFAULT_POSITION;
+        home[0] = 0.02;
+        home[9] = -0.04;
+        params.policy.roller_home = Some(home);
+        params.safety.fall_protection = true;
+        params.safety.fall_hold_s = Some(0.1);
+        params.safety.auto_standup_timeout_s = 0.2;
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut frames = state.state_tx.subscribe();
+        let intents = Arc::new(Intents::new());
+        let upright = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION),
+            Placement(upright.clone()),
+            state.clone(),
+            intents.clone(),
+            params,
+            Duration::from_millis(20),
+            noop_poweroff(),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            while !state.roller_fall_released.load(Ordering::Relaxed) {
+                frames.recv().await.unwrap();
+            }
+            let response: proto::IntentResult = dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotEnable(
+                    serde_json::from_str(r#"{"on":true,"stand_up":true,"ignore_protection":true}"#)
+                        .unwrap(),
+                ),
+            )
+            .result_as()
+            .unwrap();
+            assert!(response.accepted);
+            let first = frames.recv().await.unwrap();
+            assert_eq!(first.policy, "standup");
+            loop {
+                let frame = frames.recv().await.unwrap();
+                if frame.safety.fall.unwrap().recovery_active {
+                    assert_eq!(frame.targets, home);
+                    assert!((1.9..2.3).contains(&(frame.t - first.t)));
+                    break;
+                }
+                assert_eq!(frame.policy, "standup");
+            }
+            for _ in 0..30 {
+                intents.set_twist([0.15, 0.0, 0.0]);
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame.policy, "standup");
+                assert_eq!(frame.safety.fall.unwrap().recovery_remaining_s, Some(0.5));
+                assert_eq!(frame.targets, home);
+                assert_eq!(frame.movement.applied, [0.0; 3]);
+            }
+            upright.store(true, Ordering::Relaxed);
+            while frames.recv().await.unwrap().policy != "stand" {}
+            for _ in 0..5 {
+                assert_eq!(frames.recv().await.unwrap().policy, "stand");
+            }
+            intents.set_twist([0.15, 0.0, 0.0]);
+            while frames.recv().await.unwrap().policy != "walk" {}
+            upright.store(false, Ordering::Relaxed);
+            while frames.recv().await.unwrap().policy != "protection" {}
+            assert!(state.torque_off.load(Ordering::SeqCst));
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.expect("roller positioning and subsequent fall protection");
+    }
+
+    #[tokio::test]
     async fn handstand_protects_against_a_fall_relative_to_inversion() {
         let Some(model) = std::env::var_os("MICRODUCK_STANDUP_VERIFY_MODEL") else {
             return;
@@ -5514,6 +5835,7 @@ mod tests {
                         assert_eq!(row["action"].as_array().unwrap().len(), 14);
                         standup_frames += 1;
                     }
+                    testlog::Record::RollerHome(_) => panic!("unexpected fixed roller pose"),
                     testlog::Record::Walk(_) => panic!("unexpected Walk frame"),
                     testlog::Record::Roller(_) => panic!("unexpected Roller frame"),
                     testlog::Record::Roulade(_) => panic!("unexpected Roulade frame"),
@@ -5840,6 +6162,21 @@ mod tests {
         let state = Arc::new(RobotState::new(&params, false, false));
         let mut states = state.state_tx.subscribe();
         let intents = Arc::new(Intents::new());
+        intents.request_init();
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            FakeImu::new(),
+            state.clone(),
+            intents.clone(),
+            params,
+            Duration::from_millis(2),
+            noop_poweroff(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while states.recv().await.unwrap().policy != "homing" {}
+        })
+        .await
+        .expect("initial power-up ramp");
         let result: proto::IntentResult = dispatch(
             &state,
             &intents,
@@ -5851,17 +6188,8 @@ mod tests {
         .result_as()
         .unwrap();
         assert!(result.accepted);
-        let task = tokio::spawn(control_loop(
-            FakeIo::at(DEFAULT_POSITION).frozen(),
-            FakeImu::new(),
-            state.clone(),
-            intents.clone(),
-            params,
-            Duration::from_millis(2),
-            noop_poweroff(),
-        ));
         let completed = tokio::time::timeout(Duration::from_secs(5), async {
-            while states.recv().await.unwrap().policy != "homing" {}
+            while states.recv().await.unwrap().policy != "standup" {}
             assert!(state.mode_switching.load(Ordering::Acquire));
             dispatch(
                 &state,
@@ -5886,7 +6214,7 @@ mod tests {
     /// This is the reason the names are swapped as a set rather than left at what startup
     /// resolved: `dispatch` refuses a `robot.do` for a skill whose slot is `None`, so a stale set
     /// would have the robot accepting a kick in a mode with no kick network — or refusing the
-    /// crouch that roller mode does have.
+    /// gait after switching back to shoes.
     #[test]
     fn the_published_policy_names_are_one_modes_answer() {
         let walk = PolicyNames::of(&Params::default().policy.resolved());
@@ -5903,10 +6231,8 @@ mod tests {
             walk.walk, roller.walk,
             "the driving network differs by mode"
         );
-        assert_ne!(
-            walk.ground_pick, roller.ground_pick,
-            "the ground-pick slot holds the crouch in roller mode"
-        );
+        assert!(roller.ground_pick.is_none() && roller.kick_left.is_none());
+        assert!(roller.roulade.is_none() && roller.sitstand.is_none());
 
         // Disabled means every slot empty, which is what `robot.subscribe` reports as "no policy
         // configured" rather than as a load failure.
@@ -7693,12 +8019,14 @@ mod tests {
         };
 
         // At the start it commands where the robot already is: no step, no lurch.
-        let first = bringup.homing_target(since).expect("ramping");
+        let first = bringup
+            .homing_target(since, DEFAULT_POSITION)
+            .expect("ramping");
         assert_eq!(first, resting);
 
         // Halfway is halfway, per joint.
         let mid = bringup
-            .homing_target(since + HOME_RAMP / 2)
+            .homing_target(since + HOME_RAMP / 2, DEFAULT_POSITION)
             .expect("still ramping");
         assert!(
             (mid[0] - (resting[0] + DEFAULT_POSITION[0]) / 2.0).abs() < 1e-6,
@@ -7708,16 +8036,28 @@ mod tests {
 
         // And it ends — `None` is what promotes the state to `Ready`, so a ramp that never
         // finished would leave the policy permanently locked out.
-        assert!(bringup.homing_target(since + HOME_RAMP).is_none());
         assert!(
             bringup
-                .homing_target(since + HOME_RAMP + Duration::from_secs(1))
+                .homing_target(since + HOME_RAMP, DEFAULT_POSITION)
+                .is_none()
+        );
+        assert!(
+            bringup
+                .homing_target(since + HOME_RAMP + Duration::from_secs(1), DEFAULT_POSITION)
                 .is_none()
         );
 
         // Neither other state ramps anything.
-        assert!(Bringup::Limp.homing_target(since).is_none());
-        assert!(Bringup::Ready.homing_target(since).is_none());
+        assert!(
+            Bringup::Limp
+                .homing_target(since, DEFAULT_POSITION)
+                .is_none()
+        );
+        assert!(
+            Bringup::Ready
+                .homing_target(since, DEFAULT_POSITION)
+                .is_none()
+        );
     }
     #[test]
     fn audio_status_does_not_move_and_stop_relax_shutdown_cancel_queued_play() {

@@ -12,16 +12,17 @@ bin_dir=${XH_BIN_DIR:-target/native/aarch64-unknown-linux-gnu/release}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --build) build=yes ;;
-        --testlog) build=yes; testlog=yes ;;
+        --testlog) testlog=yes ;;
         --servo-web) servo_web=yes ;;
         --install) install=yes ;;
         -h|--help)
             printf '%s\n' \
-                'Usage: sh xh_push.sh [--build | --testlog] [user@host]' \
+                'Usage: sh xh_push.sh [--build] [--testlog] [user@host]' \
                 '       sh xh_push.sh --servo-web [--install] [[user@]host]' \
                 'Default: upload robotd, mediad, padd, configd, policies/*.onnx, config and control/test scripts.' \
-                '--build: incrementally build all four daemons with Cargo offline before uploading.' \
-                '--testlog: rebuild and install only the diagnostic robotd and keyboard recorder; press Enter in the recorder to restart robotd.' \
+                '--build: rebuild all four daemons offline and deploy without policy recording.' \
+                '--build --testlog: full build and deployment, with automatic APP and keyboard logs in ~/log.' \
+                '--testlog alone: back up and replace only robotd and keyboard-control.py. Takes effect on the next robotd restart.' \
                 '--servo-web: upload only servo-web. Default board: radxa@192.168.2.248.' \
                 '--install: with --servo-web, install or refresh its dependencies and service.' \
                 'Reuses the board login password for sudo when SSH asks for it.' \
@@ -84,7 +85,7 @@ send_login_password() (
 )
 
 if [ "$servo_web" = yes ]; then
-    if [ "$build" = yes ]; then
+    if [ "$build" = yes ] || [ "$testlog" = yes ]; then
         echo '--servo-web cannot be combined with --build or --testlog.' >&2
         exit 2
     fi
@@ -105,10 +106,20 @@ if [ "$install" = yes ]; then
 fi
 
 daemons="robotd mediad padd configd"
+partial=no
 if [ "$testlog" = yes ]; then
-    bash build.sh --offline --testlog -p robotd
+    # systemd runs robotd as root. Save recordings for the account used by scp.
+    case "$board" in
+        *@*) export DUCK_TESTLOG_USER="${board%@*}" ;;
+    esac
     bin_dir=target/native-testlog/aarch64-unknown-linux-gnu/release
-    daemons=robotd
+    if [ "$build" = yes ]; then
+        bash build.sh --offline --testlog
+    else
+        partial=yes
+        bash build.sh --offline --testlog -p robotd
+        daemons=robotd
+    fi
 elif [ "$build" = yes ]; then
     bash build.sh --offline
     bin_dir=target/native/aarch64-unknown-linux-gnu/release
@@ -120,7 +131,7 @@ for daemon in $daemons; do
         exit 1
     }
 done
-if [ "$testlog" = yes ]; then
+if [ "$partial" = yes ]; then
     set -- "$bin_dir/robotd" scripts/keyboard-control.py
 else
     [ -f deploy/robotd.toml ] || { echo 'Missing deploy/robotd.toml' >&2; exit 1; }
@@ -145,7 +156,7 @@ fi
 binary_hashes=$(cd "$bin_dir" && sha256sum $daemons)
 keyboard_sha=$(sha256sum scripts/keyboard-control.py)
 keyboard_sha=${keyboard_sha%% *}
-if [ "$testlog" = no ]; then printf '==> source config: %s/deploy/robotd.toml\n' "$PWD"; fi
+if [ "$partial" = no ]; then printf '==> source config: %s/deploy/robotd.toml\n' "$PWD"; fi
 open_connection
 ssh() {
     command ssh -o "ControlPath=$connection/ssh" -o ControlMaster=no -o BatchMode=yes "$@" 3>&-
@@ -162,7 +173,7 @@ scp -o "ControlPath=$connection/ssh" -o ControlMaster=no -o BatchMode=yes \
 
 echo "==> installing on $board"
 install_remote() {
-    ssh "$1" "$board" "incoming='$incoming' use_login_password=$2 testlog=$testlog
+    ssh "$1" "$board" "incoming='$incoming' use_login_password=$2 partial=$partial
 "'
 set -eu
 incoming="$HOME/$incoming"
@@ -175,7 +186,7 @@ if [ "$use_login_password" = yes ]; then
 fi
 echo "==> authenticating sudo to install and restart services"
 sudo -v
-if [ "$testlog" = yes ]; then
+if [ "$partial" = yes ]; then
     set -- "$release/bin/robotd" "$release/scripts/keyboard-control.py"
 else
     audio_dropin_dir=/etc/systemd/system/mediad.service.d
@@ -244,7 +255,7 @@ while IFS= read -r target; do
 done <<EOF
 $protected_targets
 EOF
-if [ "$testlog" = yes ]; then
+if [ "$partial" = yes ]; then
     backup=$(sudo mktemp -d "$release/.xh-testlog-backup.XXXXXXXX")
     sudo cp -p "$release/bin/robotd" "$backup/robotd"
     sudo cp -p "$release/scripts/keyboard-control.py" "$backup/keyboard-control.py"
@@ -345,7 +356,7 @@ remote_binary_hashes=$(ssh "$board" "cd /opt/robot/daemon/current/bin && sha256s
     printf 'Expected:\n%s\nInstalled:\n%s\n' "$binary_hashes" "$remote_binary_hashes" >&2
     exit 1
 }
-if [ "$testlog" = no ]; then
+if [ "$partial" = no ]; then
     remote_config_sha=$(ssh "$board" 'sha256sum /etc/robot/robotd.toml')
     [ "${remote_config_sha%% *}" = "$config_sha" ] || {
         echo 'Config verification failed: /etc/robot/robotd.toml differs from local deploy/robotd.toml' >&2
@@ -362,12 +373,50 @@ remote_keyboard_sha=$(ssh "$board" 'sha256sum /opt/robot/daemon/current/scripts/
     echo 'Keyboard script verification failed: installed keyboard-control.py differs from the local file' >&2
     exit 1
 }
+recording_status=0
+if [ "$testlog" = yes ] && [ "$partial" = no ]; then
+    # A healthy control loop can continue even if the recorder cannot open its file.
+    # Check the current process as the downloading user before announcing success.
+    ssh "$board" "python3 -I - '$incoming'" <<'PY' || recording_status=$?
+import json, subprocess, sys, time
+from pathlib import Path
+
+since = Path(sys.argv[1]).stat().st_mtime_ns
+directory = Path.home() / "log"
+for attempt in range(20):
+    pid = int(subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", "robotd"]))
+    for path in sorted(directory.glob("walk-testlog-*.jsonl"), reverse=True):
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_mtime_ns < since:
+                continue
+            with path.open("rb") as log:
+                session = json.loads(log.readline(8192))
+                header = json.loads(log.readline(8192))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(session, dict) and session.get("recorder") == "robotd"
+                and isinstance(header, dict) and header.get("type") == "robotd"
+                and pid > 0 and header.get("pid") == pid and header.get("schema") == 1
+                and header.get("observation_len") == 61 and header.get("action_len") == 14):
+            print(f"==> verified automatic testlog for robotd {pid}: {path}")
+            sys.exit(0)
+    time.sleep(0.25)
+sys.exit("Automatic testlog verification failed. Check ~/log, free space and journalctl -u robotd.")
+PY
+fi
 ssh "$board" "rm -f -- '$incoming/'* && rmdir -- '$incoming'"
-if [ "$testlog" = yes ]; then
-    echo '==> verified diagnostic robotd and keyboard recorder SHA-256. To start the new build, run the recorder and press Enter:'
-    echo 'sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py --testlog'
+[ "$recording_status" = 0 ] || exit "$recording_status"
+if [ "$partial" = yes ]; then
+    echo '==> verified diagnostic robotd and keyboard script SHA-256. Services unchanged.'
+    echo '==> APP and keyboard logging starts on the next robotd restart (Enter in keyboard-control.py).'
     exit 0
 fi
 echo '==> verified: board config, robotd, mediad, padd, configd, configd.service and keyboard script SHA-256 match local files'
 echo "==> uploaded robotd/mediad/padd/configd on $board; restarted configd, robotd and previously running clients"
-echo '==> Exit the old keyboard control process, then run: sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py'
+if [ "$testlog" = yes ]; then
+    echo '==> robotd records APP and keyboard telemetry automatically. No keyboard --testlog needed.'
+    echo "==> download: sh Get-Walk-TestLog.sh $board"
+elif [ "$build" = yes ]; then
+    echo '==> policy recording disabled. Existing test logs are preserved.'
+fi
+echo '==> Optional keyboard control: sudo python3 /opt/robot/daemon/current/scripts/keyboard-control.py'

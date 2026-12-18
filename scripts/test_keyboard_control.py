@@ -130,6 +130,15 @@ class KeyboardControlTests(unittest.TestCase):
         self.assertEqual(diagnostics.brief_status(True), "轮滑中")
         diagnostics._state[0]["move"]["applied"] = [0., 0., 0.]
         self.assertEqual(diagnostics.brief_status(True), "轮滑待命")
+        diagnostics._models = {"stand": "fixed_roller_home"}
+        diagnostics._state[0]["policy"] = "standup"
+        self.assertIn("固定回位", diagnostics.brief_status(True))
+        diagnostics._state[0]["safety"] = {"fall": {"recovery_active": True}}
+        self.assertIn("扶正", diagnostics.brief_status(True))
+        diagnostics._state[0]["safety"] = {}
+        diagnostics._state[0]["policy"] = "stand"
+        self.assertEqual(diagnostics.brief_status(True), "轮滑待命")
+        self.assertIn("固定角度", diagnostics.model_name("stand"))
 
     def test_fall_status_displays_tilt_and_ms_without_rounding_the_timer(self):
         with patch.object(threading.Thread, "start"):

@@ -567,11 +567,9 @@ class Application:
         slots = {}
         paths = {item["id"]: tuple(map(str, self._model_paths(item))) for item in self.index["models"]}
         owners = {path: item_id for item_id, aliases in paths.items() for path in aliases}
-        defaults = DEFAULT_MODELS
-        if config.get("mode") in ("roller", "rollers"):
-            defaults = {**DEFAULT_MODELS, "stand": None, "ground_pick": "roller_crouch.onnx"}
+        # Keep the configured shoe models visible for the next change of hardware.
         for slot in MODEL_SLOTS:
-            default = defaults[slot]
+            default = DEFAULT_MODELS[slot]
             path = config.get(slot, "/opt/robot/daemon/current/policies/" + default if default else None)
             path = None if path is None or str(path).lower() == "none" else str(path)
             slots[slot] = {"id": owners.get(path), "path": path}
@@ -614,8 +612,9 @@ class Application:
                     return {"loaded": None}
                 report = self.backend.rpc("robot.subscribe", {"hz": 1})
                 rolling = mode["mode"] in ("roller", "rollers")
-                loaded = {slot: report.get("walk" if slot == "roller" else slot) for slot in MODEL_SLOTS
-                          if not report.get("unavailable") and slot != ("walk" if rolling else "roller")}
+                active = ("roller",) if rolling else SLOTS
+                loaded = {slot: report.get("walk" if rolling else slot) for slot in active
+                          if not report.get("unavailable")}
                 return {"loaded_mode": "roller" if rolling else "walk", "loaded": loaded}
         except ApiError:
             pass
@@ -819,7 +818,7 @@ class Application:
                 return {"mode_switch": {"accepted": True, "target": body["mode"]}, "control": self.control_status()}
             elif kind == "enable":
                 self._release()
-                # Use the existing explicit stand-up request; no HOME/gain/model changes.
+                # robotd selects the fixed roller ramp or the shoe stand-up policy.
                 self.backend.rpc("robot.enable", {"on": True, "toggle": False, "stand_up": True, "ignore_protection": False})
             elif kind == "init":
                 self._release()
@@ -1158,11 +1157,9 @@ class Application:
         mode = status.get("mode")
         require(not status.get("switching") and mode in ("walk", "roller", "rollers"), "正在等待运动服务报告当前模式", 503)
         rolling = mode in ("roller", "rollers")
-        if policy.get("enabled", True) is False or (slot == "walk" and rolling) or (slot == "roller" and not rolling):
+        if policy.get("enabled", True) is False or (slot == "roller") != rolling:
             return False
         default = DEFAULT_MODELS[slot]
-        if rolling and slot in ("stand", "ground_pick"):
-            default = None if slot == "stand" else "roller_crouch.onnx"
         expected = default if desired is None else (None if desired.lower() == "none" else Path(desired).name)
         health = self.backend.rpc("robot.health")
         if not self.backend.simulated:

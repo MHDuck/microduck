@@ -518,7 +518,7 @@ impl AudioParams {
 /// Which drive configuration this robot runs. One robot, two personalities: legs, or the
 /// roller. They differ in policies *and* tuning, so the mode is one switch here rather than
 /// six paths an operator has to keep consistent — the prototype's launcher kept two whole
-/// command lines for the same reason. Switching is an edit plus `systemctl restart robotd`.
+/// command lines for the same reason. A live switch can also be remembered across restarts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -549,6 +549,10 @@ pub struct PolicyParams {
     /// `walk` (default) or `roller`. Changes which policies load *and* the tuning defaults
     /// below — every unset field resolves per mode, so a roller robot needs one line.
     pub mode: Mode,
+    /// Keep the most recent successful drive mode separately from the release config.
+    pub remember_mode: bool,
+    /// Fixed wheel startup targets in hardware joint order, including the mouth.
+    pub roller_home: Option<[f64; 15]>,
     /// Walking locomotion policy. Absent means the release's alpha_walking.onnx.
     /// Walking and roller paths stay independent when the mode changes; neither accepts `"none"`.
     pub walk: Option<PathBuf>,
@@ -562,11 +566,11 @@ pub struct PolicyParams {
     /// Commanded sit↔stand (posture flag in the twist `vx` slot). Sit toggle, shutdown sit
     /// and the seated-boot rise all need it.
     pub sitstand: Option<PathBuf>,
-    /// Phase-scripted ground pick. In roller mode this slot holds the crouch.
+    /// Phase-scripted ground pick, for shoes only.
     pub ground_pick: Option<PathBuf>,
     pub kick_left: Option<PathBuf>,
     pub kick_right: Option<PathBuf>,
-    /// Episodic forward roll. Ships by default in both modes, as the prototype now does.
+    /// Episodic forward roll, for shoes only.
     pub roulade: Option<PathBuf>,
     pub handstand: Option<PathBuf>,
     pub hop_stable: Option<PathBuf>,
@@ -667,56 +671,36 @@ impl PolicyParams {
 
     pub fn resolved_for(&self, variant: Variant) -> ResolvedPolicy {
         let release = |name: &str| PathBuf::from(RELEASE_DIR).join("policies").join(name);
-        let path = |field: &Option<PathBuf>, default: Option<&str>| -> Option<PathBuf> {
+        // The same TOML contains both sets of paths. Explicit shoe paths must
+        // never override the hardware choice, including the recovery network.
+        let shoe = |field: &Option<PathBuf>, default: Option<&str>| -> Option<PathBuf> {
+            if self.mode == Mode::Roller {
+                return None;
+            }
             match field {
                 Some(p) if is_none_sentinel(p) => None,
                 Some(p) => Some(p.clone()),
                 None => default.map(release),
             }
         };
-
-        let (locomotion, walk_default, stand, sitstand, ground_pick, kick) = match self.mode {
-            Mode::Walk => (
-                &self.walk,
-                "alpha_walking.onnx",
-                Some("alpha_stand.onnx"),
-                Some("alpha_sitstand.onnx"),
-                Some("alpha_ground_pick.onnx"),
-                true,
-            ),
-            // The prototype's roller preset, since rebased on the alpha defaults: roller
-            // policy, crouch on the ground-pick trigger, and everything else — sit/stand,
-            // kicks, the trained low-pass — as the walking mode has it. `stand` stays
-            // unloaded, deliberately: the prototype loads the standing network in roller
-            // mode and then skips every standing transition while `roller_mode` is set, so
-            // it never runs — not loading it is the same robot without the dead session.
-            Mode::Roller => (
-                &self.roller,
-                "roller.onnx",
-                None,
-                Some("alpha_sitstand.onnx"),
-                Some("roller_crouch.onnx"),
-                true,
-            ),
+        let (locomotion, walk_default) = match self.mode {
+            Mode::Walk => (&self.walk, "alpha_walking.onnx"),
+            Mode::Roller => (&self.roller, "roller.onnx"),
         };
 
         ResolvedPolicy {
             enabled: self.enabled,
             mode: self.mode,
             walk: locomotion.clone().unwrap_or_else(|| release(walk_default)),
-            stand: path(&self.stand, stand),
-            stand_calibration: self
-                .stand_calibration
-                .as_ref()
-                .filter(|p| !is_none_sentinel(p))
-                .cloned(),
-            sitstand: path(&self.sitstand, sitstand),
-            ground_pick: path(&self.ground_pick, ground_pick),
-            kick_left: path(&self.kick_left, kick.then_some("ball_kick_left.onnx")),
-            kick_right: path(&self.kick_right, kick.then_some("ball_kick_right.onnx")),
-            roulade: path(&self.roulade, Some("roulade.onnx")),
-            handstand: path(&self.handstand, None).filter(|_| self.mode == Mode::Walk),
-            hop_stable: path(&self.hop_stable, None).filter(|_| self.mode == Mode::Walk),
+            stand: shoe(&self.stand, Some("alpha_stand.onnx")),
+            stand_calibration: shoe(&self.stand_calibration, None),
+            sitstand: shoe(&self.sitstand, Some("alpha_sitstand.onnx")),
+            ground_pick: shoe(&self.ground_pick, Some("alpha_ground_pick.onnx")),
+            kick_left: shoe(&self.kick_left, Some("ball_kick_left.onnx")),
+            kick_right: shoe(&self.kick_right, Some("ball_kick_right.onnx")),
+            roulade: shoe(&self.roulade, Some("roulade.onnx")),
+            handstand: shoe(&self.handstand, None),
+            hop_stable: shoe(&self.hop_stable, None),
             action_scale: self.action_scale.unwrap_or(1.0),
             standing_action_scale: self.standing_action_scale,
             joint_offset: self.joint_offset,
@@ -817,6 +801,8 @@ impl Default for PolicyParams {
         Self {
             enabled: true,
             mode: Mode::Walk,
+            remember_mode: true,
+            roller_home: None,
             walk: None,
             roller: None,
             stand: None,
@@ -1141,6 +1127,10 @@ pub enum ParamsError {
     LocomotionPolicy { path: String, slot: &'static str },
     #[error("{path}: policy.joint_offset must contain 14 finite radians, with no mouth slot")]
     JointOffset { path: String },
+    #[error(
+        "{path}: policy.roller_home needs 15 finite joint angles in radians within ±π and mouth (ID 34) in -5°..30°"
+    )]
+    RollerHome { path: String },
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -1268,6 +1258,16 @@ impl Params {
             .any(|value| !value.is_finite())
         {
             return Err(ParamsError::JointOffset {
+                path: path.display().to_string(),
+            });
+        }
+        if let Some(home) = self.policy.roller_home
+            && (home
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > std::f64::consts::PI)
+                || !((-5.0_f64).to_radians()..=30.0_f64.to_radians()).contains(&home[9]))
+        {
+            return Err(ParamsError::RollerHome {
                 path: path.display().to_string(),
             });
         }
@@ -1804,16 +1804,8 @@ mod tests {
         assert_eq!(p.standing_action_scale, 1.0);
         assert_eq!(p.standing_gain_ratio, 1.0, "--standing-kp-ratio");
         assert_eq!(p.gain, 5, "HD1910 BAM Kp");
-        assert_eq!(
-            p.head_lowpass,
-            None,
-            "training has no action low-pass"
-        );
-        assert_eq!(
-            p.legs_lowpass,
-            None,
-            "training has no action low-pass"
-        );
+        assert_eq!(p.head_lowpass, None, "training has no action low-pass");
+        assert_eq!(p.legs_lowpass, None, "training has no action low-pass");
         assert_eq!(p.ground_pick_period, 4.0);
         assert_eq!(p.ground_pick_action_scale, 1.0);
         assert_eq!(p.ground_pick_gain_ratio, 1.0);
@@ -1849,58 +1841,45 @@ mod tests {
         assert_eq!(c.head_alpha, 0.2);
     }
 
-    /// One line — `mode = "roller"` — must reproduce the prototype's whole roller preset,
-    /// which its installer rebased on the alpha defaults: the roller policy and its tuning
-    /// (kp 200, scale 0.8, the crouch on the ground-pick trigger at 3 s / 0.8), and
-    /// everything else exactly as walking mode has it — sit/stand, kicks, roulade, the
-    /// trained low-pass. Only the standing network stays out (the prototype loads it and
-    /// then skips every standing transition in roller mode, so it never runs).
+    fn assert_no_shoe_policies(p: &ResolvedPolicy) {
+        assert!(p.stand.is_none() && p.stand_calibration.is_none());
+        assert!(p.sitstand.is_none() && p.ground_pick.is_none());
+        assert!(p.kick_left.is_none() && p.kick_right.is_none());
+        assert!(p.roulade.is_none() && p.handstand.is_none() && p.hop_stable.is_none());
+    }
+
     #[test]
-    fn roller_mode_resolves_to_the_prototype_roller_preset() {
+    fn roller_home_checks_width_units_and_mouth() {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, index, value) in [
+            (14, 0, "0.0"),
+            (15, 2, "nan"),
+            (15, 3, "30.0"),
+            (15, 9, "1.0"),
+        ] {
+            let mut angles = vec!["0.0"; n];
+            angles[index] = value;
+            let path = write(
+                dir.path(),
+                &format!("[policy]\nroller_home = [{}]\n", angles.join(", ")),
+            );
+            assert!(Params::load(&path, true).is_err());
+        }
+    }
+
+    #[test]
+    fn roller_mode_only_loads_locomotion() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "[policy]\nmode = \"roller\"\n");
         let p = Params::load(&path, true).unwrap().policy.resolved();
 
         assert_eq!(p.mode, Mode::Roller);
         assert!(p.walk.ends_with("policies/roller.onnx"));
-        assert_eq!(
-            p.stand, None,
-            "the prototype never runs standing in roller mode"
-        );
-        assert!(
-            p.sitstand
-                .as_ref()
-                .unwrap()
-                .ends_with("alpha_sitstand.onnx"),
-            "the rebased roller line keeps the sit"
-        );
-        assert!(
-            p.kick_left
-                .as_ref()
-                .unwrap()
-                .ends_with("ball_kick_left.onnx")
-        );
-        assert!(
-            p.kick_right
-                .as_ref()
-                .unwrap()
-                .ends_with("ball_kick_right.onnx")
-        );
-        assert!(p.roulade.as_ref().unwrap().ends_with("roulade.onnx"));
-        assert!(
-            p.ground_pick
-                .as_ref()
-                .unwrap()
-                .ends_with("roller_crouch.onnx")
-        );
+        assert_no_shoe_policies(&p);
         assert_eq!(p.action_scale, 1.0);
         assert_eq!(p.ground_pick_period, 3.0);
         assert_eq!(p.ground_pick_action_scale, 1.0);
-        assert_eq!(
-            p.head_lowpass,
-            None,
-            "training has no action low-pass"
-        );
+        assert_eq!(p.head_lowpass, None, "training has no action low-pass");
         assert_eq!(p.legs_lowpass, None);
         assert_eq!(p.gain, 5, "variant default, not the drive mode");
     }
@@ -1920,8 +1899,10 @@ mod tests {
         std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
         params = Params::load(&path, true).unwrap();
         let roller = params.resolved_policy();
-        assert!(roller.walk.ends_with("rollerswalk_v1.18.onnx"));
-        assert_eq!(roller.ground_pick, walking.ground_pick);
+        assert!(roller.walk.ends_with("rollerswalk_v2.1.onnx"));
+        assert_no_shoe_policies(&roller);
+        assert!(params.policy.remember_mode);
+        assert!(params.policy.roller_home.is_some());
         assert_eq!(roller.gain, walking.gain);
         assert_eq!(roller.action_scale, walking.action_scale);
         assert_eq!(params.policy.walk, configured_walk);
@@ -2011,11 +1992,7 @@ mod tests {
             p.head_lowpass, None,
             "alpha 1.0 is a pass-through, so store it as off"
         );
-        assert_eq!(
-            p.legs_lowpass,
-            None,
-            "the other filter keeps its default"
-        );
+        assert_eq!(p.legs_lowpass, None, "the other filter keeps its default");
     }
 
     /// A typo in a key is named and ignored, and the setting it was aimed at keeps its default.
