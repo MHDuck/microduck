@@ -1899,7 +1899,7 @@ mod tests {
         std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
         params = Params::load(&path, true).unwrap();
         let roller = params.resolved_policy();
-        assert!(roller.walk.ends_with("rollerswalk_v2.1.onnx"));
+        assert!(roller.walk.ends_with("rollerswalk_v2.4.onnx"));
         assert_no_shoe_policies(&roller);
         assert!(params.policy.remember_mode);
         assert!(params.policy.roller_home.is_some());

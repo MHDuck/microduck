@@ -171,6 +171,8 @@ enum Sit {
 
 pub struct Controller {
     policy: Policy,
+    roller_recovery: Option<crate::roller_recovery::RollerRecovery>,
+    roller_signal: [f64; 2],
     #[cfg(feature = "testlog")]
     pub testlog: Option<crate::testlog::Capture>,
     tuning: Tuning,
@@ -241,6 +243,8 @@ impl Controller {
     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
         Self {
             policy,
+            roller_recovery: None,
+            roller_signal: [0.0; 2],
             #[cfg(feature = "testlog")]
             testlog: None,
             tuning,
@@ -260,12 +264,60 @@ impl Controller {
         }
     }
 
+    /// Opt in at construction only after the daemon has selected roller mode.
+    pub fn with_roller_recovery(mut self, roller_mode: bool) -> Self {
+        if roller_mode && self.policy.supports_roller_lift() {
+            self.roller_recovery = Some(Default::default());
+        }
+        self
+    }
+
+    pub fn cancel_roller_lift(&mut self, now_us: u64) {
+        self.roller_signal = [0.0; 2];
+        if let Some(state) = &mut self.roller_recovery {
+            state.invalidate(now_us);
+        }
+    }
+
+    /// Only a fresh, permitted roller frame may extend the dwell or a lift.
+    pub fn update_roller_lift(
+        &mut self,
+        now_us: u64,
+        sample: Option<&duck_control::Sensors>,
+        requested_vx: f64,
+        effective_vx: f64,
+    ) {
+        let Some(state) = &mut self.roller_recovery else {
+            return;
+        };
+        let Some(sensors) = sample else {
+            self.cancel_roller_lift(now_us);
+            return;
+        };
+        // Bus positions include the mouth, unlike the 14 policy actions.
+        const LEFT: usize = 1;
+        const RIGHT: usize = 11;
+        const _: () = assert!(duck_control::model::JOINT_IDS[LEFT] == 21);
+        const _: () = assert!(duck_control::model::JOINT_IDS[RIGHT] == 11);
+        self.roller_signal = state.update(
+            now_us,
+            true,
+            requested_vx,
+            effective_vx,
+            sensors.positions[LEFT],
+            sensors.positions[RIGHT],
+            sensors.imu.gravity,
+            sensors.imu.gyro,
+        );
+    }
+
     /// Reset the feedback state.
     ///
     /// Called when the policy is re-enabled, so a robot that sat disabled for a minute does
     /// not resume with a stale action in its observation and a filter anchored to wherever
     /// it was before.
     pub fn reset(&mut self) {
+        self.roller_signal = [0.0; 2];
         self.roulade_reference = None;
         self.roulade_geometry = None;
         self.last_action = [0.0; ACTION_LEN];
@@ -274,6 +326,7 @@ impl Controller {
     }
 
     pub fn enable(&mut self) {
+        self.roller_signal = [0.0; 2];
         self.roulade_reference = None;
         self.roulade_geometry = None;
         self.ground_pick = None;
@@ -634,8 +687,11 @@ impl Controller {
             &self.last_action,
             &effective,
         );
+        let roller_signal = std::mem::take(&mut self.roller_signal);
         if let Some(tail) = roulade_tail {
             observation = observation.with_roulade_state_tail(tail);
+        } else if net == Net::Walk && self.roller_recovery.is_some() && !body_active {
+            observation = observation.with_roller_lift(roller_signal);
         }
 
         #[cfg(feature = "testlog")]
@@ -784,6 +840,74 @@ impl Controller {
 mod tests {
     use super::*;
     use duck_control::model::DEFAULT_POSITION;
+
+    #[test]
+    fn roller_lift_is_opt_in_and_reaches_the_walk_model_for_one_tick_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
+        let lift = std::env::var_os("MICRODUCK_ROLLER_VERIFY_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("rollerswalk_v2.2.onnx"));
+        for (walk, roller, enabled) in [
+            (root.join("rollerswalk_v2.1.onnx"), true, false),
+            (lift.clone(), false, false),
+            (lift, true, true),
+        ] {
+            if !walk.is_file() {
+                continue;
+            }
+            let paths = duck_control::policy::PolicyPaths {
+                walk,
+                ..Default::default()
+            };
+            let policy = match Policy::load(&paths, 0.05) {
+                Err(PolicyError::RuntimeMissing { .. }) => return,
+                result => result.unwrap(),
+            };
+            let mut c = Controller::new(policy, Tuning::default(), SkillTuning::default())
+                .with_roller_recovery(roller);
+            assert_eq!(c.roller_recovery.is_some(), enabled);
+            let mut sensors = duck_control::Sensors {
+                positions: DEFAULT_POSITION,
+                ..Default::default()
+            };
+            sensors.positions[1] = 0.32;
+            sensors.positions[11] = -0.29;
+            sensors.imu.gravity = [0.0, 0.0, -1.0];
+            let command = Command {
+                twist: [0.2, 0.0, 0.0],
+                ..Default::default()
+            };
+            let alignment = c.policy.joint_alignment(Net::Walk);
+            for t in 0..70 {
+                // Drop the fresh sample halfway through the lift, while the
+                // ordinary control loop can still infer from a coasted sample.
+                let fresh = (t != 69).then_some(&sensors);
+                c.update_roller_lift(t * 20_000, fresh, 0.2, 0.2);
+                let expected = if enabled && (59..69).contains(&t) {
+                    [(t - 59) as f64 / 18.0, 1.0]
+                } else {
+                    [0.0; 2]
+                };
+                assert_eq!(c.roller_signal, expected);
+                let obs = Observation::build(
+                    &sensors.imu,
+                    &alignment.policy_positions(&sensors.positions),
+                    &sensors.velocities,
+                    &alignment.home,
+                    &c.last_action,
+                    &command,
+                )
+                .with_roller_lift(expected);
+                let action = c.policy.infer(&obs, Net::Walk).unwrap();
+                let step = c.step(&sensors, &command, false, 0.02, 1.0).unwrap();
+                assert_eq!(step.label, "walk");
+                assert_eq!(c.roller_signal, [0.0; 2]);
+                for (actual, expected) in c.last_action.iter().zip(action) {
+                    assert!((actual - expected).abs() < 1e-5, "roller tick {t}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn new_motions_use_the_packaged_models_and_return_to_walk() {

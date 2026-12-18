@@ -150,7 +150,15 @@ impl Observation {
         }
     }
 
-    /// Only tagged roll_state_v2 models repurpose the otherwise-unbound body x/y
+    /// Tagged roller lift models consume a phase and signed side (+left, -right).
+    /// The normal observation builder always leaves these body x/y slots zero.
+    pub fn with_roller_lift(mut self, signal: [f64; 2]) -> Self {
+        self.data[55] = signal[0] as f32;
+        self.data[56] = signal[1] as f32;
+        self
+    }
+
+    /// Tagged roll_state_v2 models repurpose the otherwise-unbound body x/y
     /// slots for heading cosine and one-turn history. Ordinary Command encoding
     /// stays unchanged for every other task, including legacy roulade models.
     pub fn with_roulade_state_tail(mut self, tail: [f64; 2]) -> Self {
@@ -316,6 +324,16 @@ mod tests {
         assert_eq!(d[55], 0.0, "body x");
         assert_eq!(d[56], 0.0, "body y");
         assert_eq!(d[60], 0.0, "body yaw");
+    }
+
+    #[test]
+    fn roller_lift_keeps_twist_head_and_action_history_intact() {
+        let ordinary = build_with(DEFAULT_POSITION, [0.5; ACTION_LEN]);
+        let lift = ordinary.with_roller_lift([0.25, -1.0]);
+        let mut expected = ordinary.data;
+        expected[55..57].copy_from_slice(&[0.25, -1.0]);
+        assert_eq!(lift.data, expected);
+        assert_eq!(ordinary.with_roller_lift([0.0; 2]).data, ordinary.data);
     }
 
     #[test]

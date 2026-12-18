@@ -30,6 +30,7 @@ mod imu_calibration;
 mod intents;
 mod joints;
 mod params;
+mod roller_recovery;
 mod soc;
 mod sound;
 mod speech;
@@ -1556,7 +1557,8 @@ fn build_controller(
                     paths.stand.as_deref(),
                     paths.roulade.as_deref(),
                 );
-                let controller = Controller::new(policy, tuning, skills);
+                let controller = Controller::new(policy, tuning, skills)
+                    .with_roller_recovery(policy_cfg.mode == Mode::Roller);
                 #[cfg(feature = "testlog")]
                 let controller = {
                     let mut controller = controller;
@@ -3461,6 +3463,26 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             twist_ema = [0.0; 3];
         }
 
+        // The main drive loop can coast on a cached sample. A lift cannot:
+        // losing one read, releasing the stick or leaving roller mode cancels it.
+        let tick_us = tick_start.duration_since(state.started).as_micros() as u64;
+        if let Some(controller) = controller.as_mut() {
+            let permitted = driving
+                && policy_cfg.mode == Mode::Roller
+                && target_mode == Mode::Roller
+                && !fixed_roller
+                && !snapshot.pose.active
+                && !safety.fallen()
+                && protection.is_none()
+                && motion_gravity.is_some();
+            controller.update_roller_lift(
+                tick_us,
+                fresh.as_ref().filter(|_| permitted),
+                gated.twist[0],
+                command.twist[0],
+            );
+        }
+
         let ground_pick_elapsed = controller
             .as_ref()
             .and_then(Controller::ground_pick_elapsed);
@@ -3533,6 +3555,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     ),
                     Err(e) => {
                         controller.update_motion(tick_start, motion_gravity, true, false);
+                        controller.cancel_roller_lift(tick_us);
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held")
                     }
@@ -3872,6 +3895,9 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     #[cfg(feature = "testlog")]
                     if policy_log.is_some() || fixed_roller {
                         write_error = Some(e.to_string());
+                    }
+                    if let Some(controller) = controller.as_mut() {
+                        controller.cancel_roller_lift(tick_us);
                     }
                     tracing::warn!(error = %e, "bus write failed");
                 }

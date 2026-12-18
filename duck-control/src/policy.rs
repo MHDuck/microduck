@@ -330,6 +330,12 @@ impl JointAlignment {
 struct Network {
     session: Session,
     alignment: JointAlignment,
+    roller_lift: bool,
+}
+
+// Missing, older or unfamiliar capabilities leave the ordinary 61 slots intact.
+fn supports_roller_lift(response: Option<&str>, recovery: Option<&str>) -> bool {
+    response == Some("v2.2") && recovery == Some("lift_v1")
 }
 
 /// The loaded networks.
@@ -440,6 +446,11 @@ impl Policy {
     /// explicit [`Net::Stand`] from the caller (fall recovery, body pose) reaches it.
     pub fn set_standing_disabled(&mut self, disabled: bool) {
         self.standing_disabled = disabled;
+    }
+
+    /// The locomotion model explicitly opts in to the roller lift signal.
+    pub fn supports_roller_lift(&self) -> bool {
+        self.walk.roller_lift
     }
 
     /// Whether the standing policy would be chosen for this command.
@@ -569,8 +580,16 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
         offset = ?alignment.offset,
         "policy HOME aligned to servo-web stand"
     );
+    let roller_lift = supports_roller_lift(
+        custom("rollers_response").as_deref(),
+        custom("rollers_recovery").as_deref(),
+    );
     drop(metadata);
-    Ok(Network { session, alignment })
+    Ok(Network {
+        session,
+        alignment,
+        roller_lift,
+    })
 }
 
 /// Assert the trailing dimension of a graph's single tensor outlet.
@@ -642,6 +661,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roller_lift_requires_both_exact_model_tags() {
+        assert!(supports_roller_lift(Some("v2.2"), Some("lift_v1")));
+        for version in [None, Some(""), Some("v2.1"), Some("v2.3")] {
+            assert!(!supports_roller_lift(version, Some("lift_v1")));
+        }
+        for signal in [None, Some(""), Some("lift_v2")] {
+            assert!(!supports_roller_lift(Some("v2.2"), signal));
+        }
+    }
 
     const SCREENSHOT_HOME: &str =
         "0,0.0700,-0.4579,-0.0049,0.4530,0.2491,0.0491,0,0,0,0.0073,0.4579,0.0049,-0.4530";
