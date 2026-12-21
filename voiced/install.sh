@@ -18,6 +18,22 @@ test -d /etc/robot || install -d -m 0755 /etc/robot
 install -d -m 0755 /opt/robot/voice/bin
 if test -f /etc/robot/voiced.json; then
     test "$#" = 1 || { echo 'Existing voiced.json preserved. Remove the import argument to upgrade.' >&2; exit 1; }
+    # Migrate the obsolete listener option without replacing the board's identity.
+    python3 - <<'PY'
+import json, os, tempfile
+from pathlib import Path
+
+path = Path('/etc/robot/voiced.json')
+cfg = json.loads(path.read_text())
+if 'listen' in cfg:
+    del cfg['listen']
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as f:
+        json.dump(cfg, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+PY
 else
     python3 - "${2:-}" <<'PY'
 from pathlib import Path
@@ -39,7 +55,7 @@ if not device:
             break
 if not device:
     sys.exit('No physical MAC. Check your network adapter or import this device’s existing config.')
-cfg = dict(listen='0.0.0.0:8082', socket='/run/voiced/voice.sock',
+cfg = dict(socket='/run/voiced/voice.sock',
     access_key=secrets.token_hex(12), device_id=device, client_id=old.get('client_id') or str(uuid.uuid4()),
     ota_url=old.get('ota_url') or 'https://api.tenclass.net/xiaozhi/ota/',
     ws_url=old.get('ws_url') or 'wss://api.tenclass.net/xiaozhi/v1/',
@@ -61,4 +77,4 @@ systemctl daemon-reload
 systemctl enable voiced.service
 systemctl restart voiced.service
 systemctl is-active voiced.service
-echo 'Only voiced was installed. Cloud chat starts disabled. Read the per-board key locally as described in the guide.'
+echo 'voiced installed (chat disabled). The matching mediad gateway is required. See the upgrade guide.'

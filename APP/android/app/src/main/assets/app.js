@@ -187,8 +187,11 @@
     if (tab === 'settings' && state.online && !state.modelTask) refreshModels().catch(error => toast(explain(error), true));
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
+  function syncChat() {
+    chat.sync(state.loginEpoch === null && rtc.isOpen(), sessionEpoch, state.foreground && !document.hidden);
+  }
   function renderEnabled() {
-    chat.connect(state.loginEpoch === null && (state.online || state.networkBinding) ? state.host : '', sessionEpoch, state.foreground && !document.hidden);
+    syncChat();
     const updateBle = state.ble && (!state.bleSerial || !state.serial || state.bleSerial === state.serial);
     updater?.connection(state.serial || state.host, updateBle ? 'ble' : state.online && rtc.isOpen() ? 'lan' : null);
     const updating = Boolean(updater?.applying);
@@ -1721,9 +1724,10 @@
     if (width > 0 && height > 0) $('videoBox').style.aspectRatio = `${width} / ${height}`;
   }
   const rtc = new C.DuckRTC({
-    controlReady: () => { if (state.online && !servos.connected) servos.connect(); },
+    controlReady: () => { syncChat(); if (state.online && !servos.connected) servos.connect(); },
     state: message => {
       cameraState(message);
+      syncChat();
       if (message === '视频已连接') {
         if (webReconnect?.rtcOnly && !webReconnect.inFlight && rtc.isOpen()) cancelWebReconnect(false);
         if (state.online && rtc.isOpen() && !servos.connected) servos.connect();

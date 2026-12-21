@@ -3,7 +3,6 @@ mod cloud;
 mod service;
 
 use duck_ipc_proto::{self as proto, Error, Request, Response, code};
-use futures_util::{SinkExt, StreamExt};
 use service::Service;
 use std::{
     fs, io,
@@ -13,16 +12,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    net::{UnixListener, UnixStream},
     sync::Semaphore,
     time::timeout,
-};
-use tokio_tungstenite::{
-    accept_hdr_async_with_config,
-    tungstenite::{
-        handshake::server,
-        protocol::{Message, WebSocketConfig},
-    },
 };
 
 const LIMIT: usize = 8192;
@@ -65,53 +57,7 @@ async fn ipc(service: Service, stream: UnixStream) -> io::Result<()> {
     }
 }
 
-async fn websocket(service: Service, stream: TcpStream) {
-    let config = WebSocketConfig::default()
-        .max_frame_size(Some(LIMIT))
-        .max_message_size(Some(LIMIT));
-    let handshake = accept_hdr_async_with_config(
-        stream,
-        |req: &server::Request, response: server::Response| {
-            if req.uri() != "/api/voice"
-                || req
-                    .headers()
-                    .get("origin")
-                    .is_some_and(|o| o != "http://app.microduck.local")
-            {
-                let mut err = server::ErrorResponse::new(None);
-                *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
-                return Err(err);
-            }
-            Ok(response)
-        },
-        Some(config),
-    );
-    let Ok(Ok(mut ws)) = timeout(Duration::from_secs(5), handshake).await else {
-        return;
-    };
-    while let Ok(Some(Ok(frame))) = timeout(Duration::from_secs(120), ws.next()).await {
-        let response = match frame {
-            Message::Text(s) => dispatch(&service, &s),
-            Message::Binary(_) => {
-                Response::err(None, Error::new(code::INVALID_REQUEST, "TEXT_ONLY"))
-            }
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let Ok(reply) = serde_json::to_string(&response) else {
-            break;
-        };
-        if !matches!(
-            timeout(Duration::from_secs(3), ws.send(Message::text(reply))).await,
-            Ok(Ok(()))
-        ) {
-            break;
-        }
-    }
-}
-
 async fn serve(cfg: cloud::Config) -> io::Result<()> {
-    let tcp = TcpListener::bind(cfg.listen).await?;
     if fs::symlink_metadata(&cfg.socket).is_ok_and(|m| m.file_type().is_socket()) {
         if UnixStream::connect(&cfg.socket).await.is_ok() {
             return Err(io::Error::new(
@@ -124,30 +70,15 @@ async fn serve(cfg: cloud::Config) -> io::Result<()> {
     let unix = UnixListener::bind(&cfg.socket)?;
     fs::set_permissions(&cfg.socket, fs::Permissions::from_mode(0o660))?;
     let service = Service::new(cfg);
-    let peers = Arc::new(Semaphore::new(12));
     let local = Arc::new(Semaphore::new(12));
     loop {
-        tokio::select! {
-            result = tcp.accept() => {
-                let (socket,_) = result?;
-                if let Ok(permit) = peers.clone().try_acquire_owned() {
-                    let svc = service.clone();
-                    tokio::task::spawn_local(async move {
-                        let _permit = permit;
-                        websocket(svc,socket).await;
-                    });
-                }
-            }
-            result = unix.accept() => {
-                let (socket,_) = result?;
-                if let Ok(permit) = local.clone().try_acquire_owned() {
-                    let svc = service.clone();
-                    tokio::task::spawn_local(async move {
-                        let _permit = permit;
-                        let _ = ipc(svc,socket).await;
-                    });
-                }
-            }
+        let (socket, _) = unix.accept().await?;
+        if let Ok(permit) = local.clone().try_acquire_owned() {
+            let svc = service.clone();
+            tokio::task::spawn_local(async move {
+                let _permit = permit;
+                let _ = ipc(svc, socket).await;
+            });
         }
     }
 }

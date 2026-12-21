@@ -2,9 +2,9 @@
 
 安卓 9（API 28）及以上，中文深色四页界面。应用名 `MicroDuck`，包名 `cn.microduck.controller`。
 
-## 0.1.29 小智对话
+## 0.1.30 小智对话
 
-「功能 → 小智对话」输入每台鸭子的对话密钥，查询后开启。手机打字或听写后确认发送，支持字幕、播报、打断、关闭、首次绑定和重新检查。原手机动作口令与板载语音开关独立。直连使用可信局域网 WebSocket 8082，原 control 通道需更新 mediad。详见[部署与实测](../docs/design/xiaozhi-integration.md)、[接口和 WebSocket 示例](../docs/robot/app-xiaozhi-websocket.md)和[首次绑定](../docs/robot/xiaozhi-binding.md)。
+「功能 → 小智对话」输入每台鸭子的对话密钥，查询后开启。手机打字或听写后确认发送，支持字幕、播报、打断、关闭、首次绑定和重新检查。原手机动作口令与板载语音开关独立。对话复用原 WebRTC control 通道，仅增加 `voice.chat` 方法。板端需要支持该方法的 mediad 和 voiced，App 无需额外连接。详见[部署与实测](../docs/design/xiaozhi-integration.md)、[接口和控制台示例](../docs/robot/app-xiaozhi-protocol.md)和[首次绑定](../docs/robot/xiaozhi-binding.md)。
 
 ## 0.1.27 主板软件更新
 

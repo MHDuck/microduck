@@ -5,16 +5,30 @@ No real device credentials, network service, microphone or sound card are used.
 import asyncio
 import json
 import os
-import socket
 import sys
 import tempfile
 from pathlib import Path
 
-from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
-from websockets.exceptions import InvalidStatus
 
 KEY = "test-board-only-1234"
+
+
+def assert_no_tcp_listener(pid):
+    """Even after enable, voiced itself must not expose a TCP server."""
+    owned = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            owned.add(os.readlink(fd))
+        except FileNotFoundError:
+            pass
+    for name in ("tcp", "tcp6"):
+        table = Path(f"/proc/{pid}/net/{name}")
+        if table.exists():
+            for row in table.read_text().splitlines()[1:]:
+                fields = row.split()
+                if fields[3] == "0A":
+                    assert f"socket:[{fields[9]}]" not in owned, "unexpected voiced listener"
 
 
 async def main(binary):
@@ -82,11 +96,7 @@ async def main(binary):
         cloud_url = "ws://127.0.0.1:%s/" % cloud_server.sockets[0].getsockname()[1]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
-            url = f"ws://127.0.0.1:{port}/api/voice"
-            config = dict(listen=f"127.0.0.1:{port}", socket=tmp + "/voice.sock", access_key=KEY,
+            config = dict(socket=tmp + "/voice.sock", access_key=KEY,
                           device_id="02:00:00:00:00:10", client_id="test-uuid",
                           ota_url="http://127.0.0.1:%s/" % http.sockets[0].getsockname()[1],
                           ws_url=cloud_url, ws_token="stub", playback_device="default")
@@ -112,25 +122,22 @@ sys.exit(int(pathlib.Path('fail').exists()))
                 assert proc.returncode is None
                 cli = await asyncio.create_subprocess_exec(
                     sys.executable, str(Path(__file__).resolve().parents[1] / "voice_cli.py"),
-                    "127.0.0.1", "status", "--port", str(port),
+                    "status", "--socket", config["socket"],
                     stdout=asyncio.subprocess.PIPE, env={**os.environ, "DUCK_VOICE_KEY": KEY})
                 output, _ = await cli.communicate()
                 assert cli.returncode == 0 and json.loads(output)["result"]["state"] == "disabled"
-                for uri, origin in [(url, "https://untrusted.invalid"), (url + "/wrong", None)]:
-                    try:
-                        async with connect(uri, origin=origin):
-                            raise AssertionError("untrusted handshake")
-                    except InvalidStatus as e:
-                        assert e.response.status_code == 403
-                async with connect(url, origin="http://app.microduck.local") as app:
+                assert_no_tcp_listener(proc.pid)
+                ipc_reader, ipc_writer = await asyncio.open_unix_connection(config["socket"])
+                try:
                     counter = 0
 
                     async def rpc(op, expect=None, method="voice.chat", **args):
                         nonlocal counter
                         counter += 1
                         req = dict(jsonrpc="2.0", id=counter, method=method, params={"key": KEY, "op": op, **args})
-                        await app.send(json.dumps(req))
-                        response = await asyncio.wait_for(app.recv(), 2)
+                        ipc_writer.write(json.dumps(req).encode() + b"\n")
+                        await ipc_writer.drain()
+                        response = (await asyncio.wait_for(ipc_reader.readline(), 2)).decode()
                         assert "short-lived" not in response and KEY not in response and "test-uuid" not in response
                         res = json.loads(response)
                         assert res["id"] == counter
@@ -151,10 +158,9 @@ sys.exit(int(pathlib.Path('fail').exists()))
                     await rpc("enable", key="invalid", expect="ACCESS_DENIED")
                     await rpc("status", method="robot.move", expect="VOICE_ONLY")
                     await rpc("submit", text="x", turn_id="one", expect="DISABLED")
-                    await app.send(b"\x01")
-                    assert json.loads(await app.recv())["error"]["message"] == "TEXT_ONLY"
-                    await app.send("bad input")
-                    assert json.loads(await app.recv())["error"]["code"] == -32700
+                    ipc_writer.write(b"bad input\n")
+                    await ipc_writer.drain()
+                    assert json.loads(await ipc_reader.readline())["error"]["code"] == -32700
                     await rpc("enable")
                     assert (await wait("needs_binding"))["activation_code"] == "001234"
                     await rpc("enable")
@@ -163,6 +169,7 @@ sys.exit(int(pathlib.Path('fail').exists()))
                     bound = True
                     await rpc("restart")
                     assert (await wait("ready"))["activation_code"] is None
+                    assert_no_tcp_listener(proc.pid)
                     for text in ["   ", "啊" * 342, "x\x00y"]:
                         await rpc("submit", text=text, turn_id="one", expect="INVALID_TEXT_OR_ID")
                     await rpc("submit", text="x", turn_id="one", audio="bad", expect="INVALID_PARAMS")
@@ -220,7 +227,10 @@ sys.exit(int(pathlib.Path('fail').exists()))
                     assert (await wait("error"))["error"] == "OTA_INVALID"
                     await rpc("disable")
                     assert not errors, errors
-                    print("PASS: 7 operations, binding, Unix IPC, two real WS hops, Opus/PCM, cancel, errors and isolation")
+                    print("PASS: 7 operations, binding, Unix IPC, no TCP listener, cloud WS, Opus/PCM, cancel and errors")
+                finally:
+                    ipc_writer.close()
+                    await ipc_writer.wait_closed()
             finally:
                 if proc.returncode is None:
                     proc.terminate()

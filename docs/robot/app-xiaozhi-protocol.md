@@ -1,20 +1,21 @@
 # MicroDuck 小智对话接口 · API 24
 
-适用于分支 `feature/xiaozhi-text` 的 Android 0.1.29 和 Rust `voiced`。部署见 [板端安装和验收](../design/xiaozhi-integration.md)，绑定交互见 [首次绑定方案](xiaozhi-binding.md)。此文件取代工作区外层早期的 `voice.chat` 设计稿。当前由整台设备共享一个云会话，未实现旧稿的 `conversation_id`。
+适用于分支 `feature/xiaozhi-text` 的 Android 0.1.30 和 Rust `voiced`。部署见 [板端安装和验收](../design/xiaozhi-integration.md)，绑定交互见 [首次绑定方案](xiaozhi-binding.md)。此文件取代工作区外层早期的 `voice.chat` 设计稿。当前由整台设备共享一个云会话，未实现旧稿的 `conversation_id`。
 
 ## 1. 传输与权限
 
 App 设置在「功能 → 小智对话」。输入随板分发的对话密钥，点「查询」，再打开开关。密钥由首次安装生成，与蓝牙 PIN、网页的六位设备码和云端令牌各自独立。
 
-| 入口 | 用法 |
-| --- | --- |
-| 直接 WebSocket，App 默认 | 连接 `ws://板端IPv4:8082/api/voice`。仅接受 `voice.chat`。每帧一个 UTF-8 JSON 对象，最多 8192 字节。路径无查询参数。允许 Android WebView 的 `http://app.microduck.local` Origin 或无 Origin 的非浏览器客户端。 |
-| 原 WebRTC 控制通道 | 已升级 mediad 时可在卡片选「现有控制通道」。仍由原来的 8443 WebSocket 信令创建 `control` DataChannel，示例为 `await rtc.rpc('voice.chat', {op:'status', key})`。直接给 8443 发业务 JSON 不会进入此方法。 |
-| 板内 | mediad 转发到 `/run/voiced/voice.sock`，一行一条 NDJSON，包含换行不得超过 8192 字节。纯文本请求和快照独立于 robotd。BLE 无此路由。 |
+App 按原方式连接鸭子。原 8443 WebSocket 只做 WebRTC 信令，JSON-RPC 业务消息统一走现有 `control` DataChannel。小智与 `robot.health`、`app.control` 共用同一个 DuckRTC 实例和请求编号序列。无需设置新地址、端口、握手或通道。请勿把业务 JSON 发给信令端口。
 
-两个入口共享会话、轮次缓存和开关。App 不会自动换通道重发。旧 mediad 可能返回 -32601，使用直连只需新版 App 与 voiced。旧板缺少 voiced 时保持原有控制功能。
+```js
+// 在 App 现有控制会话中调用，key 为该板的对话密钥
+const status = await rtc.rpc('voice.chat', { op: 'status', key }, 4500)
+```
 
-**部署边界**　直连用明文 ws，局域网监听者可能读到密钥、聊天内容或绑定码。仅限隔离的可信网络。不要映射 8082、8080、8443 到公网。若只用 WebRTC，将 voiced 的 `listen` 改为 `127.0.0.1:8082` 并重启该服务。出厂前需逐机安全分发密钥、校验用户设备归属、配备可信的加密链路和云端配额限制。现有 WebRTC 信令本身也不提供用户账号鉴权。
+- 板端 `mediad` 按方法分发到本机 `/run/voiced/voice.sock`，一行一条 UTF-8 JSON，含换行最多 8192 字节。对话进程仅监听这个 Unix socket。板端开启对话后主动连接云端。App 无需连接小智云。
+- 控制通道未就绪或只有 BLE 时对话不可用。断开或换设备后清空密钥、草稿、设备码，忽略过期响应。重连后重新输入密钥并查状态。不会自动重发文字或切换到别的入口。
+- 原网关未实现此方法时请升级 `mediad`。若语音服务未装或未运行，原有控制方法仍可使用。只在可信网络测试。现有信令缺少用户账号鉴权，不要将板端端口映射到公网。量产前还应验证设备归属、密钥分发和云端配额限制。
 
 ## 2. 一个方法，七个操作
 
@@ -78,8 +79,8 @@ App 设置在「功能 → 小智对话」。输入随板分发的对话密钥�
 
 | 顶层 error.code | 可能的 message |
 | --- | --- |
-| -32700、-32600 | INVALID_JSON、ID_REQUIRED、TEXT_ONLY。二进制请求的响应 id 为 null。超长帧或错误编码可导致该连接关闭，服务继续运行。 |
-| -32601、-32603 | VOICE_ONLY、旧固件未实现、网关转发失败等 |
+| -32700、-32600 | JSON 解析失败、ID_REQUIRED 或非法请求。只发送单行 JSON 文本。 |
+| -32601、-32603 | 网关未实现 voice.chat、无法连接 voiced 等 |
 | -32602 | INVALID_PARAMS、INVALID_TEXT_OR_ID、TURN_CONFLICT、TURN_NOT_FOUND、NOT_ACTIVE。原网关也可能返回具体参数解析提示。 |
 | 14 | ACCESS_DENIED，密钥错误 |
 | 1 | DISABLED、NEEDS_BINDING、NOT_READY、BUSY、WORKER_DOWN |
@@ -95,9 +96,39 @@ App 设置在「功能 → 小智对话」。输入随板分发的对话密钥�
 | DISCONNECTED、WRONG_SESSION、BAD_EVENT、TURN_TIMEOUT | 当前轮中断、会话不匹配、事件异常或超过 90 秒。不会自动重发。 |
 | BAD_AUDIO_FORMAT、BAD_OPUS、NO_AUDIO、OPUS_MISSING、OPUS_INIT、PLAYBACK_FAILED | 查服务端原始 Opus 格式、libopus、aplay、播放设备权限和声卡占用。 |
 
-## 5. WebSocket 直接测试
+## 5. 在原控制连接上联调
 
-在测试电脑执行 `websocat ws://192.168.1.50:8082/api/voice` 后逐行粘贴。把示例密钥换成本机的真实值。不要上传终端截图或历史。每个请求是一行，无需额外握手 JSON。
+电脑连接同一可信网络，在浏览器打开板端已有控制页 `http://192.168.1.50:8080/`（换成设备地址）。按页面提示连接，等待 control 就绪。在开发者工具控制台调用该页已有的 `call` 函数。以下命令按步骤执行，第三个参数仅关闭正常请求和回包的页面日志，开发者控制台仍会显示结果，测试结束请关闭页面。
+
+```js
+const chatKey = prompt('输入本机对话密钥')
+const voice = (op, fields = {}) => call('voice.chat', { op, key: chatKey, ...fields }, true)
+await voice('status')
+await voice('enable')
+await voice('status')  // checking 或 connecting 时稍后再查
+// 仅在网页绑定完成后或需要重新检查时执行
+await voice('restart')
+await voice('status')  // 等到 ready 或 standby
+```
+
+```js
+const firstId = 'chat-' + Date.now()
+await voice('submit', {turn_id: firstId, text: '你是谁？'})
+// 同一控制连接同时查询对话和机器人，无需运动
+await Promise.all([voice('turn', {turn_id: firstId}), call('robot.health', {}, true)])
+await voice('turn', {turn_id: firstId})  // 重复查询到 completed，核对字幕和播放
+const nextId = 'chat-' + Date.now()
+await voice('submit', {turn_id: nextId, text: '讲个故事'})
+await voice('cancel', {turn_id: nextId})  // 在生成或播放时执行
+await voice('turn', {turn_id: nextId})    // cancelled
+await voice('disable')
+await voice('status')  // disabled
+await call('robot.health', {}, true)  // 原控制仍可用
+```
+
+### 原始报文示例
+
+以下为同一条 control 通道上发送的 JSON。每行一个请求。接入时由原有 RPC 客户端分配 id，替换示例密钥，确保不会与其他请求重号。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
@@ -119,4 +150,4 @@ App 设置在「功能 → 小智对话」。输入随板分发的对话密钥�
 {"jsonrpc":"2.0","id":12,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
 ```
 
-第 7 条可重复查询，等第一轮结束再发第 8 条。第 9 条须在第二轮进行中发送。若回复过快，NOT_ACTIVE 表示已经没有可取消的这轮对话。使用新的 turn_id 重测。无需安装 websocat 的 Python 命令和自动验收步骤见[部署说明](../design/xiaozhi-integration.md)。
+第 7 条可重复查询，等第一轮结束再发第 8 条。第 9 条须在第二轮进行中发送。若回复过快，NOT_ACTIVE 表示已经没有可取消的这轮对话。使用新的 turn_id 重测。板内 Python 诊断命令和自动验收步骤见[部署说明](../design/xiaozhi-integration.md)。

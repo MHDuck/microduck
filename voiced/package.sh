@@ -15,7 +15,7 @@ for exe in voiced mediad; do
 done
 install -m 0755 voiced/install.sh voiced/voice_cli.py "$dir/voiced/"
 install -m 0644 voiced/systemd/voiced.service "$dir/voiced/systemd/"
-install -m 0644 docs/robot/app-xiaozhi-websocket.md docs/robot/xiaozhi-binding.md "$dir/docs/robot/"
+install -m 0644 docs/robot/app-xiaozhi-protocol.md docs/robot/xiaozhi-binding.md "$dir/docs/robot/"
 install -m 0644 docs/design/xiaozhi-integration.md "$dir/docs/design/"
 install -m 0644 LICENSE "$dir/"
 git rev-parse HEAD > "$dir/REVISION"

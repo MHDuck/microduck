@@ -67,6 +67,12 @@ async createAnswer(){return{type:'answer',sdp:'fake-answer'};}
 async addIceCandidate(){}
 async setLocalDescription(){setTimeout(()=>{if(this.closed)return;const dc=this.dc={label:'control',readyState:'connecting',send:text=>{for(const line of text.trim().split(/\\r?\\n/)){const r=JSON.parse(line);window.__rpcCalls.push(r);let result={accepted:true};let error;
 if(r.method==='media.video')result={width:1280,height:720,rotate:0};
+else if(r.method==='voice.chat'){
+  const {op,turn_id}=r.params;
+  if(op==='enable')window.__chatOn=true;
+  if(op==='disable')window.__chatOn=false;
+  result=op==='submit'?{state:'thinking',turn_id}:{enabled:!!window.__chatOn,state:window.__chatOn?'ready':'disabled'};
+}
 else if(r.method==='system.info')result={name:'橙子鸭',serial:window.__deviceSerial};
 else if(r.method==='update.status')result=window.__updateStatus();
 else if(r.method==='update.check')result=window.__updateCheck();
@@ -1243,6 +1249,21 @@ async function reconnectCases() {
     for(const id of ['audioMouth','stopAudio'])assert.equal(await evaluate(`document.getElementById('${id}').disabled`),false,'New runtime enables '+id+' using read-only capability discovery');
     await evaluate(`document.querySelector('.bottom-nav [data-tab="features"]').click();window.__rpcCalls=[];document.getElementById('audioMouth').click()`);
     assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.audio'&&r.params.op==='play')`),false,'Selecting mouth sync does not start any sound or movement');
+    // A chat interaction must reuse the active signalling socket and control DataChannel.
+    await evaluate(`window.__chatSocket=window.__lastSocket;window.__chatControl=window.__cameraChannel;
+      document.getElementById('chatKey').value='test-device-012345';
+      document.getElementById('chatKey').dispatchEvent(new Event('input'));
+      document.getElementById('chatQuery').click()`);
+    await waitFor(`!document.getElementById('chatToggle').disabled`, 'Chat status via control');
+    await evaluate(`document.getElementById('chatToggle').click()`);
+    await waitFor(`!document.getElementById('chatSend').disabled`, 'Chat enabled via control');
+    await evaluate(`document.getElementById('chatText').value='你好';document.getElementById('chatSend').click()`);
+    await waitFor(`!document.getElementById('chatCancel').hidden`, 'Chat accepted via control');
+    await evaluate(`document.getElementById('chatToggle').click()`);
+    await waitFor(`document.getElementById('chatStatus').textContent==='已关闭'`, 'Chat disabled via control');
+    assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='voice.chat').map(r=>r.params.op)`),['status','enable','submit','disable']);
+    assert.equal(await evaluate(`window.__chatSocket===window.__lastSocket&&window.__chatControl===window.__cameraChannel&&window.__chatControl.readyState==='open'`),true);
+    await evaluate(`document.getElementById('chatKey').value='';document.getElementById('chatKey').dispatchEvent(new Event('input'))`);
     await evaluate(`document.querySelector('#builtinAudio [data-tag="greet"] .audio-play').click()`);await sleep(150);
     assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`),[{op:'play',tag:'greet',mouth:true}]);
     assert.match(await evaluate(`document.getElementById('audioPlaying').textContent`),/打招呼.*嘴巴联动/);

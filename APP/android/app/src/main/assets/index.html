@@ -54,8 +54,6 @@
           <div class="feature-description"><h2>小智对话</h2><p>发送文字，由小鸭播报。聊天不会执行动作。</p></div>
           <label class="switch"><input type="checkbox" id="chatToggle" disabled aria-label="开启小智对话"><span></span></label>
         </div>
-        <label class="field-label" for="chatRoute">对话通道</label>
-        <select id="chatRoute"><option value="ws">WebSocket · 8082</option><option value="rtc">现有控制通道 · WebRTC</option></select>
         <label class="field-label" for="chatKey">本机对话密钥 · 仅在可信局域网使用</label>
         <div class="input-row"><input id="chatKey" type="password" autocomplete="off" maxlength="128" placeholder="输入设备随附的密钥"><button id="chatQuery" class="secondary">查询</button></div>
         <p id="chatStatus" class="hint" role="status">请先连接鸭子</p>

@@ -3,7 +3,7 @@ use crate::{audio::Player, service::Failure};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
@@ -16,7 +16,6 @@ use tokio_tungstenite::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub listen: SocketAddr,
     pub socket: PathBuf,
     pub access_key: String,
     pub device_id: String,
@@ -324,7 +323,6 @@ mod tests {
     #[test]
     fn ota_never_conflates_an_error_or_malformed_code_with_activation() {
         let cfg = Config {
-            listen: "127.0.0.1:8082".parse().unwrap(),
             socket: "/tmp/voice.sock".into(),
             access_key: "test-only-12345678".into(),
             device_id: "test".into(),

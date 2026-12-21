@@ -599,6 +599,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_voice_request_does_not_block_health_on_the_same_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut voice = fake_daemon(dir.path(), "voice.sock", vec![]);
+        let reply = r#"{"jsonrpc":"2.0","id":11,"result":{"ok":true}}"#;
+        let mut robot = fake_daemon(dir.path(), "robotd.sock", vec![reply.into()]);
+        let mut h = harness(sockets_in(dir.path()), dir);
+        let chat = r#"{"jsonrpc":"2.0","id":10,"method":"voice.chat","params":{"op":"status","key":"example"}}"#;
+        let health = r#"{"jsonrpc":"2.0","id":11,"method":"robot.health","params":{}}"#;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            h.from_peer.send(chat.into()).await.unwrap();
+            assert_eq!(voice.recv().await.unwrap(), chat);
+            // The voice daemon deliberately never answers.
+            h.from_peer.send(health.into()).await.unwrap();
+            assert_eq!(robot.recv().await.unwrap(), health);
+            assert_eq!(h.to_peer.recv().await.unwrap(), reply);
+            assert!(voice.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn robot_restart_uses_configd_and_preserves_its_rpc_reply() {
         for reply in [
             r#"{"jsonrpc":"2.0","id":7,"result":{"accepted":true}}"#,
