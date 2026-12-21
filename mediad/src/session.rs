@@ -362,6 +362,7 @@ mod tests {
             config: dir.join("configd.sock"),
             pad: dir.join("pad.sock"),
             tof: dir.join("tof.sock"),
+            voice: dir.join("voice.sock"),
         }
     }
 
@@ -577,6 +578,24 @@ mod tests {
             .unwrap();
         assert_eq!(robot_seen.recv().await.unwrap(), request);
         assert_eq!(received, reply);
+    }
+
+    #[tokio::test]
+    async fn voice_chat_uses_only_voiced_and_preserves_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"jsonrpc":"2.0","id":9,"result":{"state":"disabled"}}"#;
+        let mut voice = fake_daemon(dir.path(), "voice.sock", vec![reply.into()]);
+        let mut robot = fake_daemon(dir.path(), "robotd.sock", vec![]);
+        let mut h = harness(sockets_in(dir.path()), dir);
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"voice.chat","params":{"op":"status","key":"example"}}"#;
+        h.from_peer.send(req.into()).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, reply);
+        assert_eq!(voice.recv().await.unwrap(), req);
+        assert!(robot.try_recv().is_err());
     }
 
     #[tokio::test]

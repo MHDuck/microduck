@@ -32,6 +32,8 @@
   const diagnostics = new window.DuckDiagnostics.Monitor(
     () => native('request', { method: 'GET', path: '/api/diagnostics' }, 12000),
     view => window.DuckDiagnostics.render(document, ['controlHardware', 'systemHardware'], view));
+  const chat = window.DuckVoiceChat.mount(document, native, () => state.settings.voice.language,
+    (method, params) => rtc.rpc(method, params, 4500));
   function closeRtc() { $('modelPin').value = ''; $('modelResult').textContent = ''; state.models = { items: [], slots: {} }; renderModels(); servos.disconnect(); if (webBackend) webBackend.close(); webBackend = null; rtc.close(); standUpRobotTime = null; }
   function toast(message, error = false) {
     $('toast').textContent = message;
@@ -177,6 +179,7 @@
     return row;
   }
   function selectTab(tab) {
+    if (tab !== 'features') chat.stopDictation();
     if (tab !== 'control') { resetPads(); webBackend?.cancelMouth(); servos.release(); }
     document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `page-${tab}`));
     document.querySelectorAll('.bottom-nav [data-tab]').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
@@ -185,6 +188,7 @@
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
   function renderEnabled() {
+    chat.connect(state.loginEpoch === null && (state.online || state.networkBinding) ? state.host : '', sessionEpoch, state.foreground && !document.hidden);
     const updateBle = state.ble && (!state.bleSerial || !state.serial || state.bleSerial === state.serial);
     updater?.connection(state.serial || state.host, updateBle ? 'ble' : state.online && rtc.isOpen() ? 'lan' : null);
     const updating = Boolean(updater?.applying);
@@ -1070,6 +1074,7 @@
   }, 100);
   function suspendControls() {
     state.foreground = false;
+    chat.suspend();
     cancelStandUp('APP 已离开前台，已停止等待起身结果；回到前台后请检查鸭子状态。');
     webBackend?.stopSkill();
     webBackend?.cancelMouth();

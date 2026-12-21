@@ -697,6 +697,10 @@ impl Server {
             ),
 
             // Same story one namespace over: `tofd` owns the sensor and answers for it.
+            Call::VoiceChat(_) => Response::err(
+                Some(id),
+                proto::Error::new(proto::code::METHOD_NOT_FOUND, "voice.chat is served by voiced"),
+            ),
             Call::TofStream => Response::err(
                 Some(id),
                 proto::Error::new(

@@ -49,6 +49,31 @@
     </section>
     <section class="page" id="page-features" aria-label="功能">
       <div class="page-title"><div><span class="eyebrow">MORE TO EXPLORE</span><h1>看见，也听见</h1></div></div>
+      <article class="card" id="chatCard">
+        <div class="feature-line"><div class="feature-icon mint">✦</div>
+          <div class="feature-description"><h2>小智对话</h2><p>发送文字，由小鸭播报。聊天不会执行动作。</p></div>
+          <label class="switch"><input type="checkbox" id="chatToggle" disabled aria-label="开启小智对话"><span></span></label>
+        </div>
+        <label class="field-label" for="chatRoute">对话通道</label>
+        <select id="chatRoute"><option value="ws">WebSocket · 8082</option><option value="rtc">现有控制通道 · WebRTC</option></select>
+        <label class="field-label" for="chatKey">本机对话密钥 · 仅在可信局域网使用</label>
+        <div class="input-row"><input id="chatKey" type="password" autocomplete="off" maxlength="128" placeholder="输入设备随附的密钥"><button id="chatQuery" class="secondary">查询</button></div>
+        <p id="chatStatus" class="hint" role="status">请先连接鸭子</p>
+        <div id="chatBinding" class="notice" hidden>
+          <p>登录 xiaozhi.me，在控制台添加设备，输入下方设备码。请勿向他人透露。</p>
+          <strong id="chatCode"></strong>
+          <p>完成后点下方按钮重新检查。码失效时也可重新获取。</p>
+        </div>
+        <button class="secondary full" id="chatRestart" hidden>重新连接小智</button>
+        <div id="chatBody" hidden>
+          <p id="chatReply" class="phone-transcript" aria-live="polite"></p>
+          <form id="chatForm"><label class="field-label" for="chatText">发给小智的文字</label>
+            <input id="chatText" autocomplete="off" enterkeyhint="send" placeholder="今天过得怎么样？">
+            <div class="button-row"><button class="secondary" type="button" id="chatDictate">手机听写</button><button class="primary" id="chatSend">发送</button><button type="button" class="danger" id="chatCancel" hidden>打断</button></div>
+          </form>
+          <p class="hint" id="chatTip">听写由手机完成，可以先修改文字再发送。</p>
+        </div>
+      </article>
       <article class="card"><div class="feature-line"><div class="feature-icon mint">◉</div><div class="feature-description"><h2>板载语音控制</h2><p id="voiceDescription">由鸭子板端识别语音指令</p></div><label class="switch"><input type="checkbox" id="voiceToggle" data-online aria-label="开启语音控制"><span></span></label></div><p class="hint" id="voiceStatus">未连接</p></article>
       <article class="card camera-card"><div class="card-heading"><h2>Camera 实时预览</h2><button class="text-button" id="cameraToggle" data-online>开启预览</button></div><div id="videoBox"><div id="cameraFrame"><video id="cameraVideo" muted playsinline></video><svg id="detectionBoxes" preserveAspectRatio="none" aria-hidden="true"></svg></div><div class="camera-placeholder" id="cameraPlaceholder"><span>▣</span><strong id="cameraState">相机未开启</strong><small>连接鸭子后查看实时画面</small></div></div><div class="camera-footer"><span><i class="dot" id="cameraDot"></i> <span id="cameraCaption">视频未连接</span></span><span id="detectionCount">检测 —</span></div></article>
       <article class="card"><div class="feature-line"><div class="feature-icon violet">⌖</div><div class="feature-description"><h2>视觉检测</h2><p>识别画面里的鸭子，显示检测框</p></div><label class="switch"><input type="checkbox" id="detectionToggle" data-online aria-label="开启视觉检测"><span></span></label></div><p class="hint" id="detectionStatus">只读检测，不连接运动服务，不驱动舵机。</p></article>
@@ -107,6 +132,6 @@
   <dialog id="powerDialog" aria-labelledby="powerDialogTitle"><div class="sheet-handle"></div><h2 id="powerDialogTitle">确认电源操作</h2><p class="hint" id="powerDialogMessage"></p><div class="button-row"><button class="secondary" id="cancelPower">取消</button><button class="danger" id="confirmPower">确认</button></div></dialog>
   <dialog id="updateDialog" aria-labelledby="updateDialogTitle"><div class="sheet-handle"></div><h2 id="updateDialogTitle">安装鸭子软件更新</h2><p class="hint" id="updateConfirmText"></p><div class="button-row"><button class="secondary" id="cancelUpdate">取消</button><button class="primary" id="confirmUpdate">确认安装</button></div></dialog>
   <div id="toast" role="status" aria-live="polite"></div>
-  <script src="duck-core.js"></script><script src="web-backend.js"></script><script src="servo-control.js"></script><script src="ota.js"></script><script src="diagnostics.js"></script><script src="phone-voice.js"></script><script src="app.js"></script>
+  <script src="duck-core.js"></script><script src="web-backend.js"></script><script src="servo-control.js"></script><script src="ota.js"></script><script src="diagnostics.js"></script><script src="phone-voice.js"></script><script src="voice-chat.js"></script><script src="app.js"></script>
 </body>
 </html>

@@ -112,7 +112,7 @@ fn permits(call: &proto::Call) -> bool {
         // And the depth stream, which `btd`'s own refusal names this transport as the home for:
         // "it will be through `mediad`'s video path, where depth belongs next to the frame it
         // annotates".
-        TofStream => true,
+        TofStream | VoiceChat(_) => true,
 
         // ── reading the robot's software ─────────────────────────────────────
         //
@@ -321,7 +321,7 @@ mod tests {
                 seen.insert(format!("{service:?}"));
             }
         }
-        for service in ["Updater", "Robot", "Config", "Pad", "Tof"] {
+        for service in ["Updater", "Robot", "Config", "Pad", "Tof", "Voice"] {
             assert!(
                 seen.contains(service),
                 "no permitted call reaches {service}; seen {seen:?}"
