@@ -17,7 +17,6 @@ use tokio_tungstenite::{
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub socket: PathBuf,
-    pub access_key: String,
     pub device_id: String,
     pub client_id: String,
     pub ota_url: Option<String>,
@@ -36,9 +35,7 @@ fn secure_endpoint(url: &str, protocol: &str) -> bool {
 
 impl Config {
     pub fn valid(&self) -> bool {
-        (16..=128).contains(&self.access_key.len())
-            && self.access_key.is_ascii()
-            && !self.device_id.is_empty()
+        !self.device_id.is_empty()
             && self.device_id != "unknown-device"
             && !self.client_id.is_empty()
             && self.client_id != "unknown-client"
@@ -324,7 +321,6 @@ mod tests {
     fn ota_never_conflates_an_error_or_malformed_code_with_activation() {
         let cfg = Config {
             socket: "/tmp/voice.sock".into(),
-            access_key: "test-only-12345678".into(),
             device_id: "test".into(),
             client_id: "client".into(),
             ota_url: None,

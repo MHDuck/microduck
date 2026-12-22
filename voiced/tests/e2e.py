@@ -11,8 +11,6 @@ from pathlib import Path
 
 from websockets.asyncio.server import serve
 
-KEY = "test-board-only-1234"
-
 
 def assert_no_tcp_listener(pid):
     """Even after enable, voiced itself must not expose a TCP server."""
@@ -96,7 +94,7 @@ async def main(binary):
         cloud_url = "ws://127.0.0.1:%s/" % cloud_server.sockets[0].getsockname()[1]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            config = dict(socket=tmp + "/voice.sock", access_key=KEY,
+            config = dict(socket=tmp + "/voice.sock",
                           device_id="02:00:00:00:00:10", client_id="test-uuid",
                           ota_url="http://127.0.0.1:%s/" % http.sockets[0].getsockname()[1],
                           ws_url=cloud_url, ws_token="stub", playback_device="default")
@@ -123,7 +121,7 @@ sys.exit(int(pathlib.Path('fail').exists()))
                 cli = await asyncio.create_subprocess_exec(
                     sys.executable, str(Path(__file__).resolve().parents[1] / "voice_cli.py"),
                     "status", "--socket", config["socket"],
-                    stdout=asyncio.subprocess.PIPE, env={**os.environ, "DUCK_VOICE_KEY": KEY})
+                    stdout=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL)
                 output, _ = await cli.communicate()
                 assert cli.returncode == 0 and json.loads(output)["result"]["state"] == "disabled"
                 assert_no_tcp_listener(proc.pid)
@@ -134,11 +132,11 @@ sys.exit(int(pathlib.Path('fail').exists()))
                     async def rpc(op, expect=None, method="voice.chat", **args):
                         nonlocal counter
                         counter += 1
-                        req = dict(jsonrpc="2.0", id=counter, method=method, params={"key": KEY, "op": op, **args})
+                        req = dict(jsonrpc="2.0", id=counter, method=method, params={"op": op, **args})
                         ipc_writer.write(json.dumps(req).encode() + b"\n")
                         await ipc_writer.drain()
                         response = (await asyncio.wait_for(ipc_reader.readline(), 2)).decode()
-                        assert "short-lived" not in response and KEY not in response and "test-uuid" not in response
+                        assert "short-lived" not in response and "test-uuid" not in response
                         res = json.loads(response)
                         assert res["id"] == counter
                         if expect:
@@ -155,7 +153,10 @@ sys.exit(int(pathlib.Path('fail').exists()))
                         raise AssertionError((state, r, errors))
 
                     assert (await rpc("status"))["state"] == "disabled" and not checks
-                    await rpc("enable", key="invalid", expect="ACCESS_DENIED")
+                    # All operations use the control session alone. No additional fields are accepted.
+                    for op in ("status", "enable", "restart", "disable"):
+                        await rpc(op, audio="bad", expect="INVALID_PARAMS")
+                    assert not checks
                     await rpc("status", method="robot.move", expect="VOICE_ONLY")
                     await rpc("submit", text="x", turn_id="one", expect="DISABLED")
                     ipc_writer.write(b"bad input\n")
@@ -187,7 +188,7 @@ sys.exit(int(pathlib.Path('fail').exists()))
                     assert received == [args["text"].strip()]
                     reader, writer = await asyncio.open_unix_connection(config["socket"])
                     writer.write(json.dumps(dict(jsonrpc="2.0", id="rtc", method="voice.chat",
-                        params=dict(op="status", key=KEY))).encode() + b"\n")
+                        params=dict(op="status"))).encode() + b"\n")
                     await writer.drain()
                     assert json.loads(await reader.readline())["result"]["turn"] == turn
                     writer.close()
@@ -222,12 +223,18 @@ sys.exit(int(pathlib.Path('fail').exists()))
                         assert (await wait("error"))["turn"]["failure"] == reason
                         await rpc("restart")
                         await wait("ready")
+                    # A bound board keeps its cloud identity, including across a new App session.
+                    await rpc("disable")
+                    assert (await rpc("status"))["activation_code"] is None
+                    await rpc("enable")
+                    assert (await wait("ready"))["activation_code"] is None
+                    assert all(c["uuid"] == "test-uuid" for c in checks)
                     bad_ota = True
                     await rpc("restart")
                     assert (await wait("error"))["error"] == "OTA_INVALID"
                     await rpc("disable")
                     assert not errors, errors
-                    print("PASS: 7 operations, binding, Unix IPC, no TCP listener, cloud WS, Opus/PCM, cancel and errors")
+                    print("PASS: 7 operations without local credentials, first binding and bound restart, Unix IPC, no TCP listener, cloud WS, Opus/PCM, cancel and errors")
                 finally:
                     ipc_writer.close()
                     await ipc_writer.wait_closed()

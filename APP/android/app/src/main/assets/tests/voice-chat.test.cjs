@@ -27,14 +27,15 @@ function setup(t) {
   t.after(() => {
     app.suspend();
     rtc.close();
+    assert.ok(sent.every(r => !('key' in r.params)));
     assert.deepEqual(sockets, ['ws://192.168.1.10:8443']);
   });
   app.sync(false, 1, true);
-  assert.equal(nodes.chatKey.disabled, true);
+  assert.equal(nodes.chatQuery.disabled, true);
+  assert.equal(sent.length, 0);
   app.sync(rtc.isOpen(), 1, true);
-  nodes.chatKey.value = '0123456789abcdef';
-  nodes.chatKey.oninput();
-  nodes.chatQuery.onclick();
+  app.sync(rtc.isOpen(), 1, true);
+  assert.deepEqual(sent.map(r => r.params), [{ op: 'status' }]);
   return { nodes, sent, app, calls, rtc, reply };
 }
 
@@ -52,7 +53,7 @@ test('chat and health share one control channel and resolve out of order by RPC 
   assert.equal(rtc.pending.size, 0);
 });
 
-test('first activation, recheck and no credentials or stale replies on a switched device', async t => {
+test('first activation, recheck, and a fresh status query when changing devices', async t => {
   const { nodes, sent, app, reply } = setup(t);
   assert.equal(sent[0].params.op, 'status');
   await reply({ state: 'disabled', enabled: false });
@@ -68,11 +69,17 @@ test('first activation, recheck and no credentials or stale replies on a switche
   assert.equal(nodes.chatCode.textContent, '');
   assert.equal(nodes.chatBinding.hidden, true);
   nodes.chatQuery.onclick();
+  const oldId = sent.at(-1).id;
+  nodes.chatText.value = '旧设备的草稿';
   app.sync(true, 2, true);
-  assert.equal(nodes.chatKey.value, '');
-  await reply({ state: 'needs_binding', enabled: true, activation_code: '001234' });
+  assert.equal(nodes.chatText.value, '');
+  assert.deepEqual(sent.at(-1).params, { op: 'status' });
+  await reply({ state: 'needs_binding', enabled: true, activation_code: '001234' }, oldId);
   assert.equal(nodes.chatCode.textContent, '');
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 5);
+  await reply({ state: 'disabled', enabled: false });
+  assert.equal(nodes.chatToggle.disabled, false);
+  assert.equal(nodes.chatToggle.checked, false);
 });
 
 test('phone dictation fills a draft only. No movement or submit replay on resume', async t => {
@@ -110,13 +117,31 @@ test('old gateway or unavailable service never triggers a second transport', asy
   await reply(undefined, sent[0].id, { code: -32601, message: 'unknown' });
   assert.match(nodes.chatStatus.textContent, /mediad/);
   nodes.chatQuery.onclick();
-  await reply(undefined, sent[1].id, { code: -32603, message: 'unavailable' });
+  await reply(undefined, sent[1].id, { code: -32602, message: 'invalid params' });
+  assert.match(nodes.chatStatus.textContent, /mediad 和 voiced/);
+  nodes.chatQuery.onclick();
+  await reply(undefined, sent[2].id, { code: -32603, message: 'unavailable' });
   assert.match(nodes.chatStatus.textContent, /voiced/);
   assert.equal(rtc.isOpen(), true);
   rtc.close();
   app.sync(rtc.isOpen(), 1, true);
   nodes.chatQuery.onclick();
-  assert.equal(sent.length, 2);
-  assert.equal(nodes.chatKey.value, '');
+  assert.equal(sent.length, 3);
   assert.equal(nodes.chatQuery.disabled, true);
+});
+
+test('already bound and enabled: connect, send and reconnect without a manual query or reactivation', async t => {
+  const { nodes, sent, app, reply } = setup(t);
+  await reply({ state: 'ready', enabled: true });
+  assert.equal(nodes.chatBinding.hidden, true);
+  assert.equal(nodes.chatSend.disabled, false);
+  nodes.chatText.value = '你好';
+  nodes.chatForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(sent[1].params, { op: 'submit', turn_id: sent[1].params.turn_id, text: '你好' });
+  app.sync(false, 1, true);
+  assert.equal(nodes.chatSend.disabled, true);
+  app.sync(true, 1, true);
+  await reply({ enabled: true, state: 'ready' });
+  assert.deepEqual(sent.map(r => r.params.op), ['status', 'submit', 'status']);
+  assert.equal(nodes.chatSend.disabled, false);
 });

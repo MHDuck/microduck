@@ -92,7 +92,7 @@ async fn main() -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid voiced config JSON"))?;
     if !cfg.valid() {
         return Err(io::Error::other(
-            "check voice key, identity, socket and TLS URLs",
+            "check device identity, socket and TLS URLs",
         ));
     }
     tokio::task::LocalSet::new().run_until(serve(cfg)).await

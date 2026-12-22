@@ -2,16 +2,13 @@
 """Board-local diagnostic for the voiced Unix socket. No microphone access."""
 import argparse
 import asyncio
-import getpass
 import json
-import os
 import sys
 import time
 import uuid
 
 
 async def run(args):
-    key = os.environ.get("DUCK_VOICE_KEY") or getpass.getpass("本机对话密钥 > ")
     op = args.op
     turn_id = args.turn_id or (uuid.uuid4().hex if op == "submit" else None)
     if op in ("turn", "cancel") and not turn_id:
@@ -22,7 +19,7 @@ async def run(args):
     try:
         deadline = time.monotonic() + 115
         for seq in range(1, 241):
-            params = dict(op=op, key=key)
+            params = dict(op=op)
             if op in ("turn", "cancel", "submit"):
                 params["turn_id"] = turn_id
             if op == "submit":

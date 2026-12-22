@@ -27,13 +27,13 @@ App 的连接方式保持不变。只在原控制协议中增加 `voice.chat`，
 
 | 位置 | 改动 |
 | --- | --- |
-| `duck-ipc-proto/src/lib.rs` | API 23 → 24，增加唯一方法 voice.chat、7 个受限操作、Service::Voice、Prompt 路由及 Unix socket。旧方法不变。 |
+| `duck-ipc-proto/src/lib.rs` | 相对 master 的 API 23，仅新增 voice.chat，包含七个操作。API 25 移除了试用版 API 24 的本地对话凭据字段。旧控制方法不变。 |
 | `mediad/src/{route,upstream,session}.rs` | 允许 control 通道访问独立服务，验证对话只转到 voiced，并验证对话未响应时同一会话仍能获取 robot.health。 |
 | `btd/src/route.rs`、`updater/src/ipc.rs` | 明确拒绝 BLE 和误投给升级服务的对话请求。 |
-| `voiced/src/main.rs`、`service.rs` | 只监听板内 Unix socket，检查密钥、忙状态、重复提交、取消和超时。 |
+| `voiced/src/main.rs`、`service.rs` | 只监听板内 Unix socket，检查忙状态、重复提交、取消和超时。 |
 | `voiced/src/cloud.rs`、`audio.rs` | 按 [Linux 客户端](https://github.com/haoyn231/xiaozhi_linux_rs/tree/57981916aafc91b66bba3fc658f7a6be0789c3b6) 的身份与握手实现精简 Rust 客户端。没有链接或启动原录音客户端。 |
 | `Cargo.toml`、`Cargo.lock`、`build.sh`、`voiced/systemd`、`voiced/*.sh` | 新 crate、依赖、构建、安装和独立打包。原 xh_push.sh 和 OTA 流程不会自动安装新服务。 |
-| `APP/android` | 0.1.30，原控制通道上的对话卡片、密钥、开关、输入框、手机听写草稿、设备码、状态、字幕、重新检查、打断。原 DuckRTC 增加白名单。 |
+| `APP/android` | 0.1.31，连接后自动查询状态，提供对话开关、输入框、手机听写草稿、设备码、状态、字幕、重新检查、打断。原 DuckRTC 增加白名单。 |
 | `voiced/voice_cli.py`、`voiced/tests/e2e.py`、App 测试 | 本机 Unix 诊断工具、模拟小智端到端测试及手机回归。 |
 
 上行 WSS 设置 Device-Id、Client-Id、Protocol-Version 1 和可用的 Bearer 令牌，发送 hello，要求服务端返回 WebSocket 会话 ID。输入只发携带当前 session_id 的 `listen/detect/text`。不发 listen/start 和二进制音频，不申请 MCP，不执行云端设备指令。握手采用 Opus 单声道、24 kHz、20 ms。下行按 v1 裸 Opus 解码，解码器直接输出 24 kHz，复制到双声道 S16_LE。通过管道送到每轮独立的 aplay。没有录音器、ASR、板端 LLM、eSpeak 或口型动作。
@@ -44,15 +44,17 @@ App 的连接方式保持不变。只在原控制协议中增加 `voice.chat`，
 
 以下为已经运行 MicroDuck 的 ARM64 Linux 板，使用原有 mediad 用户组、systemd 和 ALSA。先检查声卡、系统时间和网络。仅在已确认音频硬件正常的板卡低音量测试。已有异常发热、焦味的板卡不要上电复测。
 
-**按当前版本选择升级范围**
+**升级时须同时更新 App、mediad 和 voiced。** 网关和语音服务都要解析请求。旧版网关要求传入 `key`，只换 App 和 voiced 会导致 `-32602`。新版 App 在控制通道就绪时自动发送 `{"op":"status"}`，支持直接开启或继续已开启的聊天。小智设备绑定跟随云端的设备身份。
+
+**访问范围**　能建立原控制连接的客户端都可以使用语音服务，包括查看设备码、字幕和打断对话。原有信令没有用户账号鉴权。请在可信网络使用，量产前应在原控制连接上统一校验设备归属。
 
 | 板端现状 | 需要的操作 |
 | --- | --- |
 | 原 master，未支持 voice.chat | 安装 voiced，按下方步骤更新 mediad，再安装新版 App。 |
 | 上一版只安装了 voiced | 重新运行安装器升级 voiced，并更新 mediad 和 App。 |
-| 已装本分支上一版的 mediad 和 voiced | 升级 voiced 和 App 即可。原 mediad 已支持 voice.chat，路由未变。 |
+| 已装本分支上一版的 mediad 和 voiced | 运行安装器升级 voiced，然后更新 mediad 和 App。无需再次导入旧身份。 |
 
-升级时请使用安装脚本，旧配置不能直接传给新版二进制。安装器会删除旧配置中的 `listen`，保留设备身份、对话密钥、云端与音频配置并重启 voiced。对话恢复为关闭状态。若曾专门给旧版语音端口设置防火墙或端口映射，可移除该条规则。无需为小智新增任何入站规则。
+升级时请使用安装脚本，旧配置不能直接传给新版二进制。安装器会清理旧配置的 `listen` 和 `access_key`，保留 device_id、client_id、云端令牌、服务地址和音频配置并重启 voiced。对话恢复为关闭状态。若曾专门给旧版语音端口设置防火墙或端口映射，可移除该条规则。无需为小智新增任何入站规则。
 
 在电脑上将交付的 `microduck-xiaozhi-arm64.tar.gz` 复制到板端。
 
@@ -92,8 +94,6 @@ sudo journalctl -u voiced -n 40 --no-pager
 sudo ss -lxnp | grep /run/voiced/voice.sock
 sudo ss -ltnp | grep voiced
 sudo ls -l /run/voiced/voice.sock
-# 只在本机查看对话密钥，不要将输出放进工单
-sudo python3 -c 'import json; print(json.load(open("/etc/robot/voiced.json"))["access_key"])'
 ```
 
 **音频**　默认 aplay 使用 `default`，服务 HOME 为 `/var/lib/voiced`。原先 radxa 用户的 `~/.asoundrc` 不会自动生效。若该文件是此板已经验证过的 I2S3 softvol 配置，可单独复制，检查混音器实际音量。不要复制来源不明的 ALSA 配置。
@@ -108,7 +108,7 @@ amixer -c 0 sget PCM
 
 ### 核对原 control 通道的网关
 
-板上必须运行支持 `voice.chat` 的 mediad。已升级的设备可以跳到手机步骤。原 master 网关请在同一发行基线下更新 mediad 并重启它。先停止运动、支撑好机器人并断开 App，该步骤会短暂中断相机和控制连接。以下与仓库个人部署流程使用同一安装位置，不改 robotd 文件或策略。若板上采用只读或受管 OTA 发行版，应通过该发行版的构建与升级流程发布 mediad，避免手工改写。
+请使用本次交付包中的 mediad。原 master 网关和 0.1.29、0.1.30 配套网关都需要更新并重启。先停止运动、支撑好机器人并断开 App，该步骤会短暂中断相机和控制连接。以下与仓库个人部署流程使用同一安装位置，不改 robotd 文件或策略。若板上采用只读或受管 OTA 发行版，应通过该发行版的构建与升级流程发布 mediad，避免手工改写。
 
 ```bash
 cd ~/microduck-xiaozhi
@@ -124,7 +124,7 @@ systemctl is-active mediad voiced robotd
 
 ### 手机连接与回退
 
-安装随附的 MicroDuck-0.1.30.apk。此包使用开发签名，与旧版签名不同时不能覆盖安装。要保留旧 App 数据，请使用原签名环境构建，或另用测试手机。按原方式连接鸭子，等控制通道就绪，进入「功能 → 小智对话」，输入本机对话密钥，点「查询」后开启。首次出现设备码时按[绑定方案](../robot/xiaozhi-binding.md)操作。原接口和摇杆的操作方式不变。只有蓝牙或仅能打开 HTTP 页时无法使用小智。若提示升级 mediad，请核对实际运行的二进制文件和安装路径。
+安装随附的 MicroDuck-0.1.31.apk。此包使用开发签名，与旧版签名不同时不能覆盖安装。要保留旧 App 数据，请使用原签名环境构建，或另用测试手机。按原方式连接鸭子，等控制通道就绪，App 自动读取开关状态。在「功能 → 小智对话」打开开关。看到「可以对话了」即可输入文字。首次出现设备码时按[绑定方案](../robot/xiaozhi-binding.md)操作。原接口和摇杆的操作方式不变。只有蓝牙或仅能打开 HTTP 页时无法使用小智。若提示升级 mediad，请核对实际运行的二进制文件和安装路径。
 
 若要回退网关，在同一 release 下用备份替换 mediad 后重启 mediad。单独停用语音服务可执行 `sudo systemctl disable --now voiced`，保留身份。恢复执行 `sudo systemctl enable --now voiced`。
 
@@ -132,13 +132,11 @@ systemctl is-active mediad voiced robotd
 
 **先测 App 到板端。** 在原连接上执行[控制台测试指令](../robot/app-xiaozhi-protocol.md#5-在原控制连接上联调)，依次验证七个操作。手机上查询、开启、绑定、发送、打断、关闭无需切换连接。调试时可用浏览器网络面板确认小智操作不会新增 WebSocket，并同时查询 `robot.health`。如需定位问题，再用下方本机工具区分网关与上游服务故障。
 
-**板内诊断。** SSH 到板端，在解压目录运行。CLI 直接访问 Unix socket，只依赖 Python 3 标准库，无法测试 App 和 mediad。用 sudo 或具备 mediad 组权限的账户执行。下面通过 sudo 切到 mediad 组后再临时读取密钥，退出子 shell 即清除环境。
+**板内诊断。** SSH 到板端，在解压目录运行。CLI 直接访问 Unix socket，只依赖 Python 3 标准库，无法测试 App 和 mediad。用 sudo 或具备 mediad 组权限的账户执行。下面通过 sudo 切换到 mediad 组运行诊断命令，诊断结束后退出子 shell。
 
 ```bash
 cd ~/microduck-xiaozhi
 sudo -g mediad bash
-read -rs -p '本机对话密钥 > ' DUCK_VOICE_KEY
-export DUCK_VOICE_KEY
 python3 voiced/voice_cli.py status
 python3 voiced/voice_cli.py enable --wait
 # 若返回 needs_binding，网页完成绑定后再执行
@@ -159,7 +157,6 @@ python3 voiced/voice_cli.py submit '讲个笑话' --turn-id demo-04
 python3 voiced/voice_cli.py disable
 python3 voiced/voice_cli.py status
 python3 voiced/voice_cli.py submit '你好' --turn-id demo-05
-unset DUCK_VOICE_KEY
 exit
 ```
 
@@ -167,7 +164,7 @@ exit
 
 ## 5. 云端不支持普通文本时
 
-[自建小智服务端的 listen 处理](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/main/main/xiaozhi-server/core/handle/textHandler/listenMessageHandler.py) 有普通文字进入对话的分支。先在自己的受控环境验证该版本、授权、唤醒词、LLM 和 TTS。将板端 voiced.json 中以下三个字段合并到现有配置，保留本机密钥和身份。必须使用受信任证书，只有本机回环测试允许明文上游。不要把真实令牌提交到仓库。
+[自建小智服务端的 listen 处理](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/main/main/xiaozhi-server/core/handle/textHandler/listenMessageHandler.py) 有普通文字进入对话的分支。先在自己的受控环境验证该版本、授权、唤醒词、LLM 和 TTS。将板端 voiced.json 中以下三个字段合并到现有配置，保留本机设备身份。必须使用受信任证书，只有本机回环测试允许明文上游。不要把真实令牌提交到仓库。
 
 ```json
 {"ota_url":null,"ws_url":"wss://voice.example.com/xiaozhi/v1/","ws_token":"REPLACE_WITH_DEVICE_TOKEN"}
@@ -184,7 +181,7 @@ bash build.sh -p voiced -p mediad
 sh voiced/package.sh
 # 得到 target/microduck-xiaozhi-arm64.tar.gz
 cargo fmt -p voiced --check
-cargo test --locked -p duck-ipc-proto -p btd -p updater --lib
+cargo test --locked -p duck-ipc-proto -p btd -p updater --lib -- --test-threads=1
 cargo test --locked -p voiced
 cargo build --locked -p voiced
 # 当前环境需 libopus0、Python 3.11+ 与 websockets 14 至 16
@@ -202,12 +199,12 @@ Windows 按仓库 APP/README.md 配置 JDK 21、Android API 36 和 Build Tools 3
 # 机器已安装 Edge 时运行页面回归测试
 node APP/android/app/src/main/assets/tests/ui-smoke.cjs
 python -m unittest discover -s APP/tests
-python APP/tests/verify-apk.py APP/dist/MicroDuck-0.1.30.apk
+python APP/tests/verify-apk.py APP/dist/MicroDuck-0.1.31.apk
 ```
 
 ## 7. 本次验证边界
 
 - 两个 ARM64 ELF 已交叉编译，已核对 aarch64。Android 测试包已编译、签名并核对模型与资源。没有安装到真实手机或机器人。
-- 本机 Rust 协议、蓝牙和更新服务 282 项、voiced 4 项通过。WSL 缺少宿主 GStreamer 开发库，另用独立测试工程加载原 mediad 路由、会话与上游模块，28 项通过，含 voice.chat 只进入 voiced 和同一会话中对话无响应不阻塞 robot.health。更新服务并行测试出现一次文件锁未释放的断言，串行复测 170 项全部通过。没有跑完整硬件视频管线。
-- 本地 `e2e.py` 使用模拟 OTA 和小智 WSS 的回环 ws 替身，实际运行 Linux voiced、云端 WebSocket 客户端、Unix socket 和 libopus，检查开关前后进程无 TCP 监听，将 20 ms 静音帧解码成 1920 字节双声道 PCM，由测试播放器校验参数、排空、退出与打断。覆盖错误密钥、未知请求、音频拒绝、忙、重复轮、断网、设备码、云拒绝、无音频与播放失败。未对官方账号发起绑定。
-- App 前端 156 项、Python 板端 68 项、Android 相关 7 项通过。前端测试包括同连接乱序响应、切换设备和旧网关不可用时不另开连接。无头浏览器加载实际 App 页面，使用模拟设备执行查询、开启、提交和关闭，确认 WebSocket 和 control 仍为原对象。实机长短句、扬声器、网络重连、账号额度及多客户端使用仍需验收。
+- 本机 Rust 协议、蓝牙和更新服务 282 项、voiced 4 项通过。WSL 缺少宿主 GStreamer 开发库，另用独立测试工程加载原 mediad 路由、会话与上游模块，28 项通过，含 voice.chat 只进入 voiced 和同一会话中对话无响应不阻塞 robot.health。协议、蓝牙和更新服务的单元测试采用串行运行。没有跑完整硬件视频管线。
+- 本地 `e2e.py` 使用模拟 OTA 和小智 WSS 的回环 ws 替身，实际运行 Linux voiced、云端 WebSocket 客户端、Unix socket 和 libopus，检查开关前后进程无 TCP 监听，将 20 ms 静音帧解码成 1920 字节双声道 PCM，由测试播放器校验参数、排空、退出与打断。覆盖无额外凭据的七个操作、已绑定设备再次开启、未知请求、音频拒绝、忙、重复轮、断网、设备码、云拒绝、无音频与播放失败。未对官方账号发起绑定。
+- App 前端 157 项、Python 板端 68 项、Android 相关 7 项通过。前端测试包括同连接乱序响应、切换设备和旧网关不可用时不另开连接。无头浏览器加载实际 App 页面，使用模拟设备验证自动查询、开启、提交和关闭，确认 WebSocket 和 control 仍为原对象。实机长短句、扬声器、网络重连、账号额度及多客户端使用仍需验收。

@@ -138,34 +138,22 @@ impl Service {
     }
 
     pub fn call(&self, op: Op) -> Reply {
-        let key = match &op {
-            Op::Enable { key }
-            | Op::Disable { key }
-            | Op::Restart { key }
-            | Op::Status { key }
-            | Op::Submit { key, .. }
-            | Op::Turn { key, .. }
-            | Op::Cancel { key, .. } => key,
-        };
-        if key != &self.cfg.access_key {
-            return Err(error(code::PERMISSION_DENIED, "ACCESS_DENIED"));
-        }
         let mut state = self.state.borrow_mut();
         match op {
-            Op::Status { .. } => (),
-            Op::Enable { .. } => {
+            Op::Status {} => (),
+            Op::Enable {} => {
                 if state.phase == "disabled" {
                     self.start(&mut state);
                 }
             }
-            Op::Restart { .. } => {
+            Op::Restart {} => {
                 if state.phase == "disabled" {
                     return Err(error(code::BUSY, "DISABLED"));
                 }
                 self.start(&mut state);
             }
-            Op::Disable { .. } => state.stop(),
-            Op::Turn { turn_id, .. } => {
+            Op::Disable {} => state.stop(),
+            Op::Turn { turn_id } => {
                 return state
                     .turns
                     .iter()
@@ -173,7 +161,7 @@ impl Service {
                     .map(|t| json!(t))
                     .ok_or_else(|| error(code::INVALID_PARAMS, "TURN_NOT_FOUND"));
             }
-            Op::Cancel { turn_id, .. } => {
+            Op::Cancel { turn_id } => {
                 if !state
                     .turns
                     .back()
@@ -184,7 +172,7 @@ impl Service {
                 // A new hello after interruption isolates untagged binary audio.
                 self.start(&mut state);
             }
-            Op::Submit { turn_id, text, .. } => {
+            Op::Submit { turn_id, text } => {
                 let text = text.trim();
                 if turn_id.is_empty()
                     || turn_id.len() > 64

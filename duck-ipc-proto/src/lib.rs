@@ -188,7 +188,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `system.restartRobot` asks configd to restart robotd, even when robotd cannot answer.
 /// # v24 — independent text-only XiaoZhi chat
 /// `voice.chat` goes to voiced. No motion or microphone commands are accepted there.
-pub const API_VERSION: u32 = 24;
+/// # v25 — XiaoZhi uses the existing control session
+/// `voice.chat` takes no additional credentials. Cloud device binding stays on the board.
+pub const API_VERSION: u32 = 25;
 
 /// The longest an update may legitimately go quiet, in seconds — the pre-install hook's ceiling.
 ///
@@ -611,36 +613,18 @@ pub enum Id {
 
 // ── calls ────────────────────────────────────────────────────────────────────
 
-/// The App sends only text and explicit lifecycle operations. Keep the per-board
-/// access key out of logs and out of the XiaoZhi cloud credentials.
+/// Reuse the App control session. Keep chat text out of logs.
+/// Empty struct variants keep strict field validation even for operations without arguments.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum VoiceChatParams {
-    Enable {
-        key: String,
-    },
-    Disable {
-        key: String,
-    },
-    Restart {
-        key: String,
-    },
-    Status {
-        key: String,
-    },
-    Submit {
-        key: String,
-        turn_id: String,
-        text: String,
-    },
-    Turn {
-        key: String,
-        turn_id: String,
-    },
-    Cancel {
-        key: String,
-        turn_id: String,
-    },
+    Enable {},
+    Disable {},
+    Restart {},
+    Status {},
+    Submit { turn_id: String, text: String },
+    Turn { turn_id: String },
+    Cancel { turn_id: String },
 }
 
 impl std::fmt::Debug for VoiceChatParams {
@@ -1306,7 +1290,7 @@ pub mod test_support {
             Call::RobotSpeech(FeatureParams {
                 enabled: Some(false),
             }),
-            Call::VoiceChat(VoiceChatParams::Status { key: "test".into() }),
+            Call::VoiceChat(VoiceChatParams::Status {}),
             Call::RobotVision(FeatureParams::default()),
             Call::RobotJoints(JointsParams::default()),
             Call::RobotCalibrateServos,

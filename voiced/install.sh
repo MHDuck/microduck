@@ -18,15 +18,16 @@ test -d /etc/robot || install -d -m 0755 /etc/robot
 install -d -m 0755 /opt/robot/voice/bin
 if test -f /etc/robot/voiced.json; then
     test "$#" = 1 || { echo 'Existing voiced.json preserved. Remove the import argument to upgrade.' >&2; exit 1; }
-    # Migrate the obsolete listener option without replacing the board's identity.
+    # Keep the board's cloud identity and settings when upgrading older versions.
     python3 - <<'PY'
 import json, os, tempfile
 from pathlib import Path
 
 path = Path('/etc/robot/voiced.json')
 cfg = json.loads(path.read_text())
-if 'listen' in cfg:
-    del cfg['listen']
+if 'listen' in cfg or 'access_key' in cfg:
+    cfg.pop('listen', None)
+    cfg.pop('access_key', None)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as f:
         json.dump(cfg, f, indent=2)
         f.write('\n')
@@ -37,7 +38,7 @@ PY
 else
     python3 - "${2:-}" <<'PY'
 from pathlib import Path
-import json, os, secrets, socket, sys, uuid
+import json, os, socket, sys, uuid
 
 old = json.loads(Path(sys.argv[1]).read_text()) if sys.argv[1] else {}
 if sys.argv[1] and (old.get('device_id') in (None, '', 'unknown-device')
@@ -56,7 +57,7 @@ if not device:
 if not device:
     sys.exit('No physical MAC. Check your network adapter or import this device’s existing config.')
 cfg = dict(socket='/run/voiced/voice.sock',
-    access_key=secrets.token_hex(12), device_id=device, client_id=old.get('client_id') or str(uuid.uuid4()),
+    device_id=device, client_id=old.get('client_id') or str(uuid.uuid4()),
     ota_url=old.get('ota_url') or 'https://api.tenclass.net/xiaozhi/ota/',
     ws_url=old.get('ws_url') or 'wss://api.tenclass.net/xiaozhi/v1/',
     ws_token=old.get('ws_token', 'test-token'), playback_device='default')

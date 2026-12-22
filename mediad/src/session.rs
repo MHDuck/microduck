@@ -587,7 +587,7 @@ mod tests {
         let mut voice = fake_daemon(dir.path(), "voice.sock", vec![reply.into()]);
         let mut robot = fake_daemon(dir.path(), "robotd.sock", vec![]);
         let mut h = harness(sockets_in(dir.path()), dir);
-        let req = r#"{"jsonrpc":"2.0","id":9,"method":"voice.chat","params":{"op":"status","key":"example"}}"#;
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"voice.chat","params":{"op":"status"}}"#;
         h.from_peer.send(req.into()).await.unwrap();
         let received = tokio::time::timeout(Duration::from_secs(2), h.to_peer.recv())
             .await
@@ -605,7 +605,7 @@ mod tests {
         let reply = r#"{"jsonrpc":"2.0","id":11,"result":{"ok":true}}"#;
         let mut robot = fake_daemon(dir.path(), "robotd.sock", vec![reply.into()]);
         let mut h = harness(sockets_in(dir.path()), dir);
-        let chat = r#"{"jsonrpc":"2.0","id":10,"method":"voice.chat","params":{"op":"status","key":"example"}}"#;
+        let chat = r#"{"jsonrpc":"2.0","id":10,"method":"voice.chat","params":{"op":"status"}}"#;
         let health = r#"{"jsonrpc":"2.0","id":11,"method":"robot.health","params":{}}"#;
 
         tokio::time::timeout(Duration::from_secs(2), async {

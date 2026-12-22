@@ -6,7 +6,7 @@
     thinking: '小鸭正在想…', speaking: '正在播报…', error: '连接或对话失败'
   };
   const errors = {
-    ACCESS_DENIED: '本机对话密钥不正确', CODE_EXPIRED: '设备码已隐藏，请重新获取',
+    CODE_EXPIRED: '设备码已隐藏，请重新获取',
     TEXT_UNSUPPORTED: '小智云拒绝了这段文字。请确认服务端支持文本对话。',
     PLAYBACK_FAILED: '扬声器不可用，请检查声卡是否占用', NO_AUDIO: '小智没有返回音频',
     OTA_UNAVAILABLE: '无法检查绑定，请确认鸭子已联网', BUSY: '正在对话，请稍候或打断',
@@ -17,16 +17,14 @@
     const el = id => doc.getElementById('chat' + id);
     let connected = false, epoch, active = false, sequence = 0, pending = null;
     let status = null, timer, recording = null, problem = '';
-    const key = () => el('Key').value.trim();
     const ready = () => ['ready', 'standby'].includes(status?.state);
     function paint() {
-      const available = Boolean(connected && active && key().length >= 16);
+      const available = connected && active;
       const running = ['thinking', 'speaking'].includes(status?.state);
       const bind = status?.state === 'needs_binding';
       const reason = problem || status?.error;
       el('Status').textContent = reason ? (errors[reason] || reason) : !connected ? '请先连接鸭子，等待控制通道就绪'
-        : !status ? '输入对话密钥后点查询' : labels[status.state] || '未知状态';
-      el('Key').disabled = !connected || Boolean(pending);
+        : !status ? (pending ? '正在查询小智状态…' : '请刷新状态') : labels[status.state] || '未知状态';
       el('Toggle').checked = Boolean(status?.enabled);
       el('Toggle').disabled = !available || !status || Boolean(pending);
       el('Query').disabled = !available || Boolean(pending);
@@ -51,15 +49,15 @@
       problem = '';
     }
     async function request(op, fields = {}) {
-      if (pending || !connected || !active || key().length < 16) return;
+      if (pending || !connected || !active) return;
       clearTimeout(timer);
       problem = '';
       // DuckRTC owns the transport, timeout and RPC id. Invalidate just this
-      // panel's pending reply if the device, key or foreground state changes.
+      // panel's pending reply if the device or foreground state changes.
       const task = pending = {};
       paint();
       try {
-        const result = await rtcRpc('voice.chat', { op, key: key(), ...fields });
+        const result = await rtcRpc('voice.chat', { op, ...fields });
         if (task !== pending) return;
         if (op === 'submit') {
           el('Text').value = '';
@@ -69,8 +67,9 @@
         }
       } catch (error) {
         if (task !== pending) return;
-        if (error.code === 14 || error.code === -32601 || error.code === -32603) status = null;
-        problem = error.code === -32601 ? '请更新板端 mediad 以支持小智对话'
+        const outdated = error.code === -32601 || (op === 'status' && error.code === -32602);
+        if (outdated || error.code === -32603) status = null;
+        problem = outdated ? '请同步更新板端 mediad 和 voiced 以支持小智对话'
           : error.code === -32603 ? '小智服务不可用，请检查板端 voiced'
           : error.message || '请求未确认，请重新查询';
       }
@@ -109,7 +108,6 @@
       } catch (e) { if (recording === session) el('Tip').textContent = e.message; }
       finally { if (recording === session) { recording = null; paint(); } }
     };
-    el('Key').oninput = () => { resetView(); stopDictation(); paint(); };
     el('Query').onclick = () => request('status');
     el('Toggle').onchange = () => request(el('Toggle').checked ? 'enable' : 'disable');
     el('Restart').onclick = () => request('restart');
@@ -137,11 +135,12 @@
         suspend();
         connected = isOpen;
         epoch = generation;
-        el('Text').value = el('Key').value = '';
+        el('Text').value = '';
+        el('Tip').textContent = '听写由手机完成，可以先修改文字再发送。';
       }
       if (!foreground) return suspend();
       active = true;
-      if (connected && key()) request('status');
+      if (connected) request('status');
       paint();
     }
     return { sync, suspend, stopDictation };

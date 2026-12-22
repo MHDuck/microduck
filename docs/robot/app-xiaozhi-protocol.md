@@ -1,25 +1,26 @@
-# MicroDuck 小智对话接口 · API 24
+# MicroDuck 小智对话接口 · API 25
 
-适用于分支 `feature/xiaozhi-text` 的 Android 0.1.30 和 Rust `voiced`。部署见 [板端安装和验收](../design/xiaozhi-integration.md)，绑定交互见 [首次绑定方案](xiaozhi-binding.md)。此文件取代工作区外层早期的 `voice.chat` 设计稿。当前由整台设备共享一个云会话，未实现旧稿的 `conversation_id`。
+适用于分支 `feature/xiaozhi-text` 的 Android 0.1.31 与配套的 `mediad`、`voiced`。部署见 [板端安装和验收](../design/xiaozhi-integration.md)，绑定交互见 [首次绑定方案](xiaozhi-binding.md)。此文件取代工作区外层早期的 `voice.chat` 设计稿。当前由整台设备共享一个云会话，未实现旧稿的 `conversation_id`。
 
 ## 1. 传输与权限
 
-App 设置在「功能 → 小智对话」。输入随板分发的对话密钥，点「查询」，再打开开关。密钥由首次安装生成，与蓝牙 PIN、网页的六位设备码和云端令牌各自独立。
+App 连接机器人后自动发一次 `status`。在「功能 → 小智对话」打开开关即可使用。若当前已开启且就绪，可直接输入文字。只有小智云返回未绑定设备码时，才需要在网页绑定。重新连接不会自动打开已关闭的开关。
 
 App 按原方式连接鸭子。原 8443 WebSocket 只做 WebRTC 信令，JSON-RPC 业务消息统一走现有 `control` DataChannel。小智与 `robot.health`、`app.control` 共用同一个 DuckRTC 实例和请求编号序列。无需设置新地址、端口、握手或通道。请勿把业务 JSON 发给信令端口。
 
 ```js
-// 在 App 现有控制会话中调用，key 为该板的对话密钥
-const status = await rtc.rpc('voice.chat', { op: 'status', key }, 4500)
+// 在 App 现有控制会话中调用
+const status = await rtc.rpc('voice.chat', { op: 'status' }, 4500)
 ```
 
 - 板端 `mediad` 按方法分发到本机 `/run/voiced/voice.sock`，一行一条 UTF-8 JSON，含换行最多 8192 字节。对话进程仅监听这个 Unix socket。板端开启对话后主动连接云端。App 无需连接小智云。
-- 控制通道未就绪或只有 BLE 时对话不可用。断开或换设备后清空密钥、草稿、设备码，忽略过期响应。重连后重新输入密钥并查状态。不会自动重发文字或切换到别的入口。
-- 原网关未实现此方法时请升级 `mediad`。若语音服务未装或未运行，原有控制方法仍可使用。只在可信网络测试。现有信令缺少用户账号鉴权，不要将板端端口映射到公网。量产前还应验证设备归属、密钥分发和云端配额限制。
+- 控制通道未就绪或只有 BLE 时对话不可用。断开或换设备后清空草稿、设备码和字幕，忽略过期响应。重连后自动查询状态。不会自动重发文字或切换到别的入口。
+- App 和板端都要升级到配套版本。旧网关会拒绝新请求，旧 App 发送的额外参数也会被新版拒绝。若语音服务未装或未运行，原有控制方法仍可使用。
+- 小智沿用原控制连接的访问权限。任何能建立该控制连接的客户端都可以读设备码、查看回答、提交文本或打断对话。请在可信网络使用，避免直接将控制端口暴露到公网。小智云端设备身份和令牌仍只在板端使用。
 
 ## 2. 一个方法，七个操作
 
-请求遵守 JSON-RPC 2.0，`id` 必填，非负整数或字符串。相同连接上通过 `id` 对应响应。每个 `params` 都必须有字符串 `key` 和 `op`，表中列出其余字段。所有操作都要求密钥。未知字段会拒绝。禁止上传音频、URL、文件名、命令及上游原始消息作为控制参数。
+请求遵守 JSON-RPC 2.0，`id` 必填，非负整数或字符串。相同连接上通过 `id` 对应响应。每个 `params` 只需提供字符串 `op` 和表中该操作的额外字段。未知字段会拒绝。禁止上传音频、URL、文件名、命令及上游原始消息作为控制参数。
 
 | op | 额外请求字段 | result 与副作用 |
 | --- | --- | --- |
@@ -82,7 +83,6 @@ const status = await rtc.rpc('voice.chat', { op: 'status', key }, 4500)
 | -32700、-32600 | JSON 解析失败、ID_REQUIRED 或非法请求。只发送单行 JSON 文本。 |
 | -32601、-32603 | 网关未实现 voice.chat、无法连接 voiced 等 |
 | -32602 | INVALID_PARAMS、INVALID_TEXT_OR_ID、TURN_CONFLICT、TURN_NOT_FOUND、NOT_ACTIVE。原网关也可能返回具体参数解析提示。 |
-| 14 | ACCESS_DENIED，密钥错误 |
 | 1 | DISABLED、NEEDS_BINDING、NOT_READY、BUSY、WORKER_DOWN |
 
 异步错误在 `result.error` 或 `result.turn.failure`。排除原因后执行 restart，用户决定是否另开新轮。
@@ -101,8 +101,7 @@ const status = await rtc.rpc('voice.chat', { op: 'status', key }, 4500)
 电脑连接同一可信网络，在浏览器打开板端已有控制页 `http://192.168.1.50:8080/`（换成设备地址）。按页面提示连接，等待 control 就绪。在开发者工具控制台调用该页已有的 `call` 函数。以下命令按步骤执行，第三个参数仅关闭正常请求和回包的页面日志，开发者控制台仍会显示结果，测试结束请关闭页面。
 
 ```js
-const chatKey = prompt('输入本机对话密钥')
-const voice = (op, fields = {}) => call('voice.chat', { op, key: chatKey, ...fields }, true)
+const voice = (op, fields = {}) => call('voice.chat', { op, ...fields }, true)
 await voice('status')
 await voice('enable')
 await voice('status')  // checking 或 connecting 时稍后再查
@@ -128,26 +127,26 @@ await call('robot.health', {}, true)  // 原控制仍可用
 
 ### 原始报文示例
 
-以下为同一条 control 通道上发送的 JSON。每行一个请求。接入时由原有 RPC 客户端分配 id，替换示例密钥，确保不会与其他请求重号。
+以下为同一条 control 通道上发送的 JSON。每行一个请求。接入时由原有 RPC 客户端分配 id，确保不会与其他请求重号。
 
 ```jsonl
-{"jsonrpc":"2.0","id":1,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
-{"jsonrpc":"2.0","id":2,"method":"voice.chat","params":{"op":"enable","key":"YOUR_BOARD_KEY"}}
-{"jsonrpc":"2.0","id":3,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
+{"jsonrpc":"2.0","id":1,"method":"voice.chat","params":{"op":"status"}}
+{"jsonrpc":"2.0","id":2,"method":"voice.chat","params":{"op":"enable"}}
+{"jsonrpc":"2.0","id":3,"method":"voice.chat","params":{"op":"status"}}
 ```
 
 若看到 needs_binding，先在网页添加，再执行第 4 条。已 ready 时可直接执行第 6 条。等待第 5 条返回 ready 才能提交新文字。
 
 ```jsonl
-{"jsonrpc":"2.0","id":4,"method":"voice.chat","params":{"op":"restart","key":"YOUR_BOARD_KEY"}}
-{"jsonrpc":"2.0","id":5,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
-{"jsonrpc":"2.0","id":6,"method":"voice.chat","params":{"op":"submit","key":"YOUR_BOARD_KEY","turn_id":"t-01","text":"你是谁？"}}
-{"jsonrpc":"2.0","id":7,"method":"voice.chat","params":{"op":"turn","key":"YOUR_BOARD_KEY","turn_id":"t-01"}}
-{"jsonrpc":"2.0","id":8,"method":"voice.chat","params":{"op":"submit","key":"YOUR_BOARD_KEY","turn_id":"t-02","text":"讲个笑话"}}
-{"jsonrpc":"2.0","id":9,"method":"voice.chat","params":{"op":"cancel","key":"YOUR_BOARD_KEY","turn_id":"t-02"}}
-{"jsonrpc":"2.0","id":10,"method":"voice.chat","params":{"op":"turn","key":"YOUR_BOARD_KEY","turn_id":"t-02"}}
-{"jsonrpc":"2.0","id":11,"method":"voice.chat","params":{"op":"disable","key":"YOUR_BOARD_KEY"}}
-{"jsonrpc":"2.0","id":12,"method":"voice.chat","params":{"op":"status","key":"YOUR_BOARD_KEY"}}
+{"jsonrpc":"2.0","id":4,"method":"voice.chat","params":{"op":"restart"}}
+{"jsonrpc":"2.0","id":5,"method":"voice.chat","params":{"op":"status"}}
+{"jsonrpc":"2.0","id":6,"method":"voice.chat","params":{"op":"submit","turn_id":"t-01","text":"你是谁？"}}
+{"jsonrpc":"2.0","id":7,"method":"voice.chat","params":{"op":"turn","turn_id":"t-01"}}
+{"jsonrpc":"2.0","id":8,"method":"voice.chat","params":{"op":"submit","turn_id":"t-02","text":"讲个笑话"}}
+{"jsonrpc":"2.0","id":9,"method":"voice.chat","params":{"op":"cancel","turn_id":"t-02"}}
+{"jsonrpc":"2.0","id":10,"method":"voice.chat","params":{"op":"turn","turn_id":"t-02"}}
+{"jsonrpc":"2.0","id":11,"method":"voice.chat","params":{"op":"disable"}}
+{"jsonrpc":"2.0","id":12,"method":"voice.chat","params":{"op":"status"}}
 ```
 
 第 7 条可重复查询，等第一轮结束再发第 8 条。第 9 条须在第二轮进行中发送。若回复过快，NOT_ACTIVE 表示已经没有可取消的这轮对话。使用新的 turn_id 重测。板内 Python 诊断命令和自动验收步骤见[部署说明](../design/xiaozhi-integration.md)。
