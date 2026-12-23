@@ -298,6 +298,8 @@ async function robotRestartCases() {
     assert.equal(await evaluate(`window.__calls.some(r=>['scan','connect'].includes(r.op))`), false, 'Recovery must not need BLE discovery');
     assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.init','robot.enable','robot.mouth','robot.do'].includes(r.method)||r.method==='robot.move'&&(r.params.vx||r.params.vy||r.params.vyaw))`), false, 'Recovery cannot replay movement');
     assert.equal((await restartCalls()).length, 1, 'Reconnect does not resubmit initialization');
+    // The connection label can turn green while login still refreshes settings.
+    await waitFor(`!document.getElementById('restartRobot').disabled`, `${mode}: restart button usable after login completes`);
     await evaluate(`window.__rpcCalls=[];window.__calls=[];window.__restartError={code:-32601,message:'unknown method'}`);
     await click(); await sleep(80);
     assert.equal((await restartCalls()).length, 1);
@@ -543,6 +545,37 @@ async function phoneVoiceCases() {
 
   await clear(); await click('phoneSpeak');
   assert.equal(await evaluate(`window.__phoneRequests.length`), 0, 'A click without hold is not a recording');
+  const submissions = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='voice.chat'&&r.params.op==='submit').map(r=>r.params.text)`);
+  await clear(); await say('讲个笑话');
+  assert.deepEqual(await submissions(), [], 'Disabled XiaoZhi never auto-starts');
+  assert.match(await evaluate(`${el('phoneSpeechStatus')}.textContent`), /小智已关闭/);
+  await click('chatToggle');
+  await until(()=>evaluate(`!${el('chatSend')}.disabled`),'Shared control can now chat');
+  await click('chatToVoice');
+  await clear(); const spoken = await say('你会坐下吗？');
+  await evaluate(`window.__phoneReply('你会坐下吗？',${JSON.stringify(spoken)})`); await sleep(40);
+  assert.deepEqual(await submissions(), ['你会坐下吗？'], 'One final speech result submits once');
+  assert.equal((await commandRpcs()).length,0,'Mentioning a command cannot actuate');
+  await clear(); await say('张嘴');
+  assert.equal((await commandRpcs()).filter(r=>r.method==='robot.mouth').length,1,'Controls remain available during chat');
+  assert.deepEqual(await submissions(),[]);
+  await clear(); await say('前进101步');
+  assert.deepEqual(await submissions(),[]);
+  assert.equal((await commandRpcs()).length,0);
+  await evaluate(`window.__initError={code:-32000,message:'safety protection latched'}`);
+  await clear(); await say('初始化');
+  assert.equal((await commandRpcs()).filter(r=>r.method==='robot.init').length,1);
+  assert.deepEqual(await submissions(),[], 'Rejected action never becomes a chat');
+  await evaluate(`window.__initError=null`);
+  await clear(); await say('不要坐下');
+  assert.equal((await commandRpcs()).length,0);
+  assert.deepEqual(await submissions(),['不要坐下']);
+  await clear(); const ignored = await start(); await click('phoneCancel');
+  await evaluate(`window.__phoneReply('讲个笑话',${JSON.stringify(ignored)})`); await sleep(50);
+  assert.deepEqual(await submissions(),[], 'No chat after cancellation');
+  await click('chatToggle');
+
+  await clear();
   const early = await start();
   assert.match(await evaluate(`${el('phoneSpeechEngine')}.textContent`), /中文和英文离线模型/);
   await evaluate(`window.__phoneReply('张嘴')`); await sleep(100);
@@ -645,9 +678,13 @@ async function phoneVoiceCases() {
   await evaluate(`window.__initError=null`);
   await evaluate(`window.__emitPolicy('stand')`); await clear(); await say('Stand up');
   assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.enable','robot.do'].includes(r.method))`),false,'Already standing does not toggle');
+  await click('chatToggle');
   await clear(); await say('坐下'); await until(()=>evaluate(`window.__policy==='sit'`),'Sit reaches seated pose');
+  assert.deepEqual(await submissions(), [], 'Sit remains a command when chat is enabled');
   assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.do'&&r.params.skill==='sit_toggle').length`),1);
   await clear(); await say('sitdown'); assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.do')`),false,'Already seated stays seated');
+  assert.deepEqual(await submissions(), [], 'A no-op posture does not fall through to chat');
+  await click('chatToggle');
   await clear(); await say('起来'); await until(()=>evaluate(`window.__policy==='stand'`),'Stand from seated pose');
   assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.do'&&r.params.skill==='sit_toggle').length`),1);
   await clear(); await say('捡东西');

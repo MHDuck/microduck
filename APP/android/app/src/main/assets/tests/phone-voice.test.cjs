@@ -34,7 +34,22 @@ test('negated, questioned, composite and mentioned commands never trigger contai
     '前进两秒再坐下', 'Move forward two seconds and one step', 'Move forward for two seconds please']) assert.equal(V.parse(text), null, text);
 });
 
-test('unknown input and removed voice entry points have no fallback', () => {
+test('all fixed commands, configured movement and power route exclusively to the existing handler', () => {
+  for (const command of V.commands) for (const phrase of command.phrases)
+    assert.deepEqual(V.routeSpeech(phrase), {kind:'command', command});
+  for (const text of ['小鸭，请坐下！','前进两步','Forward for .5 seconds','Stop','关机'])
+    assert.deepEqual(V.routeSpeech(text), {kind:'command', command:V.parse(text)});
+});
+
+test('noncommands preserve the original sentence. Invalid parameters and empty speech are rejected', () => {
+  for (const text of ['你会坐下吗？','不要坐下','先前进再坐下','  讲 个 故 事！  ','How do I sit down?','What is Hello?'])
+    assert.deepEqual(V.routeSpeech(text), {kind:'chat', text:text.trim()});
+  for (const value of [null, ' ', '坐\u0000下']) assert.equal(V.routeSpeech(value).kind,'reject');
+  for (const text of ['前进0秒','后退101步','左移两步','前进两秒','Forward for 3 seconds'])
+    assert.deepEqual(V.routeSpeech(text, {maxDurationSeconds:1}), {kind:'reject',reason:'invalid_parameter'});
+});
+
+test('unknown input and removed voice entry points never match an action', () => {
   for (const text of [null, undefined, 1, true, {}, ['关机'], '', ' ', '请', '小鸭', 'constructor', '__proto__', 'toString',
     '关机<script>', '关机' + ' '.repeat(256), '把舵机转到一百度', '删除模型', '安装更新', '确认关机', 'Confirm',
     '开启相机', '关闭相机', '相机预览', '开启板载语音', '关闭鸭子语音', '开启视觉检测', '关闭视觉检测',

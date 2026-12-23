@@ -5,7 +5,7 @@ const { DuckVoiceChat } = require('../voice-chat.js');
 const { DuckRTC } = require('../duck-core.js');
 
 function setup(t) {
-  const nodes = {}, sockets = [], calls = [], sent = [];
+  const nodes = {}, sockets = [], sent = [];
   const doc = { getElementById(id) { return nodes[id] ||= { value: '' }; } };
   class Signalling {
     constructor(url) { sockets.push(url); }
@@ -20,10 +20,7 @@ function setup(t) {
     dc.onmessage({ data: JSON.stringify({ jsonrpc: '2.0', id, result, error }) });
     await Promise.resolve();
   };
-  const app = DuckVoiceChat.mount(doc, async (method, args) => {
-    calls.push(method);
-    return { session: args.session, text: '向前走' };
-  }, () => 'zh', (method, params) => rtc.rpc(method, params));
+  const app = DuckVoiceChat.mount(doc, (method, params) => rtc.rpc(method, params));
   t.after(() => {
     app.suspend();
     rtc.close();
@@ -36,7 +33,7 @@ function setup(t) {
   app.sync(rtc.isOpen(), 1, true);
   app.sync(rtc.isOpen(), 1, true);
   assert.deepEqual(sent.map(r => r.params), [{ op: 'status' }]);
-  return { nodes, sent, app, calls, rtc, reply };
+  return { nodes, sent, app, rtc, reply };
 }
 
 test('chat and health share one control channel and resolve out of order by RPC id', async t => {
@@ -82,17 +79,15 @@ test('first activation, recheck, and a fresh status query when changing devices'
   assert.equal(nodes.chatToggle.checked, false);
 });
 
-test('phone dictation fills a draft only. No movement or submit replay on resume', async t => {
-  const { nodes, sent, app, calls, reply } = setup(t);
+test('manual text stays chat-only even for exact command words. No submit replay on resume', async t => {
+  const { nodes, sent, app, reply } = setup(t);
   await reply({ state: 'ready', enabled: true });
-  await nodes.chatDictate.onclick();
-  assert.deepEqual(calls, ['phoneSpeechStart']);
-  assert.equal(nodes.chatText.value, '向前走');
+  nodes.chatText.value = '坐下';
   assert.equal(sent.length, 1);
   nodes.chatForm.onsubmit({ preventDefault() {} });
   const submit = sent[1];
   assert.equal(submit.method, 'voice.chat');
-  assert.equal(submit.params.text, '向前走');
+  assert.equal(submit.params.text, '坐下');
   assert.equal(submit.params.op, 'submit');
   const turn = { state: 'thinking', turn_id: submit.params.turn_id };
   await reply(turn);
@@ -110,6 +105,55 @@ test('phone dictation fills a draft only. No movement or submit replay on resume
   assert.equal(sent.at(-1).params.op, 'disable');
   await reply({ enabled: false, state: 'disabled' });
   assert.equal(nodes.chatToggle.checked, false);
+});
+
+test('spoken chat does not overwrite a draft, replay a poll, or replace a busy turn', async t => {
+  const { nodes, sent, app, reply } = setup(t);
+  await reply({ state: 'standby', enabled: true });
+  nodes.chatText.value = '我还没写完';
+  nodes.chatQuery.onclick();
+  const oldPoll = sent.at(-1);
+  assert.equal(app.submitSpeech('  讲个笑话  '), '');
+  const { params, id } = sent.at(-1);
+  assert.deepEqual(params, { op:'submit', text:'讲个笑话', turn_id:params.turn_id });
+  assert.match(params.turn_id, /^[0-9a-f]{32}$/);
+  assert.match(app.submitSpeech('重复'), /未发送/);
+  assert.equal(sent.length, 3);
+  await reply({state:'thinking', turn_id:params.turn_id},id);
+  await reply({state:'ready', enabled:true}, oldPoll.id);
+  assert.match(nodes.phoneChatStatus.textContent, /小鸭正在想/);
+  assert.equal(nodes.chatText.value, '我还没写完');
+  assert.match(app.submitSpeech('另一个问题'), /未发送/);
+  nodes.chatQuery.onclick();
+  await reply({state:'speaking',enabled:true,turn:{turn_id:params.turn_id, reply_text:'坐下'}});
+  assert.equal(nodes.phoneChatReply.textContent, '坐下');
+  nodes.phoneChatCancel.onclick();
+  assert.deepEqual(sent.at(-1).params,{op:'cancel',turn_id:params.turn_id});
+  assert.deepEqual(sent.map(r=>r.params.op), ['status','status','submit','status','cancel']);
+  nodes.phoneTranscript.textContent = '旧的对话';
+  app.sync(true,2,true);
+  assert.equal(nodes.phoneTranscript.textContent,'');
+  assert.equal(nodes.phoneChatReply.textContent,'');
+});
+
+test('no auto-enable, queue, or replay when chat is unavailable', async t => {
+  const {nodes,sent,app,reply} = setup(t);
+  assert.match(app.submitSpeech('测试'), /未发送/);
+  for (const state of ['disabled','needs_binding','checking','connecting','thinking','speaking','error','unknown']) {
+    await reply({enabled:state!=='disabled',state});
+    assert.match(app.submitSpeech('测试'), /未发送/);
+    nodes.chatQuery.onclick();
+  }
+  await reply({enabled:true,state:'ready'});
+  assert.match(app.submitSpeech('鸭'.repeat(342)), /未发送/);
+  nodes.chatToggle.checked = false;
+  nodes.chatToggle.onchange();
+  assert.match(app.submitSpeech('关开关时'), /未发送/);
+  app.suspend();
+  assert.match(app.submitSpeech('退后台'), /未发送/);
+  app.sync(true,1,true);
+  await reply({enabled:true,state:'ready'});
+  assert.ok(sent.every(r=>['status','disable'].includes(r.params.op)));
 });
 
 test('old gateway or unavailable service never triggers a second transport', async t => {

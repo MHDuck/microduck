@@ -33,7 +33,7 @@ App 的连接方式保持不变。只在原控制协议中增加 `voice.chat`，
 | `voiced/src/main.rs`、`service.rs` | 只监听板内 Unix socket，检查忙状态、重复提交、取消和超时。 |
 | `voiced/src/cloud.rs`、`audio.rs` | 按 [Linux 客户端](https://github.com/haoyn231/xiaozhi_linux_rs/tree/57981916aafc91b66bba3fc658f7a6be0789c3b6) 的身份与握手实现精简 Rust 客户端。没有链接或启动原录音客户端。 |
 | `Cargo.toml`、`Cargo.lock`、`build.sh`、`voiced/systemd`、`voiced/*.sh` | 新 crate、依赖、构建、安装和独立打包。原 xh_push.sh 和 OTA 流程不会自动安装新服务。 |
-| `APP/android` | 0.1.31，连接后自动查询状态，提供对话开关、输入框、手机听写草稿、设备码、状态、字幕、重新检查、打断。原 DuckRTC 增加白名单。 |
+| `APP/android` | 以 0.1.31 为基础，手机语音入口先匹配原完整口令，无匹配时将最终文本自动提交给就绪的小智。功能页提供手动文字、开关、设备码、状态、字幕、重新检查和打断。原 DuckRTC 增加白名单。 |
 | `voiced/voice_cli.py`、`voiced/tests/e2e.py`、App 测试 | 本机 Unix 诊断工具、模拟小智端到端测试及手机回归。 |
 
 上行 WSS 设置 Device-Id、Client-Id、Protocol-Version 1 和可用的 Bearer 令牌，发送 hello，要求服务端返回 WebSocket 会话 ID。输入只发携带当前 session_id 的 `listen/detect/text`。不发 listen/start 和二进制音频，不申请 MCP，不执行云端设备指令。握手采用 Opus 单声道、24 kHz、20 ms。下行按 v1 裸 Opus 解码，解码器直接输出 24 kHz，复制到双声道 S16_LE。通过管道送到每轮独立的 aplay。没有录音器、ASR、板端 LLM、eSpeak 或口型动作。
@@ -124,7 +124,7 @@ systemctl is-active mediad voiced robotd
 
 ### 手机连接与回退
 
-安装随附的 MicroDuck-0.1.31.apk。此包使用开发签名，与旧版签名不同时不能覆盖安装。要保留旧 App 数据，请使用原签名环境构建，或另用测试手机。按原方式连接鸭子，等控制通道就绪，App 自动读取开关状态。在「功能 → 小智对话」打开开关。看到「可以对话了」即可输入文字。首次出现设备码时按[绑定方案](../robot/xiaozhi-binding.md)操作。原接口和摇杆的操作方式不变。只有蓝牙或仅能打开 HTTP 页时无法使用小智。若提示升级 mediad，请核对实际运行的二进制文件和安装路径。
+使用本次修订的 App 源码重新构建并安装。旧的 0.1.31 APK 可验证对话接口，但没有手机语音自动分流。要保留旧 App 数据，请使用原签名环境构建，或另用测试手机。按原方式连接鸭子，等控制通道就绪，App 自动读取开关状态。在「功能 → 小智对话」打开开关。看到「可以对话了」即可输入文字，或在控制页按住说话。首次出现设备码时按[绑定方案](../robot/xiaozhi-binding.md)操作。原接口和摇杆的操作方式不变。只有蓝牙或仅能打开 HTTP 页时无法使用小智。若提示升级 mediad，请核对实际运行的二进制文件和安装路径。
 
 若要回退网关，在同一 release 下用备份替换 mediad 后重启 mediad。单独停用语音服务可执行 `sudo systemctl disable --now voiced`，保留身份。恢复执行 `sudo systemctl enable --now voiced`。
 

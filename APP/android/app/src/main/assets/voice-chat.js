@@ -13,11 +13,12 @@
     WS_AUTH: '小智认证失败', TURN_TIMEOUT: '对话超时', DISCONNECTED: '小智连接已断开'
   };
 
-  function mount(doc, native, language, rtcRpc) {
+  function mount(doc, rtcRpc) {
     const el = id => doc.getElementById('chat' + id);
-    let connected = false, epoch, active = false, sequence = 0, pending = null;
-    let status = null, timer, recording = null, problem = '';
-    const ready = () => ['ready', 'standby'].includes(status?.state);
+    const phone = id => doc.getElementById('phoneChat' + id);
+    let connected = false, epoch, active = false, pending = null;
+    let status = null, timer, problem = '';
+    const ready = () => status?.enabled && ['ready', 'standby'].includes(status.state);
     function paint() {
       const available = connected && active;
       const running = ['thinking', 'speaking'].includes(status?.state);
@@ -36,11 +37,14 @@
       el('Body').hidden = !running && !ready() && !(status?.state === 'error' && status.turn);
       el('Reply').textContent = status?.turn?.reply_text || '';
       el('Reply').hidden = !el('Reply').textContent;
-      el('Send').disabled = !available || !ready() || Boolean(pending || recording);
-      el('Cancel').hidden = !running;
-      el('Cancel').disabled = Boolean(pending);
-      el('Dictate').disabled = !ready() || !available;
-      el('Dictate').textContent = recording ? '结束听写' : '手机听写';
+      el('Send').disabled = !available || !ready() || Boolean(pending || problem);
+      el('Cancel').hidden = !running || !status.turn?.turn_id;
+      el('Cancel').disabled = !available || Boolean(pending);
+      phone('Status').textContent = '小智 · ' + el('Status').textContent;
+      phone('Reply').textContent = available && status?.enabled ? el('Reply').textContent : '';
+      phone('Reply').hidden = !phone('Reply').textContent;
+      phone('Cancel').hidden = el('Cancel').hidden;
+      phone('Cancel').disabled = el('Cancel').disabled;
     }
     function resetView() {
       clearTimeout(timer);
@@ -48,19 +52,19 @@
       status = null;
       problem = '';
     }
-    async function request(op, fields = {}) {
+    async function request(op, fields = {}, fromSpeech = false) {
       if (pending || !connected || !active) return;
       clearTimeout(timer);
       problem = '';
       // DuckRTC owns the transport, timeout and RPC id. Invalidate just this
       // panel's pending reply if the device or foreground state changes.
-      const task = pending = {};
+      const task = pending = { op };
       paint();
       try {
         const result = await rtcRpc('voice.chat', { op, ...fields });
         if (task !== pending) return;
         if (op === 'submit') {
-          el('Text').value = '';
+          if (!fromSpeech && el('Text').value.trim() === fields.text) el('Text').value = '';
           status = { enabled: true, state: result.state, turn: result };
         } else {
           status = result;
@@ -75,57 +79,43 @@
       }
       if (task !== pending) return;
       pending = null;
-      if (!ready()) stopDictation();
       paint();
       if (status?.enabled && status.state !== 'error') {
         const busy = ['thinking', 'speaking', 'checking', 'connecting'].includes(status.state);
         timer = setTimeout(() => request('status'), busy ? 500 : 5000);
       }
     }
-    function stopDictation() {
-      if (!recording) return;
-      const session = recording;
-      recording = null;
-      native('phoneSpeechCancel', { session }, 5000).catch(() => {});
-      paint();
-    }
-    el('Dictate').onclick = async () => {
-      if (recording) {
-        const session = recording;
-        try { await native('phoneSpeechFinish', { session }, 5000); }
-        catch { if (recording === session) stopDictation(); }
-        return;
-      }
-      if (!ready() || !active) return;
-      const session = recording = 'chat-' + (++sequence);
-      el('Tip').textContent = '请说话，说完点结束听写。';
-      paint();
-      try {
-        const result = await native('phoneSpeechStart', { session, language: language() }, 120000);
-        if (recording !== session || !active || result?.session !== session) return;
-        if (result.text?.trim()) el('Text').value = result.text.trim();
-        el('Tip').textContent = result.text?.trim() ? '请核对文字，再点发送。' : '没听清，请再试一次。';
-      } catch (e) { if (recording === session) el('Tip').textContent = e.message; }
-      finally { if (recording === session) { recording = null; paint(); } }
-    };
     el('Query').onclick = () => request('status');
     el('Toggle').onchange = () => request(el('Toggle').checked ? 'enable' : 'disable');
     el('Restart').onclick = () => request('restart');
-    el('Cancel').onclick = () => request('cancel', { turn_id: status.turn.turn_id });
+    el('Cancel').onclick = phone('Cancel').onclick = () => {
+      if (!el('Cancel').hidden) return request('cancel', { turn_id: status.turn.turn_id });
+    };
+    function submit(value, fromSpeech) {
+      if (!connected || !active) return '小智控制通道未连接，未发送。';
+      if (pending && pending.op !== 'status') return '小智正在处理请求，本次未发送。';
+      if (problem || !status) return '请先刷新小智状态，本次未发送。';
+      if (!status.enabled) return '未匹配口令，小智已关闭，未发送。';
+      if (status.state === 'needs_binding') return '请先在小智设置中绑定设备，本次未发送。';
+      if (!ready()) return '小智当前不可接收新问题，本次未发送。';
+      const text = value.trim();
+      if (!text || new TextEncoder().encode(text).length > 1024 ||
+          /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\ud800-\udfff]/u.test(text))
+        return '请使用 1 到 1024 字节的有效文字，未发送。';
+      const turn_id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+      // A read-only poll may overlap the final ASR result. Its late response
+      // is ignored by request's task check. Never displace a write or queue speech.
+      if (pending?.op === 'status') pending = null;
+      request('submit', { turn_id, text }, fromSpeech);
+      return '';
+    }
     el('Form').onsubmit = event => {
       event.preventDefault();
-      const text = el('Text').value.trim();
-      if (!ready() || recording || pending) return;
-      if (!text || new TextEncoder().encode(text).length > 1024) {
-        el('Tip').textContent = '请输入 1 到 1024 字节的文字。'; return;
-      }
-      const turn_id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
-      request('submit', { turn_id, text });
+      el('Tip').textContent = submit(el('Text').value, false) || '手动输入的文字只用于聊天，不执行动作。';
     };
     function suspend() {
       active = false;
       resetView();
-      stopDictation();
       paint();
     }
     function sync(isOpen, generation, foreground) {
@@ -135,15 +125,19 @@
         suspend();
         connected = isOpen;
         epoch = generation;
+        const transcript = doc.getElementById('phoneTranscript');
+        transcript.textContent = '';
+        transcript.hidden = true;
+        doc.getElementById('phoneSpeechStatus').textContent = '按住，等“正在听”后说一句话。';
         el('Text').value = '';
-        el('Tip').textContent = '听写由手机完成，可以先修改文字再发送。';
+        el('Tip').textContent = '手动输入的文字只用于聊天，不执行动作。';
       }
       if (!foreground) return suspend();
       active = true;
       if (connected) request('status');
       paint();
     }
-    return { sync, suspend, stopDictation };
+    return { sync, suspend, submitSpeech: text => submit(text, true) };
   }
   root.DuckVoiceChat = { mount };
 })(typeof window === 'undefined' ? module.exports : window);
