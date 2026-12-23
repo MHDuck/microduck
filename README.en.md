@@ -297,6 +297,8 @@ fall_hold_s = 0.20  # Confirm a fall after 200 ms of valid samples above the til
 
 Manual and automatic StandUp use the `[safety].auto_standup_timeout_s` setting, which defaults to five seconds. robotd owns the countdown and reports the time remaining to clients.
 
+Brief gyro spikes can interrupt the 500 ms stability check even while the body remains upright. If gravity `z` stays below `-0.9` and within the configured tilt limit, robotd counts valid samples with angular speed below 1 rad/s. After two seconds of those samples, a new fall confirmed before the current deadline gets a full recovery window from its confirmation. Remaining upright, briefly righting the body, or staying down cannot extend the deadline. Only one such restart is allowed until StandUp completes to prevent indefinite retries.
+
 The timers reset when StandUp succeeds or times out. After success, the next confirmed fall can start a full recovery window even if the robot stayed in place. Starting a new roll clears the previous tilt timer. A StandUp timeout still latches torque off and stops keyboard motion commands. Reposition the robot and press Enter to retry manually.
 
 For a development Duck, run `sh xh_push.sh --build` in WSL. It rebuilds the daemons, installs the repository's configuration, policies and keyboard script, and restarts the services. Copy any board tuning you want to keep into `deploy/robotd.toml` before deployment, then restart the keyboard script.

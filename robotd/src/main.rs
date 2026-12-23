@@ -175,6 +175,53 @@ enum LimpFall {
     },
 }
 
+/// Bound recovery even if repeated rocking never satisfies StandUp completion.
+#[derive(Default, PartialEq, Eq)]
+enum NextFall {
+    #[default]
+    Watching,
+    Armed,
+    Used,
+}
+
+/// StandUp completion needs uninterrupted stillness. A much longer upright
+/// interval with brief gyro spikes can separate two falls without proving
+/// the duck is ready to return control to the operator.
+#[derive(Default)]
+struct StandupPosture {
+    stable: Duration,
+    quiet_while_upright: Duration,
+    next_fall: NextFall,
+}
+
+impl StandupPosture {
+    fn observe(&mut self, imu: &ImuData, fall_gravity_z: f64, period: Duration) {
+        let upright = imu.gravity[2] < -0.9;
+        let speed_sq = imu.gyro.iter().map(|w| w * w).sum::<f64>();
+        let stable = upright && speed_sq < 1.0;
+        self.stable = if stable {
+            self.stable + period
+        } else {
+            Duration::ZERO
+        };
+        if !upright || imu.gravity[2] > fall_gravity_z || !speed_sq.is_finite() {
+            self.quiet_while_upright = Duration::ZERO;
+        } else if stable {
+            self.quiet_while_upright += period;
+        }
+    }
+
+    fn arm_next_fall(&mut self) -> bool {
+        if self.next_fall == NextFall::Watching
+            && self.quiet_while_upright >= Duration::from_secs(2)
+        {
+            self.next_fall = NextFall::Armed;
+            return true;
+        }
+        false
+    }
+}
+
 /// Watching a limping robot for the moment it stops moving.
 ///
 /// The end of the limp is read from the gyro rather than timed, because the falls are not
@@ -1615,6 +1662,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         fall_protection = params.safety.fall_protection,
         fall_gravity_z,
         fall_debounce_ms,
+        auto_standup_timeout_s = params.safety.auto_standup_timeout_s,
         limp_fall_active = params.safety.limp_fall && !params.safety.fall_protection,
         overcurrent_protection = params.safety.overcurrent_protection,
         "fall protection settings"
@@ -1722,7 +1770,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
     let limp_fall_pose = Duration::from_millis(params.safety.limp_fall_pose_ms);
     let mut limp_fall = LimpFall::Idle;
     let mut stand_up_until: Option<Instant> = None;
-    let mut stand_up_upright = Duration::ZERO;
+    let mut posture = StandupPosture::default();
     let mut stand_up_automatic = false;
     let mut stand_up_log_at = Instant::now();
     let mut stand_up_failed = false;
@@ -2283,7 +2331,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     intents.stop();
                     intents.set_enabled(true);
                     stand_up_until = Some(deadline);
-                    stand_up_upright = Duration::ZERO;
+                    posture = StandupPosture::default();
                     stand_up_automatic = false;
                     stand_up_log_at = tick_start;
                     stand_up_failed = false;
@@ -2295,13 +2343,16 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     twist_ema = [0.0; 3];
                     head_ema = [0.0; 4];
                     body_ema = [0.0; 3];
-                    tracing::warn!("stand-up recovery started");
+                    tracing::warn!(
+                        remaining_ms = deadline.saturating_duration_since(tick_start).as_millis(),
+                        "stand-up recovery started"
+                    );
                     #[cfg(feature = "testlog")]
                     log_standup(
                         "started",
                         false,
                         stand_up_until,
-                        stand_up_upright,
+                        posture.stable,
                         None,
                         &safety,
                     );
@@ -2324,26 +2375,21 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
         let mut stand_up_finished = false;
         if let Some(deadline) = stand_up_until {
             if !was_driving || !safety.imu_ready() {
-                stand_up_upright = Duration::ZERO;
+                posture.stable = Duration::ZERO;
+                posture.quiet_while_upright = Duration::ZERO;
             } else if imu_read_errors == 0
                 && safety.imu_stale().run == 0
                 && let Some(sensors) = fresh.as_ref()
             {
                 // Repeated IMU samples pause the timer; learned stance need not match HOME.
-                let upright = sensors.imu.gravity[2] < -0.9
-                    && sensors.imu.gyro.iter().map(|w| w * w).sum::<f64>() < 1.0;
-                stand_up_upright = if upright {
-                    stand_up_upright + period
-                } else {
-                    Duration::ZERO
-                };
+                posture.observe(&sensors.imu, fall_gravity_z, period);
             }
             let cancelled = !intents.enabled()
                 || power_request.is_some()
                 || shutdown_sit.is_some()
                 || powered_off
                 || safety.protection().is_some();
-            let complete = stand_up_upright >= Duration::from_millis(500);
+            let complete = posture.stable >= Duration::from_millis(500);
             intents.stop();
             intents.set_pose(intents::PoseIntent::default());
             if tick_start >= deadline && !complete && !cancelled {
@@ -2354,7 +2400,10 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     automatic = stand_up_automatic,
                     gravity_z = last_imu.gravity[2],
                     angular_speed = last_imu.gyro.iter().map(|w| w * w).sum::<f64>().sqrt(),
-                    upright_ms = stand_up_upright.as_millis(),
+                    upright_ms = posture.stable.as_millis(),
+                    elapsed_ms = tick_start
+                        .duration_since(deadline - standup_timeout)
+                        .as_millis(),
                     imu_ready = safety.imu_ready(),
                     imu_stale_run = safety.imu_stale().run,
                     imu_read_errors,
@@ -2366,7 +2415,8 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     automatic = stand_up_automatic,
                     remaining_ms = deadline.duration_since(tick_start).as_millis(),
                     gravity_z = last_imu.gravity[2],
-                    upright_ms = stand_up_upright.as_millis(),
+                    upright_ms = posture.stable.as_millis(),
+                    quiet_while_upright_ms = posture.quiet_while_upright.as_millis(),
                     "stand-up recovery progress"
                 );
                 #[cfg(feature = "testlog")]
@@ -2374,7 +2424,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     "progress",
                     stand_up_automatic,
                     Some(deadline),
-                    stand_up_upright,
+                    posture.stable,
                     None,
                     &safety,
                 );
@@ -2406,13 +2456,13 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         phase,
                         stand_up_automatic,
                         Some(deadline),
-                        stand_up_upright,
+                        posture.stable,
                         reason,
                         &safety,
                     );
                 }
                 stand_up_until = None;
-                stand_up_upright = Duration::ZERO;
+                posture = StandupPosture::default();
                 safety.end_standup();
                 if !cancelled {
                     auto_recovery_attempted = false;
@@ -2425,6 +2475,15 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     "stand-up recovery ended"
                 );
                 stand_up_automatic = false;
+            } else if params.safety.fall_protection && posture.arm_next_fall() {
+                // Keep the active StandUp deadline. Only a new, fully debounced
+                // fall may start another attempt. A brief roll through upright
+                // or a robot that stays down never gets extra time.
+                safety.reset_fall_detection();
+                auto_recovery_attempted = false;
+                tracing::info!(
+                    "sustained upright posture during stand-up; watching for a new fall"
+                );
             }
         }
 
@@ -2485,7 +2544,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
             && was_driving
             && intents.enabled()
             && bringup == Bringup::Ready
-            && stand_up_until.is_none()
+            && (stand_up_until.is_none() || posture.next_fall == NextFall::Armed)
             && power_request.is_none()
             && shutdown_sit.is_none()
             && mode_change.is_none()
@@ -2552,7 +2611,11 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     intents.stop();
                     intents.set_pose(intents::PoseIntent::default());
                     stand_up_until = Some(deadline);
-                    stand_up_upright = Duration::ZERO;
+                    let new_fall_during_standup = posture.next_fall == NextFall::Armed;
+                    posture = StandupPosture::default();
+                    if new_fall_during_standup {
+                        posture.next_fall = NextFall::Used;
+                    }
                     stand_up_automatic = true;
                     stand_up_log_at = tick_start;
                     limp_fall = LimpFall::Idle;
@@ -2561,6 +2624,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                     head_ema = [0.0; 4];
                     body_ema = [0.0; 3];
                     tracing::warn!(
+                        new_fall_during_standup,
                         remaining_ms = deadline.saturating_duration_since(tick_start).as_millis(),
                         "automatic stand-up recovery started after fall"
                     );
@@ -2569,7 +2633,7 @@ async fn control_loop<T: RobotIo, U: ImuIo>(
                         "started",
                         true,
                         stand_up_until,
-                        stand_up_upright,
+                        posture.stable,
                         None,
                         &safety,
                     );
@@ -5873,6 +5937,150 @@ mod tests {
             assert!(phases[1..phases.len() - 1].iter().all(|p| *p == "progress"));
             assert!(standup_frames >= 2);
         }
+    }
+
+    #[test]
+    fn standup_brief_upright_passes_and_rocking_cannot_keep_renewing_recovery() {
+        let period = Duration::from_millis(20);
+        let mut posture = StandupPosture::default();
+        let mut imu = ImuData::default();
+        for _ in 0..8 {
+            for _ in 0..20 {
+                posture.observe(&imu, -0.5, period);
+                assert!(!posture.arm_next_fall());
+            }
+            let tilted = ImuData {
+                gravity: [0.0, 0.8, -0.6],
+                ..imu
+            };
+            posture.observe(&tilted, -0.5, period);
+        }
+        assert_eq!(posture.quiet_while_upright, Duration::ZERO);
+
+        for _ in 0..5 {
+            imu.gyro[0] = 1.1;
+            posture.observe(&imu, -0.5, period);
+            imu.gyro[0] = 0.0;
+            for _ in 0..20 {
+                assert!(!posture.arm_next_fall());
+                posture.observe(&imu, -0.5, period);
+            }
+        }
+        assert_eq!(posture.stable, Duration::from_millis(400));
+        assert!(posture.arm_next_fall());
+        assert!(!posture.arm_next_fall());
+        posture.next_fall = NextFall::Used;
+        assert!(!posture.arm_next_fall());
+    }
+
+    #[tokio::test]
+    async fn standup_second_fall_after_upright_with_gyro_spikes_gets_five_seconds() {
+        let Some(model) = std::env::var_os("MICRODUCK_STANDUP_VERIFY_MODEL") else {
+            return;
+        };
+        struct TestImu {
+            pose: Arc<AtomicU8>,
+            tick: u32,
+        }
+        impl ImuIo for TestImu {
+            fn read(&mut self) -> duck_control::io::Result<ImuData> {
+                self.tick += 1;
+                let mut imu = ImuData::default();
+                match self.pose.load(Ordering::Relaxed) {
+                    1 => imu.gravity = [0.0, 1.0, 0.0],
+                    2 if self.tick.is_multiple_of(20) => imu.gyro[0] = 1.1,
+                    _ => {}
+                }
+                Ok(imu)
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+            fn stale(&self) -> duck_control::io::ImuStale {
+                Default::default()
+            }
+        }
+
+        let mut params = Params::default();
+        params.policy.walk = Some(model.clone().into());
+        params.policy.stand = Some(model.into());
+        params.policy.sitstand = Some("none".into());
+        params.policy.ground_pick = Some("none".into());
+        params.policy.kick_left = Some("none".into());
+        params.policy.kick_right = Some("none".into());
+        params.policy.roulade = Some("none".into());
+        params.safety.fall_protection = true;
+        params.safety.fall_angle_deg = Some(60.0);
+        params.safety.fall_hold_s = Some(0.2);
+        params.safety.auto_standup_timeout_s = 5.0;
+        let state = Arc::new(RobotState::new(&params, false, false));
+        let mut frames = state.state_tx.subscribe();
+        let pose = Arc::new(AtomicU8::new(0));
+        let intents = Arc::new(Intents::new());
+        intents.request_stand_up();
+        let period = params.period();
+        let task = tokio::spawn(control_loop(
+            FakeIo::at(DEFAULT_POSITION).frozen(),
+            TestImu {
+                pose: pose.clone(),
+                tick: 0,
+            },
+            state.clone(),
+            intents,
+            params,
+            period,
+            noop_poweroff(),
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            while frames.recv().await.unwrap().policy != "stand" {}
+            pose.store(1, Ordering::Relaxed);
+            let first = loop {
+                let frame = frames.recv().await.unwrap();
+                if frame.policy == "standup" {
+                    assert_eq!(frame.safety.fall.unwrap().recovery_remaining_s, Some(5.0));
+                    break frame.t;
+                }
+            };
+            for _ in 0..25 {
+                assert_eq!(frames.recv().await.unwrap().policy, "standup");
+            }
+            // Upright for 2.4 s, but a gyro spike every 400 ms prevents completion.
+            pose.store(2, Ordering::Relaxed);
+            for _ in 0..120 {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame.policy, "standup");
+                assert!(!frame.safety.fallen);
+                assert!(frame.safety.fall.unwrap().recovery_remaining_s.unwrap() < 5.0);
+            }
+            pose.store(1, Ordering::Relaxed);
+            let second = loop {
+                let frame = frames.recv().await.unwrap();
+                assert_eq!(frame.policy, "standup");
+                if frame.safety.fallen {
+                    break frame;
+                }
+            };
+            let remaining = second.safety.fall.unwrap().recovery_remaining_s;
+            loop {
+                let frame = frames.recv().await.unwrap();
+                if frame.policy == "protection" {
+                    let elapsed = frame.t - second.t;
+                    eprintln!(
+                        "falls {:.3}s apart, remaining {remaining:?}, protection after {elapsed:.3}s",
+                        second.t - first
+                    );
+                    assert_eq!(remaining, Some(5.0));
+                    assert!((4.98..5.15).contains(&elapsed));
+                    assert!(frame.safety.fall.unwrap().recovery_failed);
+                    assert!(state.torque_off.load(Ordering::Relaxed));
+                    break;
+                }
+                assert_eq!(frame.policy, "standup");
+            }
+        }).await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.expect("the second fall must time out independently");
     }
 
     #[tokio::test]
