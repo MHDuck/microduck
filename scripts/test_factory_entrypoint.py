@@ -65,6 +65,7 @@ assert output != repo and output.is_relative_to(repo), 'Fixture builder must sta
 (repo / 'builder-call.json').write_text(json.dumps({
     'args': sys.argv[1:], 'output': str(output),
     'version': os.environ.get('DUCK_RELEASE_VERSION'),
+    'testlog': os.environ.get('DUCK_BUILD_TESTLOG'),
     'notes': os.environ.get('DUCK_CHANGELOG_FILE')}))
 if output.exists():
     shutil.rmtree(output)
@@ -121,6 +122,7 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         call = json.loads(self.builder_log.read_text())
         self.assertEqual(call['args'], ['--package-only', '--unsigned'])
         self.assertEqual(call['version'], '9.8.7')
+        self.assertEqual(call['testlog'], '0')
         self.assertEqual(call['notes'], 'docs/releases/daemon-v9.8.7.md')
         self.assertTrue(Path(call['output']).is_relative_to(self.repo / 'target'))
         self.assertFalse(Path(call['output']).exists(), 'Temporary build must be cleaned up')
@@ -136,6 +138,11 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         with zipfile.ZipFile(self.archive) as archive:
             self.assertEqual(archive.read('MicroDuck-Factory/policies/rollerswalk_v1.0.onnx'), b'fixture ONNX')
             self.assertEqual(archive.read(f'MicroDuck-Factory/{quick_launcher}'), launcher_bytes)
+
+    def test_factory_build_ignores_testlog_from_developer_shell(self):
+        self.env['DUCK_BUILD_TESTLOG'] = '1'
+        self.assert_ok(self.run_entrypoint('--apk', self.apk))
+        self.assertEqual(json.loads(self.builder_log.read_text())['testlog'], '0')
 
     def test_explicit_artifact_bypasses_builder_and_sh_reexecutes_bash(self):
         result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk,

@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import ExitStack, closing, nullcontext, suppress
 import csv
 from datetime import datetime
+import hashlib
 import importlib.util
 import json
 import math
@@ -29,6 +30,13 @@ except ImportError:  # Unit-testable on Windows; the interactive program remains
     termios = None
     tty = None
 
+
+# Cache at startup so replacing the file cannot change a running client's identity.
+KEYBOARD_PATH = Path(__file__).resolve()
+KEYBOARD_SHA = hashlib.sha256(KEYBOARD_PATH.read_bytes()).hexdigest()[:12]
+KEYBOARD_INFO = (
+    f"[键盘] PID={os.getpid()} SHA256={KEYBOARD_SHA} 自动起身计时由 robotd 管理  {KEYBOARD_PATH}"
+)
 
 # Same order as duck_control::model::JOINT_IDS.
 JOINT_IDS = (20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14)
@@ -680,6 +688,7 @@ class RobotdDiagnostics:
         if self.runtime_verbose:
             for message, fault, _ in self.history:
                 print(f"\r\033[K[robotd {'故障' if fault else '状态'}] {message}", flush=True)
+            print(KEYBOARD_INFO, flush=True)
             print(f"[运行] {self.runtime_status()}", flush=True)
 
     def clear(self):
@@ -991,6 +1000,7 @@ def main():
                 log_standup("initial_connection_failed", detail=str(error))
                 diagnostics.report(f"robotd 未连接：{error}")
                 print("robotd 未连接，按 Enter 重启并起身。")
+            print(KEYBOARD_INFO, flush=True)
             print("Enter：重启 robotd，等待 IMU 就绪，调用 StandUp 从地上起身；每次按下都重启。")
             print("W/S 每次增减 vx 0.10 m/s（范围 -0.40～+0.40），松开保持；长按会连续调速。")
             print("A/D 每次增减 vy 0.10 m/s（范围 -0.40～+0.40），松开保持；长按会连续调速。")

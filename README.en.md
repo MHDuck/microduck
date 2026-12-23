@@ -235,7 +235,9 @@ In drive mode, **L** independently toggles runtime logs without starting current
 
 C and L are independent: close C to view runtime logs without the current display, and close both to return to the concise interface. In head/body pose mode, L retains its roll-adjustment function; return to drive mode before using it as a log toggle.
 
-After uploading an updated script, exit and relaunch keycontrol. If the main interface still shows the old combined line containing `IMU新`, `z=...`, or `键盘开`, check that the new script was uploaded and the old Python process has exited. `xh_push.sh` verifies the installed keyboard script against the local file.
+To update keyboard control alone, support Duck and press Esc to exit the old program. If the board already has `duck-voice.py` and a `robotd` that reports recovery time, run `sh xh_push.sh --keyboard-only user@host` from the repository in WSL. It backs up and replaces `scripts/keyboard-control.py` in the active release, verifies SHA-256, and leaves models, configuration and services unchanged.
+
+Relaunch keyboard control. The `[键盘]` line at startup and when pressing **L** shows the script path, process ID and first 12 SHA-256 digits recorded at launch. Compare them with the upload result. Enter restarts `robotd` and requests recovery while the same Python process continues running. The updated keyboard client displays the recovery countdown supplied by `robotd`.
 
 | Keyboard | Gamepad equivalent | Function |
 | --- | --- | --- |

@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -302,7 +303,11 @@ class KeyboardTerminalTests(unittest.TestCase):
     def test_standup_failure_is_saved_without_walk_frames(self):
         self.check_mode_switch_commands(testlog=True, standup_failed=True)
 
-    def check_mode_switch_commands(self, model_unavailable=False, testlog=False, standup_failed=False):
+    def test_second_fall_after_idle_stand_does_not_request_relax(self):
+        self.check_mode_switch_commands(repeat_fall=True)
+
+    def check_mode_switch_commands(self, model_unavailable=False, testlog=False, standup_failed=False,
+                                   repeat_fall=False):
         import pty
 
         commands = []
@@ -329,7 +334,8 @@ class KeyboardTerminalTests(unittest.TestCase):
                     while not stopped.is_set():
                         if subscribed and time.monotonic() >= next_state:
                             reply({"jsonrpc": "2.0", "method": "robot.state", "params": {
-                                "policy": robot["policy"], "safety": {}, "move": {"applied": [0., 0., 0.]},
+                                "policy": robot["policy"], "safety": robot.get("safety", {}),
+                                "move": {"applied": [0., 0., 0.]},
                                 "padding": " " * 16384,
                             }})
                             next_state = time.monotonic() + .02
@@ -347,7 +353,7 @@ class KeyboardTerminalTests(unittest.TestCase):
                         method = request["method"]
                         if method == "robot.move":
                             commands.append((time.monotonic(), request["params"]))
-                        if method in ("robot.do", "robot.stop"):
+                        if method in ("robot.do", "robot.stop", "robot.relax"):
                             motions.append((method, request["params"]))
                         if "id" not in request:
                             continue
@@ -450,6 +456,32 @@ class KeyboardTerminalTests(unittest.TestCase):
                 wait_for(lambda: "起身完成".encode() in output)
                 # The first move frame confirms that the terminal input flush finished.
                 wait_for(lambda: bool(commands))
+                if repeat_fall:
+                    identity = f"PID={process.pid} SHA256={hashlib.sha256(SCRIPT.read_bytes()).hexdigest()[:12]}"
+                    self.assertIn(identity.encode(), output)
+                    output.clear()
+                    os.write(master, b"l")
+                    wait_for(lambda: identity.encode() in output)
+                    self.assertIn(str(SCRIPT.resolve()).encode(), output)
+                    # Old clients retained the first fall's timer across stationary stand.
+                    # Mirror a 2.44 s recovery followed by 4.62 s upright, then fall again.
+                    fallen = {"fallen": True, "fall": {"recovery_active": True, "recovery_remaining_s": 4.98,
+                              "protection_enabled": True, "debounce_ms": 200, "elapsed_ms": 200}}
+                    robot.update(policy="standup", safety=fallen)
+                    wait_for(lambda: "起身剩余 4.98s".encode() in output)
+                    first = time.monotonic()
+                    wait_for(lambda: time.monotonic() - first >= 2.44)
+                    robot.update(policy="stand", safety={})
+                    wait_for(lambda: time.monotonic() - first >= 7.06, timeout=6.)
+                    output.clear()
+                    robot.update(policy="standup", safety=fallen)
+                    wait_for(lambda: "起身剩余 4.98s".encode() in output)
+                    second = time.monotonic()
+                    wait_for(lambda: commands[-1][0] > second + .35 or ("robot.relax", {}) in motions)
+                    self.assertNotIn(("robot.relax", {}), motions)
+                    finish_recording()
+                    self.assertIn(("robot.relax", {}), motions)
+                    return
                 os.write(master, b"q")
                 wait_for(lambda: any(c["vyaw"] > 0 for _, c in commands))
                 first_turn = next(t for t, c in commands if c["vyaw"] > 0)

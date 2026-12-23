@@ -507,6 +507,8 @@ args = sys.argv[1:-1]
 while args and args[0] == '-o':
     args = args[2:]
 for source in args: shutil.copy(source, target)
+if os.environ.get('CORRUPT_KEYBOARD_UPLOAD'):
+    (target / 'keyboard-control.py').write_text('truncated')
 """)
         self.fake("sudo", """
 args = sys.argv[1:]
@@ -880,6 +882,58 @@ for i, arg in enumerate(sys.argv):
         self.assertNotIn("==> verified:", result.stdout)
         self.assertEqual(list((self.remote / ".cache/xh-push").iterdir()), [])
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_keyboard_only_installs_verified_script_without_build_or_restart(self):
+        script, binaries, release, _ = self.push_fixture()
+        shutil.rmtree(binaries)
+        source = ROOT / "scripts/keyboard-control.py"
+        shutil.copyfile(source, self.root / "scripts" / source.name)
+        target = self.write(release / "scripts" / source.name, "old keyboard")
+        self.write(target.with_name("duck-voice.py"), "old voice")
+        self.fake("pgrep", """
+cmd = ['grep', '-Eq', sys.argv[-1]]
+assert subprocess.run(cmd, input=b'/usr/bin/python3 -u /opt/robot/daemon/current/scripts/keyboard-control.py --testlog').returncode == 0
+assert subprocess.run(cmd, input=b'sh -c sudo install keyboard-control.py').returncode == 1
+print(2345)
+""")
+        attrs = {**self.push_initial_attrs, str(target): True}
+        Path(self.env["FILE_ATTRS"]).write_text(json.dumps(attrs))
+        result = self.run_script(script, "--keyboard-only", "radxa@board")
+        self.assertIn("PID=2345", result.stdout)
+        self.assertIn("SHA256=" + hashlib.sha256(b"old keyboard").hexdigest()[:12], result.stdout)
+        self.assertIn("SHA256=" + hashlib.sha256(source.read_bytes()).hexdigest()[:12], result.stdout)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        backup, = release.glob(".xh-keyboard-backup.*")
+        self.assertEqual((backup / source.name).read_text(), "old keyboard")
+        self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
+        self.assertEqual((release / "bin/robotd").read_text(), "old robotd")
+        self.assertEqual((release / "policies/walk.onnx").read_text(), "old model")
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), "old config")
+        self.assertFalse(any(call[0] == "systemctl" for call in self.calls()))
+        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
+                         [["-i", str(target)], ["+i", str(target)]])
+        scp, = [call for call in self.calls() if call[0] == "scp"]
+        sources = [arg for arg in scp[1:-1] if arg != "-o" and "=" not in arg]
+        self.assertEqual(sources, ["scripts/keyboard-control.py"])
+        self.assertEqual(list((self.remote / ".cache/xh-push").iterdir()), [])
+
+    def test_keyboard_only_rejects_incomplete_upload_before_unlock(self):
+        script, _, release, _ = self.push_fixture()
+        target = self.write(release / "scripts/keyboard-control.py", "old keyboard")
+        self.write(target.with_name("duck-voice.py"), "old voice")
+        self.env["CORRUPT_KEYBOARD_UPLOAD"] = "1"
+        result = self.run_script(script, "--keyboard-only", "radxa@board", success=False)
+        self.assertIn("Upload verification failed", result.stderr)
+        self.assertEqual(target.read_text(), "old keyboard")
+        self.assertFalse(any(call[0] in ("chattr", "systemctl") for call in self.calls()))
+
+    def test_keyboard_only_rejects_conflicting_options_before_ssh(self):
+        script, _, _, _ = self.push_fixture()
+        for flag in ("--testlog", "--build", "--servo-web", "--install"):
+            with self.subTest(flag=flag):
+                result = self.run_script(script, flag, "--keyboard-only", "radxa@board", success=False)
+                self.assertIn("--keyboard-only cannot be combined", result.stderr)
+        self.assertFalse(self.calls())
 
     def test_diagnostic_push_preserves_the_setup_of_the_comparison_board(self):
         script, _, release, services = self.push_fixture()

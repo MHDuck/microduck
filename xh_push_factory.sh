@@ -26,7 +26,7 @@ while (($#)); do
                 'dist/MicroDuck-Factory/ and dist/MicroDuck-Factory.zip for Windows deployment.' \
                 '--artifact: reuse an explicitly selected full board package instead of rebuilding.' \
                 '--apk: use an explicitly selected, tested APK instead of rebuilding it.' \
-                'DUCK_BUILD_TESTLOG=1: enable automatic robotd APP and keyboard recording when rebuilding (default off).' \
+                'Factory builds always compile robotd without testlog. --artifact reuses an existing build as-is.' \
                 '--output: choose another factory directory (paths are relative to this repository).' \
                 'An existing factory kit is backed up only after the replacement has been built.' \
                 'No signing key, Gitee token, Git tag/push or robot connection is needed.'
@@ -62,7 +62,9 @@ fi
 [[ -s "$apk" ]] || { echo "APK not found or empty: $apk" >&2; exit 1; }
 if [[ -z "$artifact" ]]; then
     version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-    DUCK_RELEASE_VERSION="$version" \
+    # A developer shell may still have automatic recording enabled.
+    DUCK_BUILD_TESTLOG=0 \
+        DUCK_RELEASE_VERSION="$version" \
         DUCK_CHANGELOG_FILE="${DUCK_CHANGELOG_FILE:-docs/releases/daemon-v${version}.md}" \
         DUCK_PACKAGE_OUT="$work/artifacts" \
         sh scripts/dev-push.sh --package-only --unsigned

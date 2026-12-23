@@ -148,7 +148,9 @@ sh xh_push.sh radxa@192.168.2.90
 
 **上传会覆盖板端 `/etc/robot/robotd.toml`。** 板端调试后的参数应先同步回本地配置。后续更新程序或模型也使用上述命令。
 
-上传前先托住机器人并退出旧 keycontrol；上传后重新运行键盘脚本。重启 robotd 不会让已经运行的 Python 进程加载新版界面。
+**只更新键盘控制**时，先托稳 Duck 并按 Esc 退出旧键盘程序。板上的 `robotd` 已支持起身倒计时、同目录已有 `duck-voice.py` 时，可在 WSL 仓库根目录执行 `sh xh_push.sh --keyboard-only 用户名@板端IP`。它只备份和替换当前版本的 `scripts/keyboard-control.py`，校验 SHA-256，保留板上模型、配置和服务状态。
+
+重新启动板端键盘程序，核对启动时或按 **L** 显示的 `[键盘]` 行。它记录启动时的脚本路径、进程号和 SHA-256 前 12 位，校验码应与上传结果一致。按 Enter 只会重启 `robotd` 并请求起身，已运行的 Python 进程仍使用原来的代码。新版键盘只显示 `robotd` 上报的起身剩余时间。
 
 兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的四个程序、`configd.service`、音频目录配置、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。原有 `robotd.toml` 和 `configd.service` 会分别保留一份 `.xh-backup`。
 
