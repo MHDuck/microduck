@@ -52,7 +52,7 @@ class InstallTests(unittest.TestCase):
         (self.app / '.venv/bin/python').symlink_to(sys.executable)
         self.entry = self.app / 'server.py'
         self.entry.write_bytes(b'old standalone server\n')
-        self.props = {'LoadState': 'loaded', 'ActiveState': 'inactive', 'WorkingDirectory': str(self.app),
+        self.props = {'LoadState': 'loaded', 'ActiveState': 'inactive', 'User': 'radxa', 'WorkingDirectory': str(self.app),
                       'ExecStart': f'{{ argv[]={self.app}/.venv/bin/python {self.entry} --port /dev/ttyUSB0 ; }}'}
         patcher = patch.object(ota, 'property_value', side_effect=lambda key: self.props[key])
         patcher.start(); self.addCleanup(patcher.stop)
@@ -74,8 +74,10 @@ class InstallTests(unittest.TestCase):
         for path in self.app.rglob('*'):
             if path.is_file() and path.name not in ['server.py', '.server-before-ota.py', 'python']:
                 self.assertEqual(path.read_bytes(), b'personal data')
-        # The only subprocess is the existing Python runtime's import probe, never a service action.
-        self.assertTrue(all(call.args[0][0] == str(self.app / '.venv/bin/python') for call in self.probe.call_args_list))
+        commands = [call.args[0] for call in self.probe.call_args_list]
+        self.assertEqual([cmd[0] for cmd in commands[::2]], [str(self.app / '.venv/bin/python')] * 3)
+        access = ['bash', str(ROOT / 'tools/servo-web/name-access.sh'), 'radxa']
+        self.assertEqual(commands[1::2], [[*access, '--print'], access, access])
 
     def test_active_tool_or_missing_dependencies_prevents_migration(self):
         for state in ['active', 'activating', 'deactivating']:

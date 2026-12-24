@@ -44,6 +44,7 @@ class PackageTests(unittest.TestCase):
             with tarfile.open(archive) as bundle:
                 names = bundle.getnames()
             self.assertIn("imu_calibration.py", names)
+            self.assertTrue({"server.py", "index.html", "board_panel.js", "name-access.sh"} <= set(names))
             self.assertIn("cn-mirrors.sh", names)
             self.assertFalse(any(Path(name).name == "offset.json" for name in names))
             result = subprocess.run([sys.executable, str(root / "package.py"), "--ota-includes"],
@@ -75,6 +76,8 @@ class InstallerTests(unittest.TestCase):
             source = source.replace("/etc/", str(root / "etc") + "/")
             script = app / "deploy-board.sh"
             script.write_text(source, encoding="utf-8")
+            access = (WEB / "name-access.sh").read_text().replace("/etc/", str(root / "etc") + "/")
+            (app / "name-access.sh").write_text(access.replace("/usr/sbin/visudo", "visudo"))
             stub = f"#!{sys.executable}\n" + r'''
 import json, os, pathlib, shutil, subprocess, sys
 root = pathlib.Path(os.environ["FIXTURE_ROOT"])
@@ -82,7 +85,9 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with (root / "calls").open("a") as log:
     log.write(json.dumps([name, *args]) + "\n")
-if name == "id":
+if name == "visudo":
+    assert 'system set-name --json -- *' in sys.stdin.read()
+elif name == "id":
     print({"-un": "fixture_user", "-gn": "fixture_group", "-u": "1000"}[args[0]])
 elif name == "python3" and args[:2] == ["-m", "venv"]:
     target = pathlib.Path(args[2]) / "bin/python"
@@ -110,12 +115,12 @@ elif name == "sudo":
     elif args[0] == "tee":
         assert all(pathlib.Path(a).is_relative_to(root) for a in args[1:]), args
         sys.exit(subprocess.run(["/usr/bin/tee", *args[1:]]).returncode)
-    elif args[0] not in ("sh", "apt-get", "udevadm", "visudo", "systemd-analyze", "systemctl"):
+    elif args[0] not in ("sh", "apt-get", "udevadm", "visudo", "systemd-analyze", "systemctl", "cmp"):
         raise AssertionError(args)
 else:
     raise AssertionError((name, args))
 '''
-            for name in ("id", "python3", "sudo", "systemctl", "getent"):
+            for name in ("id", "python3", "sudo", "systemctl", "getent", "visudo"):
                 path = root / "bin" / name
                 path.write_text(stub, encoding="utf-8")
                 path.chmod(0o755)
@@ -129,6 +134,11 @@ else:
                     result = subprocess.run(["bash", str(script), "--install-only"],
                                             env=env, capture_output=True, text=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    rule = root / "etc/sudoers.d/servo-web-name"
+                    self.assertEqual(stat.S_IMODE(rule.stat().st_mode), 0o440)
+                    self.assertEqual(rule.read_text(), "#1000 ALL=(btd:robot) NOPASSWD: "
+                                     "/opt/robot/daemon/current/bin/robotctl system info --json, "
+                                     "/opt/robot/daemon/current/bin/robotctl system set-name --json -- *\n")
                     self.assertTrue(calibration.is_dir())
                     self.assertEqual(stat.S_IMODE(calibration.stat().st_mode), 0o755)
                     if upgrade:

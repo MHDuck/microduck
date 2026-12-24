@@ -130,7 +130,10 @@
       if (state.powerBusy && body.kind !== 'release') return Promise.reject(new Error('正在执行电源操作，控制已暂停'));
       if (servos.locked && !['stop', 'release', 'relax'].includes(body.kind)) return Promise.reject(new Error('请先退出舵机调节，再执行动作'));
       if (!state.foreground && !['stop', 'release'].includes(body.kind)) return Promise.reject(new Error('控制已暂停，请回到前台重新操作'));
-      return (state.mode === 'web' ? webBackend.control(body) : C.coordinatedControl(body, {
+      const readStick = body.kind === 'manual' && !centered()
+        ? () => epoch === sessionEpoch && state.foreground && manual.allowed && !centered() && manual.moving() ? manual.value : null
+        : undefined;
+      return (state.mode === 'web' ? webBackend.control(body, readStick) : C.coordinatedControl(body, {
         rtc,
         envelope: async command => {
           const value = await native('controlEnvelope', { body: command, ...(phoneToken ? { phoneSession: phoneToken.session } : {}) });
@@ -958,14 +961,19 @@
 
   const positions = { move: { x: 0, y: 0 }, turn: { x: 0, y: 0 } };
   const pointerIds = { move: null, turn: null };
+  function manualError(error) {
+    resetPads(); toast(`手动控制已停止：${explain(error)}`, true);
+  }
   const manual = new C.ManualSender(async body => {
     const epoch = sessionEpoch, generation = manual.generation;
     const result = await post('/api/control', body);
-    if (epoch === sessionEpoch && generation === manual.generation) acceptControl(result.control);
+    if (epoch === sessionEpoch && generation === manual.generation) {
+      if (body.kind === 'manual' && !centered())
+        $('manualStatus').textContent = result.skipped ? '响应慢，已跳过本次输入' : '松手归零';
+      acceptControl(result.control);
+    }
     return result;
-  }, error => {
-    resetPads(); toast(`手动控制已停止：${explain(error)}`, true);
-  }, () => {
+  }, manualError, () => {
     if (state.mode === 'web' && webBackend) { webBackend.cancelManual(); return true; }
     return false;
   }, () => state.mode === 'web' && webBackend && !phoneMotion ? webBackend.joystickWindow() : 1);
@@ -1066,6 +1074,8 @@
   }
   setInterval(() => {
     if (phoneMotion && phoneMotion.until && performance.now() >= phoneMotion.until) stopPhoneMotion('本次语音移动已结束，运动已归零。');
+    const issue = webBackend?.joystickIssue();
+    if (issue) { manualError(new Error(issue)); return; }
     manual.tick();
   }, 100);
   function suspendControls() {

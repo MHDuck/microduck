@@ -1,4 +1,4 @@
-# Radxa 板端部署（v0.19.2）
+# Radxa 板端部署（v0.19.3）
 
 工程源代码在当前仓库 `tools/servo-web`；运行包由此目录的 `package.py` 生成。
 不再使用父目录中旧的 `tools/servo-web` 或原先根目录 `dist` 中的部署包。
@@ -20,6 +20,16 @@ sudo systemctl status servo-web --no-pager -l
 网页串口选择默认 `/dev/ttyS4`，不会再提示插入 USB；串口列表会保留服务实际连接的端口。
 已用旧脚本初始化、提示 `Unit servo-web.service not found` 的板子无需重刷或重跑整套初始化，
 按下面的独立部署步骤补装即可。
+
+## 设置蓝牙名称
+
+在可信局域网中打开 8081 调试台，在「板端硬件测试 → 蓝牙名称」输入 1–24 个字符，点击「保存名称」。
+网页显示的是 `configd` 实际保存的名称。几秒后用手机重新扫描，建议用较短的名称，避免广播显示不全。
+「重新读取」会用板端名称替换输入框内容。改名无需重启，升级后保留，不改变主机名和配对 PIN。
+
+安装和更新时通过 `name-access.sh` 为服务用户配置 `/etc/sudoers.d/servo-web-name`，
+只允许以 `btd:robot` 身份调用指定的 `robotctl system info` 和 `system set-name` 命令。
+读取或保存失败时检查 `configd.service` 和上述授权，广播不更新时检查 `btd.service`。
 
 ## 从电脑快速更新（Linux / WSL）
 

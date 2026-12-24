@@ -8,6 +8,44 @@
   });
   const names = {live:'实时', starting:'初始化', stale:'数据停滞', error:'失败', ok:'完成', busy:'进行中', idle:'未测试'};
   let enabled = false, busy = false, sending = false;
+  let nameBusy = false, storedName = null;
+  const nameInput = el('bluetoothName');
+  function setNameButtons() {
+    const unavailable = !enabled || nameBusy;
+    el('bluetoothRead').disabled = unavailable;
+    nameInput.disabled = unavailable || storedName === null;
+    el('bluetoothSave').disabled = nameInput.disabled || nameInput.value.trim() === storedName;
+  }
+  async function updateName(save) {
+    if (!enabled || nameBusy || (save && el('bluetoothSave').disabled)) return;
+    const result = el('bluetoothResult');
+    const options = {cache:'no-store', signal:AbortSignal.timeout(8000)};
+    nameBusy = true;
+    setNameButtons();
+    result.textContent = save ? '正在保存…' : '正在读取…';
+    try {
+      if (save) {
+        const name = nameInput.value.trim();
+        if (!name || [...name].length > 24) throw new Error('请输入 1–24 个字符');
+        options.method = 'POST';
+        options.headers = {'Content-Type':'application/json'};
+        options.body = JSON.stringify({name});
+      }
+      const response = await fetch('/api/board/bluetooth-name', options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (typeof data.name !== 'string' || !data.name.trim()) throw new Error('未返回蓝牙名称');
+      storedName = nameInput.value = data.name;
+      result.style.color = 'var(--acc)';
+      result.textContent = save ? `已保存「${storedName}」，请稍等几秒后用手机重新扫描。` : `当前名称 · ${storedName}`;
+    } catch (error) {
+      result.style.color = 'var(--bad)';
+      result.textContent = (save ? '保存失败：' : '读取失败：') + error.message;
+    } finally { nameBusy = false; setNameButtons(); }
+  }
+  nameInput.addEventListener('input', setNameButtons);
+  el('bluetoothRead').addEventListener('click', () => updateName(false));
+  el('bluetoothSave').addEventListener('click', () => updateName(true));
   let calibrationLoaded = false, calibrationSupported = false, calibrationLive = false, accelerationLive = false;
   let calibrationBusy = null;
   let chipCalibration = null, chipSaved = false;
@@ -93,7 +131,10 @@
     if (url && el(id).getAttribute('src') !== url) el(id).setAttribute('src', url);
   }
   function render(data) {
+    const connected = !enabled && data.enabled === true;
     enabled = data.enabled === true;
+    if (connected && storedName === null) updateName(false);
+    setNameButtons();
     el('boardPanel').hidden = !enabled;
     if (!enabled) { updateCalibrationLive(null); return; }
     el('boardConnection').textContent = '已连接';
@@ -138,7 +179,7 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       render(await response.json());
     } catch (error) {
-      enabled = false; setButtons();
+      enabled = false; setButtons(); setNameButtons();
       updateCalibrationLive(null);
       el('boardConnection').textContent = '连接中断：' + error.message;
       el('boardConnection').style.color = 'var(--bad)';

@@ -27,6 +27,7 @@ ROBOTD = 'robotd.service'
 CLIENTS = ('mediad.service', 'padd.service', 'vision-follow.service')
 SERVO_WEB = 'servo-web.service'
 SERVO_WEB_PATH = Path('tools/servo-web')
+SERVO_NAME_RULE = Path('/etc/sudoers.d/servo-web-name')
 SERVO_WEB_LOCAL_DATA = {'directions.json', 'poses', 'calib', 'logs', 'data'}
 PAYLOAD_DIRS = ('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow',
                 'tools', 'scripts', 'systemd', 'docs')
@@ -202,6 +203,17 @@ def servo_targets(upload):
         raise RuntimeError('servo-web has a custom ExecStart; cannot determine its file destinations')
     directory = directory.resolve()
     targets = {}
+    access = source_dir / 'name-access.sh'
+    if access.is_file():
+        user = systemctl('show', SERVO_WEB, '-p', 'User', '--value')
+        rule = subprocess.run(['bash', str(access), user, '--print'], check=True, stdout=subprocess.PIPE,
+                              timeout=10).stdout
+        if not rule.strip():
+            raise RuntimeError('Missing servo-web Bluetooth name permission rule')
+        # Keep the generated rule outside the payload and include it in backup and rollback.
+        with tempfile.NamedTemporaryFile(dir=upload, delete=False) as staged:
+            staged.write(rule)
+        targets[SERVO_NAME_RULE] = (Path(staged.name), 0o440)
     for source in source_dir.rglob('*'):
         if not source.is_file() or any(part in ('.venv', '__pycache__') for part in source.relative_to(source_dir).parts):
             continue

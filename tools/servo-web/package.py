@@ -7,7 +7,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parent
 files = ["server.py", "feetech.py", "imu_bridge.py", "imu_bus.py", "imu_attitude.js",
          "board_sensors.py", "board_media.py", "board_panel.js", "imu_calibration.py", "index.html",
-         "requirements.txt", "requirements-board.txt", "deploy-board.sh", "README.md",
+         "requirements.txt", "requirements-board.txt", "deploy-board.sh", "name-access.sh", "README.md",
          "DEPLOY.md", "NOTICE-board.md"]
 def runtime_files(source=root):
     names = list(files)

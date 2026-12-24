@@ -68,6 +68,8 @@
   #boardPanel h3 { font-size:13px; margin:14px 0 6px; }
   #boardPanel audio, #cameraPreview { max-width:100%; }
   #boardPanel a { color:var(--acc); }
+  #bluetoothName { flex:1 1 12em; min-width:0; }
+  #bluetoothResult { overflow-wrap:anywhere; }
   #tofGrid { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:3px; max-width:480px; margin:8px 0; }
   #tofGrid span { text-align:center; padding:6px 0; border-radius:3px; background:#243029; font-size:12px; }
   button:disabled { opacity:.5; cursor:default; }
@@ -158,6 +160,14 @@
     </section>
     <section id="boardPanel" hidden>
       <h2>板端硬件测试 <span id="boardConnection" class="badge" aria-live="polite">连接中</span></h2>
+      <h3><label for="bluetoothName">蓝牙名称</label></h3>
+      <div class="row">
+        <input type="text" id="bluetoothName" placeholder="例如 小鸭-001" autocomplete="off" disabled>
+        <button id="bluetoothSave" class="ok" disabled>保存名称</button>
+        <button id="bluetoothRead" disabled>重新读取</button>
+      </div>
+      <p class="muted">最多 24 个字符。建议用短名称，方便手机完整显示。</p>
+      <p id="bluetoothResult" class="muted" role="status"></p>
       <h3>BNO085 · I²C3 / 0x4B <span id="bnoStatus" class="badge"></span></h3>
       <p id="bnoMessage" class="muted"></p>
       <p class="muted">姿态见上方面板，3D 躯干实时跟随。首次姿态自动显示归零；偏航为相对角度。</p>
@@ -340,7 +350,7 @@
 
 <script>
 // 跟 server.py 的 VERSION 一起改。连上后比对，不一致说明浏览器拿的是旧页面
-const PAGE_VERSION = "0.19.2";
+const PAGE_VERSION = "0.19.3";
 const $ = id => document.getElementById(id);
 const v = id => Number($(id).value);
 let ws, names = {}, present = [], ids = [], lastDump = null, sendTimer = {}, lastSent = {};

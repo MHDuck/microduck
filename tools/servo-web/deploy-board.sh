@@ -51,6 +51,7 @@ trap 'rm -f "$sudoers_tmp"' EXIT
 printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl stop mediad.service, /usr/bin/systemctl start mediad.service\n' "$board_user" > "$sudoers_tmp"
 sudo visudo -cf "$sudoers_tmp"
 sudo install -o root -g root -m 0440 "$sudoers_tmp" /etc/sudoers.d/servo-web-mediad
+( . "$app_dir/name-access.sh" "$board_user" )
 
 if systemctl is-active --quiet servo-web.service; then
     sudo systemctl stop servo-web.service

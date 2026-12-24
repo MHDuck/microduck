@@ -70,7 +70,7 @@ if [ "$install" = 0 ]; then
 fi
 active=0
 if systemctl is-active --quiet servo-web.service; then active=1; fi
-if [ "$active" = 1 ] || [ "$install" = 1 ]; then sudo -v; fi
+sudo -v
 if [ "$active" = 1 ]; then sudo systemctl stop servo-web.service; fi
 mkdir -p "$app"
 tar -xzf servo-web-board.tar.gz -C "$app"
@@ -81,6 +81,8 @@ if [ "$install" = 1 ]; then
     else
         bash "$app/deploy-board.sh" /dev/ttyS4 --install-only
     fi
+else
+    ( . "$app/name-access.sh" "$(systemctl show servo-web.service -p User --value)" )
 fi
 if [ "$active" = 1 ]; then
     sudo systemctl restart servo-web.service

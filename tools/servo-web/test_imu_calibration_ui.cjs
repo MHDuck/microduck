@@ -40,6 +40,9 @@ async function page(calibration=status()) {
         if (state.boardError) throw state.boardError;
         return response(state.board);
       }
+      if (url === '/api/board/bluetooth-name') {
+        return options.method === 'POST' ? state.post() : response({name:'duck-1234'});
+      }
       assert.equal(url, '/api/imu/calibration');
       return options.method === 'POST' ? state.post() : response(calibration);
     },
@@ -49,6 +52,48 @@ async function page(calibration=status()) {
     posts:() => requests.filter(request => request.options.method === 'POST'),
     poll:async () => { assert.ok(timers.length); await timers.shift()(); await flush(); }};
 }
+
+test('rename keeps edits across polls, saves once, and displays the name returned by configd', async () => {
+  const ui = await page();
+  const input = ui.get('bluetoothName');
+  assert.equal(input.value, 'duck-1234');
+  assert.equal(ui.get('bluetoothSave').disabled, true);
+  input.value = '  小鸭-001  ';
+  input.listeners.input();
+  await ui.poll();
+  assert.equal(input.value, '  小鸭-001  ');
+  let finish;
+  ui.state.post = () => new Promise(resolve => { finish = resolve; });
+  const pending = ui.click('bluetoothSave');
+  assert.equal(input.disabled, true);
+  await ui.click('bluetoothSave');
+  assert.equal(ui.posts().length, 1);
+  assert.equal(ui.posts()[0].url, '/api/board/bluetooth-name');
+  assert.deepEqual(JSON.parse(ui.posts()[0].options.body), {name:'小鸭-001'});
+  finish(response({name:'实际名称'}));
+  await pending;
+  assert.equal(input.value, '实际名称');
+  assert.match(ui.get('bluetoothResult').textContent, /重新扫描/);
+  assert.equal(ui.get('bluetoothSave').disabled, true);
+});
+
+test('rename rejects invalid names and preserves the draft on service errors', async () => {
+  const ui = await page(), input = ui.get('bluetoothName');
+  for (const name of [' ', '鸭'.repeat(25)]) {
+    input.value = name;
+    input.listeners.input();
+    await ui.click('bluetoothSave');
+    assert.equal(ui.posts().length, 0);
+  }
+  input.value = '保留草稿';
+  input.listeners.input();
+  ui.state.post = async () => response({error:'configd 不可用'}, 503);
+  await ui.click('bluetoothSave');
+  assert.equal(input.value, '保留草稿');
+  assert.match(ui.get('bluetoothResult').textContent, /configd 不可用/);
+  await ui.click('bluetoothRead');
+  assert.equal(input.value, 'duck-1234');
+});
 
 test('GET displays previously saved pitch and roll and enables recording for fresh hardware', async () => {
   const ui = await page();

@@ -38,6 +38,11 @@ Update-MicroDuck.cmd 是方便双击的入口。APK 如存在，需要在手机�
 - systemd/*.service、*.timer：同时更新 /etc/systemd/system/。
 - systemd/sysusers.d/*.conf：同时更新 /usr/lib/sysusers.d/。
 - 已安装 servo-web 时，其保留的代码文件也更新到服务实际工作目录；用户数据不清理。
+- 调试台改名需要保留 tools/servo-web/name-access.sh。完整和精简更新都会为已安装的调试台配置读写蓝牙名称的权限。
+
+设置蓝牙名称
+托稳鸭子，按原流程启动调试台。打开 http://主板IP:8081，在「板端硬件测试 → 蓝牙名称」输入每台鸭子的名称，
+点击「保存名称」，几秒后用手机重新扫描核对。最多 24 个字符，建议用短名称。更新包不会统一改写每台鸭子的名称。
 
 日志：Windows logs/update-日期时间.log 保存本地操作记录；SSH 输出实时显示。
 主板 /var/backups/microduck-direct-*/update.log 保存详细安装日志，旁边保留被替换文件的备份。

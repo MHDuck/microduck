@@ -9,6 +9,7 @@
   const TIMED_SKILLS = ['handstand', 'hop_stable'];
   const UPRIGHT_POLICIES = ['stand', 'walk'];
   const NEUTRAL_MOVE = { vx: 0, vy: 0, vyaw: 0 };
+  const PREFLIGHT_MS = 250, JOYSTICK_GAP_MS = 500;
   const TAGS = ['alarm', 'greet', 'inquire', 'peck', 'chirp', 'coo', 'laugh', 'wheee'];
   const HEAD = ['neck_pitch', 'head_pitch', 'head_yaw', 'head_roll'];
   const UNSUPPORTED = {
@@ -26,6 +27,9 @@
   function finite(value, lo, hi, name) {
     requireValue(typeof value === 'number' && Number.isFinite(value) && value >= lo && value <= hi, `${name}超出有效范围`);
     return value;
+  }
+  function manualVelocity({ vx = 0, vy = 0, vyaw = 0 }) {
+    return [finite(vx, -.4, .4, '前后速度'), finite(vy, -.3, .3, '横向速度'), finite(vyaw, -1.5, 1.5, '转向速度')];
   }
   function documentHidden() { return typeof document !== 'undefined' && document.hidden; }
   function modelPath(value) {
@@ -51,6 +55,7 @@
       this.controlState = { manual_active: false, stop_latched: false, velocity: [0, 0, 0], maintenance: false };
       this.manualUntil = 0;
       this.motionEpoch = 0;
+      this.joystick = null;
       this.moveSequence = 0;
       this.lastMoveAck = 0;
       this.timedSkill = null;
@@ -233,9 +238,21 @@
     }
 
     joystickWindow() {
-      if (!this.directJoystick || this.rtc.dc?.ordered !== true) return 1;
-      // At 10 Hz allow up to four unacknowledged samples. Never queue behind unsent data.
-      return this.rtc.dc.bufferedAmount > 0 ? 0 : 4;
+      if (this.joystick?.checking || this.rtc.dc?.bufferedAmount > 0) return 0;
+      if (this.rtc.dc?.ordered !== true) return 1;
+      // Only overlap acknowledgements. At most one speech check may be pending.
+      return this.directJoystick ? 4 : 3;
+    }
+
+    joystickIssue() {
+      const stick = this.joystick;
+      if (!stick) return '';
+      const now = performance.now();
+      if (now - stick.lastSent >= JOYSTICK_GAP_MS)
+        return '控制通道延迟过高，已请求归零。请松手检查连接后再推。';
+      if (stick.lastAck != null && now - stick.lastAck >= JOYSTICK_GAP_MS)
+        return '未收到运动确认，已请求归零。请松手检查连接后再推。';
+      return '';
     }
 
     async initialize() {
@@ -567,7 +584,7 @@
       }
     }
 
-    async control(body) {
+    async control(body, readStick) {
       requireValue(body && typeof body === 'object', '控制请求无效');
       requireValue(!this.powerPending, '电源操作已提交，控制已暂停');
       const kind = body.kind;
@@ -579,25 +596,52 @@
       }
       requireValue(!this.standUpActive || ['stop', 'relax', 'release'].includes(kind), '起身请求正在处理，请稍后操作');
       if (kind === 'mode') requireValue(['walk', 'roller'].includes(body.mode), '运动模式无效');
-      // Direct samples can overlap. Stop and release invalidate the entire gesture.
+      // Touch input is re-sampled after the check. Voice and one-shot commands
+      // have no live pointer and must never refresh an expired intent.
       const direct = kind === 'manual' && this.directJoystick;
-      if (!direct && ['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
+      const live = kind === 'manual' && typeof readStick === 'function';
+      if (!direct && !live && ['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
       const epoch = this.motionEpoch;
       if (kind === 'manual') {
-        const queuedAt = Date.now(), voiceVersion = this.voiceVersion;
-        const velocity = [finite(body.vx === undefined ? 0 : body.vx, -.4, .4, '前后速度'),
-          finite(body.vy === undefined ? 0 : body.vy, -.3, .3, '横向速度'), finite(body.vyaw === undefined ? 0 : body.vyaw, -1.5, 1.5, '转向速度')];
+        const queuedAt = performance.now(), voiceVersion = this.voiceVersion;
+        let velocity = manualVelocity(body);
+        const stick = live ? (this.joystick ??= { lastSent: queuedAt, lastAck: null, checking: false }) : null;
         if (velocity.some(value => value !== 0)) {
           requireValue(!this.voiceChanging, '语音开关正在切换，请稍后手动操作');
           if (!direct) {
-            this.setVoice(await this.feature('speech'), voiceVersion);
-            requireValue(epoch === this.motionEpoch && Date.now() - queuedAt <= 250, '摇杆指令已取消或过期，请重新操作');
+            if (stick?.checking) return { ok: true, skipped: true };
+            if (stick) stick.checking = true;
+            try {
+              const speech = await this.feature('speech');
+              requireValue(epoch === this.motionEpoch && voiceVersion === this.voiceVersion, '摇杆指令已取消或过期，请重新操作');
+              this.setVoice(speech, voiceVersion);
+            } finally { if (stick) stick.checking = false; }
+            if (this.voice.enabled) unsupported(UNSUPPORTED.voiceManual);
+            if (performance.now() - queuedAt > PREFLIGHT_MS) {
+              if (stick && !this.joystickIssue()) return { ok: true, skipped: true };
+              throw new Error(this.joystickIssue() || '摇杆指令已取消或过期，请重新操作');
+            }
           }
-          if (this.voice.enabled) unsupported(UNSUPPORTED.voiceManual);
+          if (stick) {
+            const issue = this.joystickIssue();
+            if (issue) throw new Error(issue);
+            const current = readStick();
+            if (!current || documentHidden() || this.rtc.dc?.bufferedAmount > 0) return { ok: true, skipped: true };
+            velocity = manualVelocity(current);
+          }
         }
         const sentAt = Date.now(), sequence = ++this.moveSequence;
+        if (stick) {
+          stick.lastSent = performance.now();
+          stick.lastAck ??= stick.lastSent;
+        }
         await this.call('robot.move', { vx: velocity[0], vy: velocity[1], vyaw: velocity[2] });
         if (epoch === this.motionEpoch && sequence > this.lastMoveAck) {
+          if (stick) {
+            const issue = this.joystickIssue();
+            if (issue) throw new Error(issue);
+            stick.lastAck = performance.now();
+          }
           this.lastMoveAck = sequence;
           this.manualUntil = velocity.some(value => value !== 0) ? sentAt + 500 : 0;
           this.controlState.velocity = velocity;
@@ -656,7 +700,7 @@
       return { ok: true, control: { ...this.controlState, manual_active: this.manualUntil > Date.now(), stop_latched: false }, capabilities: { ...this.capabilities } };
     }
 
-    cancelManual() { this.motionEpoch++; this.manualUntil = 0; this.controlState.velocity = [0, 0, 0]; }
+    cancelManual() { this.motionEpoch++; this.joystick = null; this.manualUntil = 0; this.controlState.velocity = [0, 0, 0]; }
     cancelMouth() { this.mouthVersion++; }
     cancelPendingAudio() { this.audioVersion++; }
     cancelStandUp() { this.standUpVersion++; this.standUpActive = false; }

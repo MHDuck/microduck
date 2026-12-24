@@ -61,7 +61,12 @@ def replace_file(path, data, metadata):
 
 def install(release, check_only=False):
     directory = check_install(release)
-    if directory is None or check_only:
+    if directory is None:
+        return
+    access = release / 'tools/servo-web/name-access.sh'
+    subprocess.run(['bash', str(access), property_value('User'), *(['--print'] if check_only else [])],
+                   check=True, stdout=subprocess.DEVNULL, timeout=10)
+    if check_only:
         return
     entry = directory / 'server.py'
     original = entry.read_bytes()

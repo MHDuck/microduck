@@ -17,6 +17,7 @@ import math
 from pathlib import Path
 import os
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -37,7 +38,7 @@ DATA = os.path.abspath(os.environ.get("SERVO_WEB_DATA_DIR", HERE))
 
 # 调试台版本。改了前端或后端就加一：index.html 里的 PAGE_VERSION 要跟这里一样，
 # 页面连上后会比对，不一样就提示"页面是旧的，Ctrl+F5"。改动记在 README 的「版本」一节。
-VERSION = "0.19.2"
+VERSION = "0.19.3"
 DEFAULT_IDS = "20-24,30-34,10-14"
 JOINT_NAMES = {
     20: "left_hip_yaw", 21: "left_hip_roll", 22: "left_hip_pitch", 23: "left_knee", 24: "left_ankle",
@@ -416,6 +417,51 @@ async def board_status(request):
                          "sensors": sensors,
                          "media": BOARD_MEDIA.get_status() if enabled else {}},
                         headers={"Cache-Control": "no-store"})
+
+
+def bluetooth_name(name):
+    # configd only accepts changes from authorised peers. Use the same identity
+    # and primary group for these two robotctl calls as the installed sudo rule.
+    command = ["sudo", "-n", "-u", "btd", "-g", "robot",
+               "/opt/robot/daemon/current/bin/robotctl", "system"]
+    command += ["info", "--json"] if name is None else ["set-name", "--json", "--", name]
+    result = subprocess.run(command, capture_output=True, timeout=5, check=True)
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str) or not data["name"].strip():
+        raise ValueError("robotctl 未返回蓝牙名称")
+    return data["name"]
+
+
+async def bluetooth_name_api(request):
+    headers = {"Cache-Control": "no-store"}
+    if BOARD_MEDIA is None:
+        return JSONResponse({"error": "服务未启用 --board-hardware"}, status_code=503)
+    name = None
+    if request.method == "POST":
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return JSONResponse({"error": "需要 JSON 请求"}, status_code=415)
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"error": "仅接受同源网页操作"}, status_code=403)
+        try:
+            body = await request.json()
+            name = body.get("name") if isinstance(body, dict) else None
+            if not isinstance(name, str) or not name.strip() or len(name.strip()) > 24:
+                raise ValueError("蓝牙名称需为 1–24 个字符")
+            if any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff for c in name):
+                raise ValueError("蓝牙名称含有无效字符")
+            name = name.strip()
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+    try:
+        stored = await asyncio.to_thread(bluetooth_name, name)
+    except subprocess.TimeoutExpired:
+        return JSONResponse({"error": "操作超时，请重新读取蓝牙名称确认"}, status_code=504, headers=headers)
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        logging.warning("robotctl system failed: %s", getattr(exc, "stderr", None) or exc)
+        return JSONResponse({"error": "无法访问蓝牙名称，请检查 configd 服务及调试台改名权限"},
+                            status_code=503, headers=headers)
+    return JSONResponse({"name": stored}, headers=headers)
 
 
 async def board_action(request):
@@ -1809,6 +1855,7 @@ app = Starlette(routes=[
     Route("/board_panel.js", board_script),
     Mount("/vendor", app=StaticFiles(directory=os.path.join(HERE, "vendor"))),
     Route("/api/board", board_status),
+    Route("/api/board/bluetooth-name", bluetooth_name_api, methods=["GET", "POST"]),
     Route("/api/board/action", board_action, methods=["POST"]),
     Route("/api/imu/calibration", imu_calibration_api, methods=["GET", "POST"]),
     Route("/api/board/media/{name}", board_media_file),

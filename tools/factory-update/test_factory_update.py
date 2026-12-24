@@ -98,6 +98,8 @@ class FactoryTests(unittest.TestCase):
             return 'loaded' if self.installed_web.is_dir() else 'not-found'
         if 'WorkingDirectory' in args:
             return str(self.installed_web)
+        if 'User' in args:
+            return 'radxa'
         if 'ExecStart' in args:
             if args[1] == installer.SERVO_WEB:
                 return f'path=/usr/bin/python3 ; argv[]=/usr/bin/python3 {self.installed_web}/server.py ;'
@@ -264,6 +266,25 @@ class FactoryTests(unittest.TestCase):
                                  ('start', '--job-mode=ignore-requirements', installer.SERVO_WEB)])
         self.assertLess(self.events.index(('systemctl', 'stop', installer.SERVO_WEB)),
                         self.events.index(('copy', self.installed_web / 'server.py')))
+
+    def test_name_permission_is_installed_with_web_and_protection_restored(self):
+        target = self.root / 'etc/sudoers.d/servo-web-name'
+        self.start_patch(patch.object(installer, 'SERVO_NAME_RULE', target))
+        self.write(self.installed_web / 'server.py', 'old server')
+        self.write(target, 'previous rule')
+        self.locks.add(target)
+        for quick in (True, False):
+            upload = self.quick_upload() if quick else self.upload
+            helper = upload / 'tools/servo-web/name-access.sh'
+            self.write(helper, 'fixture')
+            rule = f'#1000 ALL=(btd:robot) NOPASSWD: /fixture-{quick}\n'.encode()
+            installer.subprocess.run.return_value.stdout = rule
+            installer.apply(upload, {}, quick=quick)
+            self.assertEqual(target.read_bytes(), rule)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o440)
+            self.assertIn(target, self.locks)
+            self.assertIn(['bash', str(helper), 'radxa', '--print'],
+                          [call.args[0] for call in installer.subprocess.run.call_args_list])
 
     def test_quick_web_without_service_only_updates_release_copy(self):
         quick = self.quick_upload()
