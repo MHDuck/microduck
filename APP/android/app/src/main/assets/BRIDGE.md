@@ -14,7 +14,9 @@
 | setIdentity | host,serial | 校验host仍为当前连接，将网页system.info序列号用于按鸭保存设置 |
 | request | method,path,body?,modelLibrary?,modelPin? | 扩展服务请求使用8081与Bearer；只读诊断、网页音频库及模型库使用8080，其余网页控制使用WebRTC JSON-RPC |
 | controlEnvelope | body | 校验前台并分配共享单调序号，返回 `{token,command:{...body,seq}}`，供一次 `app.control` RPC 使用 |
-| bleRpc | method,params | JSON-RPC 结果对象；UI 使用 `system.setName`、`net.connect`、`net.status` |
+| bleRpc | method,params,useSaved? | `net.connect` 成功后返回 outcome 和最新 ssids，本机保存失败时返回 profileWarning。快捷切换带 useSaved=true 和 params.ssid，原生层查找密码。其他方法返回 JSON-RPC 结果对象 |
+| wifiProfiles | 无 | 返回本机最近成功配网的 `{ssids:[...]}`，最近使用的排在前面，最多 5 条 |
+| forgetWifiProfile | ssid | 仅删除本机对应记录，返回更新后的 `{ssids:[...]}`，不向鸭子发送指令 |
 | wifiInfo | requestPermission? | 默认不弹权限，返回 `{ssid,ip4,connected,transport,reason?}`；仅用户显式请求时授权读取SSID，未知名称为空 |
 | openWifiSettings | 无 | 打开 Android Wi-Fi 设置 |
 | pickUpload | kind:model/audio,slot?,training?,modelPin? | 原生文件选择、音频转换、上传，成功后 UI 刷新库；取消可以返回错误 `已取消选择` |
@@ -32,7 +34,7 @@ BLE后优先呈现鸭子网络，手机网络独立读取。SSID不同或鸭子�
 
 初始化及意外断线后，UI 沿用上次 IP/模式自动重连：首次等待 2 秒，每次失败结束后再等 2 秒，最多 10 次，后台暂停。点击连接入口、扫描或主动断开即取消，包括忽略在途旧响应。自动重连不扫描 BLE、不重发控制或重启指令；扩展服务自定义 PIN 仅在内存中复用。
 
-UI不持久化PIN、Wi-Fi密码和HTTP token。默认模式读取网页给出的WS端口，等待WebRTC控制通道打开并成功读取状态后才显示已连接；网页模式通过 WebRTC 控制，并在8080管理文件。扩展服务模式才使用`app.control`和HTTP备用，二者共用令牌和仲裁器，失败不重放旧运动。
+UI 不持久化 PIN、Wi-Fi 密码和 HTTP token。原生层使用 Android Keystore 密钥加密保存最近 5 组 Wi-Fi 信息，已存密码不回传 WebView。默认模式读取网页给出的WS端口，等待WebRTC控制通道打开并成功读取状态后才显示已连接；网页模式通过 WebRTC 控制，并在8080管理文件。扩展服务模式才使用`app.control`和HTTP备用，二者共用令牌和仲裁器，失败不重放旧运动。
 
 初始化按钮通过已有 WebRTC control DataChannel 发送 `system.restartRobot`、空参数 `{}`，由 mediad 转发给 configd。该请求要求前台与控制通道已连接，不依赖 IMU/robotd 健康检查。收到回复或超时后再关闭旧控制会话，不会自动重发或回退到 HTTP、`robot.init`。返回 `accepted:true` 仅表示重启请求已提交，APP随后需手动重新连接。
 

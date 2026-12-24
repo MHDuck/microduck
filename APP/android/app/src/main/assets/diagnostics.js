@@ -47,10 +47,21 @@
     }
     start(host) {
       if (host !== this.host) { this.data = null; this.updatedAt = null; }
+      this.media = null;
       this.host = host; this.active = true; this.generation++;
       this.error = ''; this.unsupported = false; this.paint();
     }
     stop() { this.active = false; this.generation++; this.paint(); }
+    // The ESP32 health reply already contains the robot fault list. The
+    // board's fixed media description comes from this session's HTTP probe.
+    observeHealth(health) {
+      if (!this.active || !this.media || this.pending || !Array.isArray(health?.diagnostics)) return;
+      const diagnostics = [...health.diagnostics];
+      if (health.healthy === false && health.reason)
+        diagnostics.push({ code: 'robot_health_unhealthy', device: '控制服务', severity: 'warning', message: health.reason });
+      this.data = normalize({ robot: { available: true, diagnostics_supported: true, diagnostics }, media: this.media }, this.data);
+      this.updatedAt = this.now(); this.error = ''; this.unsupported = false; this.paint();
+    }
     async poll() {
       if (!this.active || this.pending) return;
       const generation = this.generation;
@@ -62,6 +73,7 @@
             this.unsupported = true; this.error = payload.error || '当前鸭子软件不支持硬件诊断，请更新鸭子软件。';
           } else {
             this.data = normalize(payload, this.data); this.updatedAt = this.now(); this.error = ''; this.unsupported = false;
+            this.media = payload.media;
           }
         } catch (error) {
           if (generation === this.generation) this.error = error && error.message || '硬件诊断读取失败';

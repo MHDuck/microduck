@@ -136,6 +136,9 @@
       this.releasing = true;
       const preceding = immediate ? Promise.resolve() : this.pending || Promise.resolve();
       preceding.catch(() => {}).then(() => this.send({ kind: 'release' }))
+        // No new sample can start while releasing. Once zero is confirmed,
+        // missing replies from the previous gesture must not fill the next window.
+        .then(() => { if (immediate) this.inFlight.clear(); })
         .catch(error => { if (generation === this.generation && this.onError) this.onError(error); })
         .finally(() => { this.releasing = false; });
     }

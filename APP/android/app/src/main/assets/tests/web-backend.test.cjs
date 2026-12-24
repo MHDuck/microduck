@@ -95,7 +95,7 @@ test('manual/release/stop/head/mouth/actions use the existing semantic RPCs', as
   await backend.control({ kind: 'mouth', open: .5 });
   await backend.control({ kind: 'action', action: 'kick_left' });
   assert.deepEqual(rtc.calls, [
-    ['robot.speech', {}], ['robot.move', { vx: .2, vy: 0, vyaw: 0 }], ['robot.move', { vx: 0, vy: 0, vyaw: 0 }],
+    ['robot.move', { vx: .2, vy: 0, vyaw: 0 }], ['robot.move', { vx: 0, vy: 0, vyaw: 0 }],
     ['robot.stop', {}], ['robot.head', { neck_pitch: 0, head_pitch: 0, head_yaw: .3, head_roll: 0 }],
     ['robot.mouth', { open: .5 }], ['robot.do', { skill: 'kick_left' }]
   ]);
@@ -386,10 +386,10 @@ test('voice enabled refuses nonzero manual without secretly disabling voice; sto
   await backend.initialize();
   await backend.request('POST', '/api/voice', { enabled: true }); rtc.calls = [];
   await assert.rejects(backend.control({ kind: 'manual', vx: .1 }), /不支持语音与摇杆同时仲裁/);
-  assert.deepEqual(rtc.calls, [['robot.speech', {}]]);
+  assert.deepEqual(rtc.calls, []);
   assert.equal(rtc.speech.enabled, true);
   await backend.control({ kind: 'release' }); await backend.control({ kind: 'stop' });
-  assert.deepEqual(rtc.calls.slice(1), [['robot.move', { vx: 0, vy: 0, vyaw: 0 }], ['robot.stop', {}]]);
+  assert.deepEqual(rtc.calls, [['robot.move', { vx: 0, vy: 0, vyaw: 0 }], ['robot.stop', {}]]);
 });
 
 test('unsupported model/audio/detection management never pretends success or sends RPC', async () => {
@@ -564,7 +564,7 @@ test('a delayed speech query cannot emit a stale nonzero move after stop, releas
     const rtc = new FakeRTC(); const backend = new DuckWebBackend(rtc);
     const original = rtc.rpc.bind(rtc); let answerSpeech;
     rtc.rpc = (method, params) => method === 'robot.speech' ? new Promise(resolve => { answerSpeech = resolve; }) : original(method, params);
-    const moving = backend.control({ kind: 'manual', vx: .2 });
+    const moving = backend.control({ kind: 'manual', vx: .2 }, { fromPhoneVoice: true });
     const rejection = assert.rejects(moving, /取消或过期/);
     if (operation === 'cancel') backend.cancelManual();
     else if (operation === 'close') backend.close();
@@ -575,17 +575,18 @@ test('a delayed speech query cannot emit a stale nonzero move after stop, releas
   }
 });
 
-test('a slow speech query expires the original joystick intent without replay', async () => {
+test('a slow speech query expires the phone voice command without replay', async () => {
   const rtc = new FakeRTC(); const backend = new DuckWebBackend(rtc);
   rtc.rpc = async () => {
     await new Promise(resolve => setTimeout(resolve, 270));
     return { accepted: true, available: true, enabled: false, state: 'off' };
   };
-  await assert.rejects(backend.control({ kind: 'manual', vx: .2 }), /取消或过期/);
+  await assert.rejects(backend.control({ kind: 'manual', vx: .2 }, { fromPhoneVoice: true }), /取消或过期/);
 });
 
 test('a late move acknowledgement cannot restore local nonzero state after release', async () => {
   const rtc = new FakeRTC(); const backend = new DuckWebBackend(rtc);
+  backend.setVoice(rtc.speech);
   const original = rtc.rpc.bind(rtc); let acknowledge;
   rtc.rpc = (method, params) => {
     if (method === 'robot.move' && params.vx !== 0) return new Promise(resolve => { acknowledge = resolve; });
@@ -608,7 +609,7 @@ test('a voice change cancels an older move query and old status queries cannot o
     return original(method, params);
   };
   const polling = backend.refreshStatus();
-  const moving = backend.control({ kind: 'manual', vx: .2 });
+  const moving = backend.control({ kind: 'manual', vx: .2 }, { fromPhoneVoice: true });
   const cancelled = assert.rejects(moving, /取消或过期/);
   await backend.request('POST', '/api/voice', { enabled: true });
   for (const answer of answers) answer({ accepted: true, available: true, enabled: false, state: 'off' });
@@ -646,6 +647,7 @@ function postureFixture(policy = 'stand', { frames = true } = {}) {
 
 test('manual forward speed accepts requested +/-0.4 while lateral and turn ranges stay unchanged', async () => {
   const rtc = new FakeRTC(), backend = new DuckWebBackend(rtc);
+  backend.setVoice(rtc.speech);
   await backend.control({ kind: 'manual', vx: .4 });
   await backend.control({ kind: 'manual', vx: -.4 });
   assert.deepEqual(rtc.calls.filter(([name]) => name === 'robot.move').map(([, p]) => p.vx), [.4, -.4]);
@@ -884,7 +886,75 @@ test('library outage never breaks control connection, refresh recovers, and clos
   assert.equal(backend.audioStatus().items[0].name, 'hello.wav');
 });
 
-test('only explicit ESP32 no-speech capability skips the joystick preflight', async () => {
+test('touch uses the confirmed switch, with no speech RPC on first push, hold, polling or release', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc);
+  const sample = vx => b.control({ kind: 'manual', vx });
+  await assert.rejects(sample(.1), /尚未确认/);
+  assert.deepEqual(rtc.calls, []);
+  await b.initialize();
+  rtc.calls = [];
+  for (now = 0; now < 5000; now += 100) {
+    await sample(now < 1000 ? .1 : -.1);
+    if (now % 2000 === 0) await b.refreshStatus();
+  }
+  await b.control({ kind: 'release' });
+  assert.equal(rtc.calls.filter(([m]) => m === 'robot.speech').length, 0);
+  assert.equal(rtc.calls.filter(([m]) => m === 'robot.health').length, 3);
+  const speeds = rtc.calls.filter(([m]) => m === 'robot.move').map(([, p]) => p.vx);
+  assert.deepEqual(speeds, [...Array(10).fill(.1), ...Array(40).fill(-.1), 0]);
+  assert.equal(b.joystick, null);
+  rtc.speech.enabled = true;
+  await b.refreshStatus();
+  await assert.rejects(sample(.2), /语音/);
+  await b.request('POST', '/api/voice', { enabled: false });
+  rtc.calls = [];
+  await sample(.2);
+  assert.deepEqual(rtc.calls.map(([m]) => m), ['robot.move']);
+});
+
+test('a prolonged movement gap still disarms the gesture', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc);
+  b.setVoice(rtc.speech);
+  await b.control({ kind: 'manual', vx: .2 });
+  now = 510;
+  assert.match(b.joystickIssue(), /延迟/);
+  await assert.rejects(b.control({ kind: 'manual', vx: .3 }), /延迟/);
+  await b.control({kind: 'release'});
+  assert.deepEqual(rtc.calls.map(([, p]) => p.vx), [.2, 0]);
+});
+
+test('release bypasses outstanding move acknowledgements and backpressure', async () => {
+  const { ManualSender } = require('../duck-core.js');
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc), moves = [], errors = [], replies = [];
+  rtc.dc = { ordered: true, bufferedAmount: 0 };
+  b.setVoice(rtc.speech);
+  rtc.rpc = async (method, p) => {
+    assert.equal(method, 'robot.move');
+    moves.push(p.vx);
+    if (p.vx) return new Promise(resolve => replies.push(resolve));
+    return { accepted: true };
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const sender = new ManualSender(body => b.control(body), e => errors.push(e),
+    () => { b.cancelManual(); return true; }, () => b.joystickWindow());
+  sender.allowed = true;
+  const push = async vx => { sender.set({ vx }); sender.tick(); await flush(); };
+  await push(-.2); await push(.1); await push(.2); await push(.3);
+  assert.deepEqual(moves, [-.2, .1, .2]);
+  rtc.dc.bufferedAmount = 100;
+  sender.reset(); await flush();
+  assert.deepEqual(moves, [-.2, .1, .2, 0]);
+  for (const resolve of replies.reverse()) resolve({ accepted: true });
+  await flush();
+  assert.equal(b.status().control.manual_active, false);
+  assert.deepEqual(errors, []);
+});
+
+test('only explicit ESP32 no-speech capability uses the larger send window', async () => {
   const rtc = new FakeRTC(), b = new DuckWebBackend(rtc);
   rtc.speech = { available: false, enabled: false, state: 'unavailable' };
   await b.initialize();
@@ -898,10 +968,37 @@ test('only explicit ESP32 no-speech capability skips the joystick preflight', as
   b.setVoice({ ...rtc.speech, accepted: false });
   assert.equal(b.directJoystick, false);
   rtc.speech = { available: true, enabled: true, state: 'on' };
+  await b.control({ kind: 'release' });
   await b.refreshStatus();
+  rtc.calls = [];
   assert.equal(b.directJoystick, false);
   await assert.rejects(b.control({ kind: 'manual', vx: .2 }), /不支持语音/);
-  assert.equal(rtc.calls.at(-1)[0], 'robot.speech');
+  assert.deepEqual(rtc.calls, []);
+});
+
+test('ESP32 delayed reply batch ignores expired moves and counts only fresh accepted commands', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const rtc = new FakeRTC(), b = new DuckWebBackend(rtc), replies = [];
+  b.info.serial = 'AABBCCDDEEFF';
+  b.models.roller = 'rollerse_v1.0';
+  b.setVoice({ available: false, enabled: false, state: 'unavailable' });
+  rtc.rpc = () => new Promise(resolve => replies.push(resolve));
+  const old = b.control({kind: 'manual', vx: .2});
+  now = 300;
+  const recent = b.control({kind: 'manual', vx: -.1});
+  now = 520;
+  replies[0]({accepted: true});
+  assert.equal((await old).skipped, true);
+  assert.match(b.joystickIssue(), /确认已中断/);
+  replies[1]({accepted: true}); await recent;
+  assert.equal(b.joystickIssue(), '');
+  assert.equal(b.status().control.velocity[0], -.1);
+  now = 650;
+  const malformed = b.control({kind: 'manual', vx: .2});
+  replies[2]({});
+  await assert.rejects(malformed, /未确认/);
+  assert.equal(b.joystick.lastAck, 520);
 });
 
 test('ESP32 sends latest values with bounded replies and immediate release even under backpressure', async () => {
@@ -935,6 +1032,7 @@ test('ESP32 sends latest values with bounded replies and immediate release even 
   rtc.dc.bufferedAmount = 100;
   sender.reset(); await flush();
   assert.equal(sent.at(-1), 0);
+  assert.equal(sender.pending, null, 'confirmed release frees the next gesture even if old replies never arrive');
   replies[1].reject(new Error('old request'));
   replies[3].resolve({ accepted: true });
   replies[4].resolve({ accepted: true });

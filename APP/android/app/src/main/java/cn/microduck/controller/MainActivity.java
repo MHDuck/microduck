@@ -153,6 +153,37 @@ public final class MainActivity extends Activity {
             catch (JSONException ignored) { }
         }
     }
+    private JSONObject provisionWifi(JSONObject params, boolean useSaved, int generation) throws Exception {
+        String ssid = params.getString("ssid");
+        WifiProfiles profiles = useSaved ? WifiProfiles.load(this) : null;
+        String password = useSaved ? profiles.password(ssid) : params.optString("psk", "");
+        JSONObject credentials = DuckBle.obj("ssid", ssid);
+        if (!password.isEmpty()) credentials.put("psk", password);
+        if (generation != connectionEpoch) throw new IllegalStateException("连接已切换，请重新选择鸭子");
+        JSONObject result;
+        try {
+            result = ble.rpc("net.connect", credentials, 110000);
+        } catch (Exception error) {
+            if (!useSaved) throw error;
+            throw new IllegalStateException("蓝牙配网未收到确认，请刷新鸭子网络状态");
+        }
+        if (generation != connectionEpoch) throw new IllegalStateException("连接已切换，请刷新鸭子网络状态");
+        if (!"connected".equals(result.optString("outcome")) || !ssid.equals(result.optString("ssid", ssid))) {
+            return DuckBle.obj("outcome", "failed", "reason", result.optString("reason"));
+        }
+        JSONObject reply = DuckBle.obj("outcome", "connected");
+        try {
+            if (profiles == null) profiles = WifiProfiles.load(this);
+            profiles.remember(ssid, password);
+            profiles.save(this);
+            reply.put("ssids", new JSONArray(profiles.names()));
+        } catch (Exception error) {
+            // Provisioning succeeded independently of the local keystore.
+            reply.put("profileWarning", true);
+        }
+        return reply;
+    }
+
     private void dispatch(JSONObject r) {
         try {
             String op = r.getString("op");
@@ -214,6 +245,17 @@ public final class MainActivity extends Activity {
                     cancelPhoneSpeech("连接已断开，已取消本次语音");
                     release(); connectionEpoch++; wifiNetwork.clear(); route = null; ble.disconnect(); host = ""; token = ""; connectionMode = ""; serial = "default";
                     answer(r, DuckBle.obj("ok", true), null); event(DuckBle.obj("type", "disconnected")); break;
+                case "wifiProfiles":
+                case "forgetWifiProfile": {
+                    work(bluetooth, r, () -> {
+                        WifiProfiles profiles = WifiProfiles.load(this);
+                        if ("forgetWifiProfile".equals(r.getString("op"))) {
+                            profiles.forget(r.getString("ssid"));
+                            profiles.save(this);
+                        }
+                        return DuckBle.obj("ssids", new JSONArray(profiles.names()));
+                    }); break;
+                }
                 case "bleRpc": {
                     if (!BLE_METHODS.contains(r.getString("method"))) throw new IllegalArgumentException("不允许此蓝牙操作");
                     final String method = r.getString("method");
@@ -227,8 +269,9 @@ public final class MainActivity extends Activity {
                     }
                     final int generation = connectionEpoch;
                     work(bluetooth, r, () -> {
-                        JSONObject value = ble.rpc(r.getString("method"), r.optJSONObject("params") == null ? new JSONObject() : r.getJSONObject("params"), method.equals("update.apply") ? 3600000 : 110000);
-                        if (r.getString("method").equals("net.status")) {
+                        if (method.equals("net.connect")) return provisionWifi(params, r.optBoolean("useSaved"), generation);
+                        JSONObject value = ble.rpc(method, params, method.equals("update.apply") ? 3600000 : 110000);
+                        if (method.equals("net.status")) {
                             String next = cleanHost(value.optString("ip4", ""), true);
                             return onMain(() -> {
                                 if (generation != connectionEpoch) throw new IllegalStateException("连接已切换");
@@ -354,13 +397,13 @@ public final class MainActivity extends Activity {
                     }); break;
                 }
                 case "wifiInfo":
-                    answer(r, wifiNetwork.info(), null); break;
+                    answer(r, wifiNetwork.info(cleanHost(r.optString("host", ""), true)), null); break;
                 case "openWifiSettings": startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); answer(r, DuckBle.obj("ok", true), null); break;
                 case "saveSettings":
                     getPreferences(MODE_PRIVATE).edit().putString("settings-" + serial, r.getJSONObject("value").toString()).apply();
                     answer(r, DuckBle.obj("ok", true), null); break;
                 case "loadSettings": answer(r, new JSONObject(getPreferences(MODE_PRIVATE).getString("settings-" + serial, "{}")), null); break;
-                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.28", "android", Build.VERSION.RELEASE), null); break;
+                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.34", "android", Build.VERSION.RELEASE), null); break;
                 case "pickUpload": {
                     if (uploadRequest != null) throw new IllegalStateException("已有文件正在选择或上传");
                     String kind = r.getString("kind");

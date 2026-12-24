@@ -69,10 +69,11 @@
       if (value.lease_ms > 0) this.leaseMs = value.lease_ms;
       if (value.error) this.message = String(value.error);
     }
-    connect() { this.reset(); this.connected = true; this.changed(); this.tick(); }
+    connect(deferStatus = false) { this.reset(); this.connected = true; this.changed(); this.tick(deferStatus); }
     disconnect() { this.release(); this.connected = false; this.reset(); this.changed(); }
-    async tick() {
+    async tick(deferStatus = false) {
       this.changed();
+      if (deferStatus && !this.locked) return;
       if (!this.connected || this.available === false || this.pollPending || this.busy) return;
       if (this.lastPoll && this.now() - this.lastPoll < (this.token ? 400 : 1000)) { this.changed(); return; }
       const epoch = this.epoch, token = this.token, seq = token ? ++this.seq : null;

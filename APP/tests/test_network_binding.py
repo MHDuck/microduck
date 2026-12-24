@@ -20,13 +20,15 @@ class NetworkBindingTests(unittest.TestCase):
         dependencies = [app / "android/third_party" / name / "classes.jar"
                         for name in ("vosk-android-0.3.75", "jna-5.18.1")]
         classpath = os.pathsep.join(map(str, [android, *dependencies]))
-        test = app / "android/tests/NetworkBindingTest.java"
+        tests = [app / "android/tests" / name for name in ("NetworkBindingTest.java", "WifiProfilesTest.java")]
         with tempfile.TemporaryDirectory(prefix="duck-network-binding-") as output:
             subprocess.run([javac, "-encoding", "UTF-8", "--release", "17", "-classpath", classpath,
-                            "-d", output, *map(str, sources), str(test)], check=True, timeout=30, capture_output=True)
+                            "-d", output, *map(str, sources), *map(str, tests)], check=True, timeout=30, capture_output=True)
             result = subprocess.run([java, "-cp", output, "cn.microduck.controller.NetworkBindingTest"],
                                     check=True, timeout=15, capture_output=True, text=True)
             self.assertIn("fake networks only", result.stdout)
+            subprocess.run([java, "-cp", output, "cn.microduck.controller.WifiProfilesTest"],
+                           check=True, timeout=15)
 
 
 if __name__ == "__main__":

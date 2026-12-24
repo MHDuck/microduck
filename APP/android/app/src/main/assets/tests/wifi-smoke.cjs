@@ -67,6 +67,8 @@ if(r.op==='appInfo')result={version:'0.1.2 UI TEST'};
 if(r.op==='scan'){result={scanning:true};setTimeout(()=>duckNativeEvent({type:'scanDone',devices:[{address:'MOCK',name:'测试鸭',rssi:-35}]}),10);}
 if(r.op==='connect')result={name:'测试鸭',serial:'wifi-test',host:__scenario.duck.ip4||'',network:{...__scenario.duck}};
 if(r.op==='wifiInfo')result={...__scenario.phone};
+if(r.op==='wifiProfiles')result={ssids:__scenario.saved||[]};
+if(r.op==='forgetWifiProfile')result={ssids:__scenario.saved=__scenario.saved.filter(s=>s!==r.ssid)};
 if(r.op==='request'&&r.path==='/api/diagnostics')result={robot:{available:true,diagnostics_supported:true,diagnostics:[{code:'imu.not_ready',severity:'error',device:'imu',message:'IMU 未就绪'}]},media:{diagnostics:[],camera:{present:true},microphone:{present:true},pipeline:{state:'running'}}};
 if(r.op==='login'){
 if(__scenario.loginError)error=__scenario.loginError;
@@ -76,7 +78,11 @@ if(r.op==='bleRpc'){
 if(r.method==='net.status')result={...__scenario.duck};
 else if(r.method==='net.connect'){
 if(__scenario.joinFailure)result={outcome:'failed',reason:__scenario.joinFailure};
-else{__scenario.duck={state:'connected',ssid:r.params.ssid,ip4:__scenario.newIp||'192.168.5.77'};result={outcome:'connected',ssid:r.params.ssid,ip4:__scenario.duck.ip4};}
+else{
+  if(!__scenario.staleReport)__scenario.duck={state:'connected',ssid:r.params.ssid,ip4:__scenario.newIp||'192.168.5.77'};
+  __scenario.saved=[r.params.ssid,...(__scenario.saved||[]).filter(s=>s!==r.params.ssid)].slice(0,5);
+  result={outcome:'connected',ssids:__scenario.saved};
+}
 }else error='Unexpected BLE method';
 }
 setTimeout(()=>duckNativeResult({id:r.id,...(error?{error}:{result})}),r.op==='wifiInfo'?(__scenario.phoneDelay||5):5);
@@ -194,7 +200,7 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     assert.equal(await evaluate(`__rpcCalls.some(r=>['robot.move','robot.enable','robot.stop','robot.mouth','robot.head','robot.do'].includes(r.method))`), false, 'BLE provisioning and control initialization must not move a duck');
     await evaluate(`__scenario.phone={ssid:'',connected:true,transport:'cellular',ip4:'10.0.0.2'};duckNativeEvent({type:'networkLost',reason:'手机 Wi-Fi 路由已断开'});`);
     await sleep(50);
-    assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '蓝牙已连接');
+    assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '自动重连 0/10');
     assert.equal(await evaluate(`document.getElementById('systemBle').textContent`), '已连接');
     assert.equal(await evaluate(`document.getElementById('duckWifiName').textContent`), 'Phone Home');
     assert.match(await evaluate(`document.getElementById('duckNetworkUpdated').textContent`), /最近/);
@@ -217,6 +223,36 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     await until(`document.getElementById('wifiResult').classList.contains('error')&&!document.getElementById('saveWifi').disabled`);
     assert.equal(await evaluate(`document.getElementById('wifiPassword').value`), '', 'Keyboard submit uses the same clearing and retry flow');
     assert.deepEqual(await evaluate(`__errors`), []);
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 360, height: 760, deviceScaleFactor: 1, mobile: true });
+    const saved = ['手机热点', '办公室', '测试网络 2.4G', 'Guest<test>', 'abcdefghijklmnopqrstuvwxyz123456'];
+    await load({ duck: duck('办公室'), phone: phone('其他网络'), saved });
+    await until(`document.querySelectorAll('.wifi-switch').length===5`);
+    assert.equal(await evaluate(`document.querySelectorAll('.wifi-switch')[1].disabled`), true);
+    assert.equal(await evaluate(`wifiDialog.scrollWidth<=wifiDialog.clientWidth`), true);
+    await screenshot('05-saved-networks');
+    await evaluate(`__calls.length=0;wifiPassword.value='unrelated';const row=document.querySelector('.wifi-switch');row.click();row.click()`);
+    await until(`!saveWifi.disabled && wifiResult.textContent.includes('192.168.5.77')`);
+    assert.deepEqual(await evaluate(`__calls.map(r=>r.method||r.op)`), ['net.connect','net.status']);
+    assert.deepEqual(await evaluate(`__calls[0].params`), {ssid:'手机热点'});
+    assert.equal(await evaluate(`__calls[0].useSaved && !wifiPassword.value && !wifiResult.classList.contains('error')`), true);
+    assert.equal(await evaluate(`dialogPhoneSsid.textContent`), '其他网络');
+    assert.equal(await evaluate(`hostInput.value`), '192.168.5.77');
+    await screenshot('06-switched-hotspot');
+    await evaluate(`__scenario.joinFailure='bad_key';document.querySelectorAll('.wifi-switch')[1].click()`);
+    await until(`!saveWifi.disabled && wifiResult.classList.contains('error')`);
+    assert.equal(await evaluate(`document.querySelectorAll('.wifi-switch').length`), 5);
+    assert.equal(await evaluate(`wifiSsid.value`), '办公室');
+    await evaluate(`delete __scenario.joinFailure;__scenario.staleReport=true;document.querySelectorAll('.wifi-switch')[1].click()`);
+    await until(`!saveWifi.disabled && wifiResult.textContent.includes('尚未确认')`);
+    await evaluate(`delete __scenario.staleReport;__scenario.newIp='192.168.3.130';document.querySelector('.wifi-switch').click()`);
+    await until(`!saveWifi.disabled && wifiResult.textContent.includes('192.168.3.130')`);
+    assert.equal(await evaluate(`__calls.some(r=>['login','openWifiSettings','wifiInfo'].includes(r.op))`), false);
+    await evaluate(`window.confirm=()=>true;document.querySelector('.wifi-forget').click()`);
+    await until(`document.querySelectorAll('.wifi-switch').length===4`);
+    assert.equal(await evaluate(`__calls.at(-1).op`), 'forgetWifiProfile');
+    assert.equal(await evaluate(`dialogDuckSsid.textContent`), '办公室');
+    assert.deepEqual(await evaluate(`__errors`), []);
+    console.log('PASS: five recent networks, BLE-only quick switch and return, no duplicate submission, stale status, local forget.');
     console.log('PASS: immediate BLE SSID/state/IP; mismatch before HTTP; unknown phone SSID; persistent web/WS diagnostics; no-IP prompt; password failure/retry/success; native binding cleanup; lost LAN preserves BLE; board temperature; 320px keyboard viewport.');
     console.log('Screenshots: ' + screenshots);
   } finally {

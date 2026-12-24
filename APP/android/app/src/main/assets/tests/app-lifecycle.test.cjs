@@ -262,7 +262,7 @@ test('a failed old control RPC cannot reset a new device, new command or joystic
       const context = {
         state: { mode, online: true, foreground: true, powerBusy: false }, sessionEpoch: 1, controlEpoch: 0,
         phoneCommandTask: token, standUpTask: null, updater: null, servos: { locked: false },
-        manual: { generation: 0 }, centered: () => true, cancelPhoneInput() {}, cancelStandUp() {},
+        manual: { generation: 0 }, phoneMotion: null, centered: () => true, cancelPhoneInput() {}, cancelStandUp() {},
         resetPads: () => resets.push('reset'), webBackend: { control: () => reply.promise },
         C: { coordinatedControl: () => reply.promise }, rtc: {}, native() {}, request() {}
       };
@@ -282,12 +282,12 @@ test('a failed old control RPC cannot reset a new device, new command or joystic
     }
 });
 
-test('a queued service envelope cannot send old control after restart or connection change', async () => {
-  for (const kind of ['manual', 'mouth']) for (const change of ['restart', 'connection', 'none']) {
+test('a queued service envelope cannot send old control after restart, release or connection change', async () => {
+  for (const kind of ['manual', 'mouth']) for (const change of ['restart', 'connection', 'none', ...(kind === 'manual' ? ['release'] : [])]) {
     const envelope = deferred(), sends = [], resets = [];
     const context = {
       state: { mode: 'service', online: true, foreground: true, powerBusy: false }, sessionEpoch: 1, controlEpoch: 0,
-      standUpTask: null, updater: null, servos: { locked: false },
+      standUpTask: null, updater: null, servos: { locked: false }, manual: { generation: 1 },
       cancelPhoneInput() {}, cancelStandUp() {}, resetPads: () => resets.push('reset'),
       C: require('../duck-core.js'),
       rtc: { isOpen: () => true, rpc: async (method, body) => { sends.push({method, body}); return {ok:true}; } },
@@ -300,6 +300,7 @@ test('a queued service envelope cannot send old control after restart or connect
     const rejected = change === 'none' ? null : assert.rejects(pending, /控制已取消/);
     if (change === 'restart') context.state.powerBusy = true;
     if (change === 'connection') context.sessionEpoch++;
+    if (change === 'release') context.manual.generation++;
     envelope.resolve({token:'old', command:{kind, seq:1}});
     if (rejected) { await rejected; assert.deepEqual(sends, []); }
     else { await pending; assert.deepEqual(sends, [{method:'app.control', body:{token:'old', command:{kind, seq:1}}}]); }

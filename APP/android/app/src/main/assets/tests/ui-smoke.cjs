@@ -81,6 +81,7 @@ else if(r.method==='robot.init'&&window.__initError)error=window.__initError;
 else if(r.method==='robot.mode')result={mode:window.__driveMode};
 else if(r.method==='robot.setMode'){if(window.__modeRefused)result={accepted:false,reason:'roller model missing'};else setTimeout(()=>{window.__driveMode=r.params.mode;},200);}
 else if(r.method==='net.status')result=window.__netStatus||{state:'connected',ssid:'Duck Home',ip4:'192.168.1.2'};
+else if(r.method==='robot.speech'&&window.__esp32)result={available:false,enabled:false,state:'unavailable'};
 else if(r.method==='robot.speech'){if(typeof r.params.enabled==='boolean')window.__voice=r.params.enabled;result={accepted:true,available:true,enabled:window.__voice,state:window.__voice?'on':'off'};}
 else if(r.method==='robot.vision')error={code:-32601,message:'vision is unavailable'};
 else if(r.method==='app.control'){if(r.params.kind==='stop')window.__stopLatched=true;if(r.params.kind==='release')window.__stopLatched=false;result={ok:true,control:{stop_latched:window.__stopLatched}};}
@@ -192,6 +193,75 @@ async function waitFor(expression, message, timeout = 4500) {
     await sleep(50);
   }
   assert.fail(message);
+}
+
+async function esp32Cases() {
+  await evaluate(`window.__esp32=true;window.__deviceSerial='AABBCCDDEEFF';window.__driveMode='roller';
+    window.__models.slots.roller={path:'rollerse_v1.0'};document.getElementById('lanConnect').click()`);
+  await waitFor(`document.getElementById('connectionLabel').textContent==='已连接'&&!document.getElementById('voiceToggle').checked`, 'ESP32 login');
+  await sleep(180);
+  const pad = await evaluate(`(()=>{
+    const p=document.getElementById('movePad');p.scrollIntoView({block:'center'});
+    const b=p.getBoundingClientRect();window.__cameraPeer.dc.ordered=true;
+    window.__rpcCalls=[];return {x:b.x+b.width/2,y:b.y+b.height*.2,id:1}
+  })()`);
+  const touch = (type,points) => cdp('Input.dispatchTouchEvent',{type,touchPoints:points});
+  const moves = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.move').map(r=>r.params.vx)`);
+  await touch('touchStart',[pad]); await sleep(2200);
+  const traffic = await evaluate(`window.__rpcCalls.map(r=>r.method)`);
+  assert.ok(traffic.includes('robot.health'));
+  assert.deepEqual(traffic.filter(m=>!['robot.move','robot.health'].includes(m)),[]);
+  assert.ok((await moves()).length >= 18);
+  await evaluate(`window.__rpcDelay['robot.move']=700`);
+  await waitFor(`document.getElementById('manualStatus').textContent.includes('正在归零')`, 'missing replies must cause zero');
+  assert.equal((await moves()).at(-1),0);
+  await sleep(450);
+  assert.equal(await evaluate(`document.getElementById('movePad').getAttribute('aria-valuetext')`),'已回中');
+  await touch('touchEnd',[]); await sleep(400);
+  assert.equal((await moves()).at(-1),0);
+  await evaluate(`window.__rpcCalls=[];window.__rpcDelay['robot.move']=550`);
+  await touch('touchStart',[pad]); await sleep(350);
+  await evaluate(`window.__rpcDelay['robot.move']=60`);
+  await waitFor(`document.getElementById('manualStatus').textContent.includes('滑动继续')`, 'zero acknowledgement allows a fresh drag');
+  await sleep(500);
+  assert.equal((await moves()).at(-1),0,'late replies and a stationary touch cannot resume');
+  await touch('touchMove',[{...pad,y:pad.y+85}]); await sleep(200);
+  assert.ok((await moves()).at(-1)<0,'only the new direction may be sent');
+  await touch('touchEnd',[]); await sleep(60);
+  assert.equal((await moves()).at(-1),0);
+  assert.deepEqual(await evaluate('window.__errors'),[]);
+  console.log('PASS: ESP32 steering uses only motion and health, missing acknowledgements zero the stick, fresh drag required after confirmed zero.');
+}
+
+async function joystickCases() {
+  await evaluate(`window.__voice=false;document.getElementById('refreshSystem').click()`);
+  await waitFor(`!document.getElementById('voiceToggle').checked`, 'Voice must be off before steering');
+  const pad = await evaluate(`(()=>{
+    const p=document.getElementById('movePad');p.scrollIntoView({block:'center'});
+    const b=p.getBoundingClientRect();window.__cameraPeer.dc.ordered=true;
+    window.__rpcCalls=[];window.__speechDelay=3000;
+    return {x:b.x+b.width/2,y:b.y+b.height*.2,id:1}
+  })()`);
+  const moves = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.move').map(r=>r.params.vx)`);
+  await cdp('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pad]});
+  await sleep(90);
+  assert.ok((await moves()).some(v=>v>0), 'First touch must send motion without a speech check');
+  await cdp('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{...pad,y:pad.y+85}]});
+  await waitFor(`window.__rpcCalls.some(r=>r.method==='robot.move'&&r.params.vx<0)`, 'Reverse while held');
+  const initial = (await moves()).length;
+  await evaluate(`window.__rpcDelay['robot.move']=180`);
+  await sleep(2200);
+  const held = (await moves()).slice(initial);
+  assert.ok(held.length>=18 && held.every(v=>v<0), 'Steering must stay responsive with delayed replies');
+  assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.speech').length`),0,'No speech queries during touch, including status polls');
+  assert.ok(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.health')`));
+  await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+  await sleep(45);
+  assert.equal((await moves()).at(-1),0,'Release must not wait for a move acknowledgement');
+  await sleep(300);
+  assert.equal((await moves()).at(-1),0);
+  assert.deepEqual(await evaluate('window.__errors'),[]);
+  console.log('PASS: first touch, reversal, zero speech queries and immediate zero. Samples in 2200 ms:',held.length);
 }
 
 async function timedMotionCases() {
@@ -774,6 +844,8 @@ async function reconnectCases() {
     await sleep(500);
     assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '已连接');
     assert.equal(await evaluate(`document.getElementById('voiceToggle').checked`), true);
+    if (process.env.DUCK_TEST_JOYSTICK_ONLY === '1') { await joystickCases(); return; }
+    if (process.env.DUCK_TEST_ESP32_ONLY === '1') { await esp32Cases(); return; }
     if (process.env.DUCK_TEST_TIMED_MOTIONS_ONLY === '1') { await timedMotionCases(); return; }
     if (process.env.DUCK_TEST_ROLLER_ONLY === '1') { await rollerCases(); return; }
     if (process.env.DUCK_TEST_MODELS_ONLY === '1') { await modelLibraryCases(); return; }
@@ -983,14 +1055,14 @@ async function reconnectCases() {
     await cdp('Input.dispatchTouchEvent', { type:'touchEnd', touchPoints:[] }); await sleep(100);
     assert.ok(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.move'&&r.params.vx>0)`), 'Web joystick must use the existing robot.move RPC');
     assert.equal(await evaluate(`window.__calls.some(r=>['request','pickUpload','controlEnvelope'].includes(r.op)&&!(r.op==='request'&&r.method==='GET'&&(r.path==='/api/diagnostics'||r.path==='/api/audio'&&r.audioLibrary===true||r.path==='/api/models'&&r.modelLibrary===true)))`), false, 'Web controls must still avoid 8081');
-    await evaluate(`window.__rpcCalls=[];window.__speechDelay=160`);
+    await evaluate(`window.__rpcCalls=[];window.__rpcDelay['robot.move']=160`);
     await cdp('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[webPad]});await sleep(25);
-    await evaluate(`window.duckNativeEvent({type:'pause'});`);
+    await evaluate(`window.__rpcCalls=[];window.duckNativeEvent({type:'pause'});`);
     await sleep(250);
-    assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.move'&&(r.params.vx||r.params.vy||r.params.vyaw))`),false,'An in-flight speech query must not send an old nonzero movement after pause');
+    assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.move').map(r=>r.params)`),[{vx:0,vy:0,vyaw:0}],'Pause must send zero and late acknowledgements must not restart movement');
     assert.equal(await evaluate(`document.getElementById('movePad').getAttribute('aria-valuetext')`),'已回中');
     await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-    await evaluate(`window.__rpcCalls=[];window.__speechDelay=0;window.duckNativeEvent({type:'resume'});`);
+    await evaluate(`window.__rpcCalls=[];window.__rpcDelay={};window.duckNativeEvent({type:'resume'});`);
     await cdp('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[webPad]});await sleep(140);
     await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await sleep(100);
     assert.ok(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.move'&&r.params.vx>0)`),'Resume must allow a new deliberate joystick gesture');

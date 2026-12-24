@@ -9,7 +9,7 @@
   const TIMED_SKILLS = ['handstand', 'hop_stable'];
   const UPRIGHT_POLICIES = ['stand', 'walk'];
   const NEUTRAL_MOVE = { vx: 0, vy: 0, vyaw: 0 };
-  const PREFLIGHT_MS = 250, JOYSTICK_GAP_MS = 500;
+  const JOYSTICK_GAP_MS = 500;
   const TAGS = ['alarm', 'greet', 'inquire', 'peck', 'chirp', 'coo', 'laugh', 'wheee'];
   const HEAD = ['neck_pitch', 'head_pitch', 'head_yaw', 'head_roll'];
   const UNSUPPORTED = {
@@ -61,6 +61,7 @@
       this.timedSkill = null;
       this.standUpVersion = 0; this.standUpActive = false;
       this.voiceVersion = 0;
+      this.voiceKnown = false;
       this.voiceChanging = false;
       this.powerPending = false;
       this.audioState = null; this.audioVersion = 0; this.mouthVersion = 0;
@@ -222,6 +223,7 @@
 
     setVoice(value, version = this.voiceVersion) {
       if (version !== this.voiceVersion) return;
+      this.voiceKnown = typeof value.enabled === 'boolean';
       // Only trust an explicit response. A missing RPC also makes feature() return
       // unavailable, but cannot establish that this device lacks voice control.
       this.noBoardSpeech = value.available === false && value.enabled === false
@@ -237,21 +239,24 @@
         && Object.prototype.hasOwnProperty.call(this.models, 'roller') && !this.voice.enabled && !this.voiceChanging;
     }
 
+    get steeringEsp32() { return Boolean(this.joystick && this.directJoystick); }
+
     joystickWindow() {
-      if (this.joystick?.checking || this.rtc.dc?.bufferedAmount > 0) return 0;
+      if (this.rtc.dc?.bufferedAmount > 0) return 0;
       if (this.rtc.dc?.ordered !== true) return 1;
-      // Only overlap acknowledgements. At most one speech check may be pending.
+      // Bound unacknowledged movement on the ordered channel.
       return this.directJoystick ? 4 : 3;
     }
 
     joystickIssue() {
       const stick = this.joystick;
       if (!stick) return '';
+      if (this.voice.enabled) return UNSUPPORTED.voiceManual;
       const now = performance.now();
       if (now - stick.lastSent >= JOYSTICK_GAP_MS)
         return '控制通道延迟过高，已请求归零。请松手检查连接后再推。';
       if (stick.lastAck != null && now - stick.lastAck >= JOYSTICK_GAP_MS)
-        return '未收到运动确认，已请求归零。请松手检查连接后再推。';
+        return `运动确认已中断 ${Math.round(now - stick.lastAck)} ms，已请求归零。请松手检查连接后再推。`;
       return '';
     }
 
@@ -282,19 +287,28 @@
       }
     }
 
-    async refreshStatus() {
+    async refreshStatus(periodic = false) {
       const voiceVersion = this.voiceVersion;
+      // Fixed ESP32 capabilities were negotiated at login. Share the ordered
+      // channel with health, including while releasing a stick or standing still.
+      const quiet = this.directJoystick && (this.steeringEsp32 || (periodic && !this.mode.switching && !this.models.unavailable));
+      const mode = quiet ? this.mode : await this.call('robot.mode');
+      if (quiet || this.steeringEsp32) {
+        this.health = await this.call('robot.health');
+        this.healthAt = Date.now();
+        return { ...this.status(), network: null };
+      }
       // Read completion first so health cannot retain the error from the preceding load.
-      const mode = await this.call('robot.mode');
       const [health, network, speech, vision] = await Promise.all([
-        this.call('robot.health'), this.call('net.status'), this.feature('speech'), this.feature('vision'), this.refreshAudio()
+        this.call('robot.health'), this.call('net.status'), this.joystick ? null : this.feature('speech'), this.feature('vision'), this.refreshAudio()
       ]);
       if (mode.switching !== true && (this.mode.mode && this.mode.mode !== mode.mode
         || this.mode.switching === true || this.models.unavailable || health.healthy === false)) {
         this.models = await this.call('robot.subscribe', { hz: 2 });
       }
       this.health = health; this.healthAt = Date.now(); this.mode = mode; this.network = network;
-      this.setVoice(speech, voiceVersion); this.vision = vision;
+      if (speech) this.setVoice(speech, voiceVersion);
+      this.vision = vision;
       return this.status();
     }
 
@@ -454,6 +468,7 @@
               requireValue(!audio.playing && !['queued', 'playing'].includes(audio.playback_state), '声音正在播放，请先停止播放再开启语音控制');
             }
             requireValue(!this.powerPending && version === this.voiceVersion, '操作已取消，请重新确认语音开关');
+            this.voiceKnown = false;
             const value = await this.call('robot.speech', { enabled: body.enabled });
             this.setVoice(value, version);
           } finally { this.voiceChanging = false; }
@@ -584,7 +599,7 @@
       }
     }
 
-    async control(body, readStick) {
+    async control(body, { fromPhoneVoice = false } = {}) {
       requireValue(body && typeof body === 'object', '控制请求无效');
       requireValue(!this.powerPending, '电源操作已提交，控制已暂停');
       const kind = body.kind;
@@ -596,58 +611,58 @@
       }
       requireValue(!this.standUpActive || ['stop', 'relax', 'release'].includes(kind), '起身请求正在处理，请稍后操作');
       if (kind === 'mode') requireValue(['walk', 'roller'].includes(body.mode), '运动模式无效');
-      // Touch input is re-sampled after the check. Voice and one-shot commands
-      // have no live pointer and must never refresh an expired intent.
-      const direct = kind === 'manual' && this.directJoystick;
-      const live = kind === 'manual' && typeof readStick === 'function';
-      if (!direct && !live && ['manual', 'release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
+      if ((kind === 'manual' && fromPhoneVoice) || ['release', 'stop', 'relax', 'enable', 'init', 'action', 'posture', 'mode'].includes(kind)) this.cancelManual();
       const epoch = this.motionEpoch;
       if (kind === 'manual') {
-        const queuedAt = performance.now(), voiceVersion = this.voiceVersion;
-        let velocity = manualVelocity(body);
-        const stick = live ? (this.joystick ??= { lastSent: queuedAt, lastAck: null, checking: false }) : null;
+        const velocity = manualVelocity(body);
+        let stick = null;
         if (velocity.some(value => value !== 0)) {
           requireValue(!this.voiceChanging, '语音开关正在切换，请稍后手动操作');
-          if (!direct) {
-            if (stick?.checking) return { ok: true, skipped: true };
-            if (stick) stick.checking = true;
-            try {
-              const speech = await this.feature('speech');
-              requireValue(epoch === this.motionEpoch && voiceVersion === this.voiceVersion, '摇杆指令已取消或过期，请重新操作');
-              this.setVoice(speech, voiceVersion);
-            } finally { if (stick) stick.checking = false; }
-            if (this.voice.enabled) unsupported(UNSUPPORTED.voiceManual);
-            if (performance.now() - queuedAt > PREFLIGHT_MS) {
-              if (stick && !this.joystickIssue()) return { ok: true, skipped: true };
-              throw new Error(this.joystickIssue() || '摇杆指令已取消或过期，请重新操作');
-            }
+          // A phone voice command can outlive its recording. Touch input is
+          // already sampled by ManualSender and never waits for a speech RPC.
+          if (fromPhoneVoice && !this.directJoystick) {
+            const queuedAt = performance.now(), voiceVersion = this.voiceVersion;
+            const speech = await this.feature('speech');
+            requireValue(epoch === this.motionEpoch && voiceVersion === this.voiceVersion && performance.now() - queuedAt <= 250,
+              '语音移动指令已取消或过期，请重新操作');
+            this.setVoice(speech, voiceVersion);
           }
-          if (stick) {
+          requireValue(this.voiceKnown, '尚未确认板载语音开关，请刷新设备状态');
+          if (this.voice.enabled) unsupported(UNSUPPORTED.voiceManual);
+          if (!fromPhoneVoice) {
             const issue = this.joystickIssue();
             if (issue) throw new Error(issue);
-            const current = readStick();
-            if (!current || documentHidden() || this.rtc.dc?.bufferedAmount > 0) return { ok: true, skipped: true };
-            velocity = manualVelocity(current);
+            if (documentHidden() || !this.joystickWindow()) return { ok: true, skipped: true };
+            stick = this.joystick ??= { lastAck: null };
           }
         }
-        const sentAt = Date.now(), sequence = ++this.moveSequence;
+        const sentAt = Date.now(), sequence = ++this.moveSequence, started = performance.now();
         if (stick) {
-          stick.lastSent = performance.now();
+          stick.lastSent = started;
           stick.lastAck ??= stick.lastSent;
         }
-        await this.call('robot.move', { vx: velocity[0], vy: velocity[1], vyaw: velocity[2] });
+        const reply = await this.call('robot.move', { vx: velocity[0], vy: velocity[1], vyaw: velocity[2] });
         if (epoch === this.motionEpoch && sequence > this.lastMoveAck) {
           if (stick) {
-            const issue = this.joystickIssue();
-            if (issue) throw new Error(issue);
-            stick.lastAck = performance.now();
+            const now = performance.now();
+            if (this.directJoystick) {
+              requireValue(reply.accepted === true, 'ESP32 未确认接收运动指令');
+              // A delayed batch may begin with an expired reply, then contain
+              // fresh accepted moves. Never renew the watchdog from an old one.
+              if (now - started >= JOYSTICK_GAP_MS) return { ok: true, skipped: true };
+            } else {
+              const issue = this.joystickIssue();
+              if (issue) throw new Error(issue);
+            }
+            stick.lastAck = now;
           }
           this.lastMoveAck = sequence;
           this.manualUntil = velocity.some(value => value !== 0) ? sentAt + 500 : 0;
           this.controlState.velocity = velocity;
         }
       } else if (kind === 'release') {
-        await this.call('robot.move', { vx: 0, vy: 0, vyaw: 0 });
+        const reply = await this.call('robot.move', { vx: 0, vy: 0, vyaw: 0 });
+        if (this.directJoystick) requireValue(reply.accepted === true, 'ESP32 未确认接收归零指令');
         if (epoch === this.motionEpoch) { this.manualUntil = 0; this.controlState.velocity = [0, 0, 0]; }
       } else if (kind === 'stop' || kind === 'relax') {
         await this.call(kind === 'stop' ? 'robot.stop' : 'robot.relax');

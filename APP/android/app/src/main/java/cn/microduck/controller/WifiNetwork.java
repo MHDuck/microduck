@@ -15,11 +15,18 @@ import android.os.Handler;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.net.ConnectException;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.Proxy;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Objects;
 
@@ -29,19 +36,39 @@ final class WifiNetwork {
     final class Route {
         final int generation;
         final Network network;
+        final NetworkBinding.Candidate<Network> hotspot;
         final String transport, ssid, ip4, target;
         Route(int generation, NetworkBinding.Candidate<Network> candidate, String target) {
             this.generation = generation; this.target = target;
             this.network = candidate == null ? null : candidate.network;
+            this.hotspot = candidate != null && candidate.hotspotInterface != null ? candidate : null;
             this.transport = candidate == null ? "loopback" : candidate.transport();
             this.ssid = candidate == null ? "" : candidate.ssid;
             this.ip4 = candidate == null ? "" : candidate.ip4;
         }
         HttpURLConnection open(URL url) throws IOException {
             if (!target.equals(url.getHost())) throw new IOException("网络连接目标已变化，请重新连接 " + target);
+            if (hotspot != null) {
+                if (!hotspotAvailable()) throw new IOException("本机热点已关闭或地址已变化，请重新连接");
+                // Check the kernel's source address without sending a packet.
+                try (DatagramSocket probe = new DatagramSocket()) {
+                    probe.connect(InetAddress.getByName(target), url.getPort());
+                    if (!ip4.equals(probe.getLocalAddress().getHostAddress())) throw new IOException("系统未通过本机热点到达鸭子，请检查热点和鸭子 IP");
+                }
+                return (HttpURLConnection)url.openConnection(Proxy.NO_PROXY);
+            }
             return (HttpURLConnection)(network == null ? url.openConnection() : network.openConnection(url));
         }
-        JSONObject info() { return DuckBle.obj("transport", transport, "ssid", ssid, "ip4", ip4, "target", target); }
+        boolean hotspotAvailable() {
+            try {
+                NetworkInterface net = NetworkInterface.getByName(hotspot.hotspotInterface);
+                if (net == null || !net.isUp()) return false;
+                for (InterfaceAddress address : net.getInterfaceAddresses())
+                    if (ip4.equals(address.getAddress().getHostAddress()) && hotspot.prefix == address.getNetworkPrefixLength()) return true;
+            } catch (SocketException | SecurityException ignored) { }
+            return false;
+        }
+        JSONObject info() { return DuckBle.obj("transport", transport, "ssid", ssid, "ip4", ip4, "target", target, "connected", true); }
         String describe() { return label(transport) + (ssid.isEmpty() ? "" : "「" + ssid + "」") + (ip4.isEmpty() ? "" : " / " + ip4); }
         IOException failure(String phase, String url, Throwable error) {
             return new IOException("目标 " + url + "，阶段：" + phase + "，路由：" + describe() + "。" + detail(error), error);
@@ -55,6 +82,7 @@ final class WifiNetwork {
     private final NetworkBinding<Network> binding;
     private Route current;
     private boolean watching;
+    private Runnable hotspotCheck;
     private ConnectivityManager.NetworkCallback changes, defaultChanges;
 
     WifiNetwork(Context context, Handler handler, Lost listener) {
@@ -103,6 +131,10 @@ final class WifiNetwork {
         stopWatching();
     }
     private void stopWatching() {
+        if (hotspotCheck != null) {
+            handler.removeCallbacks(hotspotCheck);
+            hotspotCheck = null;
+        }
         if (watching) {
             connectivity.unregisterNetworkCallback(changes);
             connectivity.unregisterNetworkCallback(defaultChanges);
@@ -110,14 +142,12 @@ final class WifiNetwork {
         }
     }
 
-    JSONObject info() {
+    JSONObject info(String target) {
         try {
             List<NetworkBinding.Candidate<Network>> values = candidates();
             Network active = connectivity == null ? null : connectivity.getActiveNetwork();
-            NetworkBinding.Candidate<Network> chosen = null;
-            for (NetworkBinding.Candidate<Network> value : values) if (value.connected && value.vpn && Objects.equals(value.network, active)) chosen = value;
-            if (chosen == null) for (NetworkBinding.Candidate<Network> value : values) if (value.connected && value.wifi && !value.vpn) { chosen = value; break; }
-            if (chosen == null) for (NetworkBinding.Candidate<Network> value : values) if (Objects.equals(value.network, active)) { chosen = value; break; }
+            NetworkBinding.Candidate<Network> chosen = NetworkBinding.preferred(values, active, target);
+            if (chosen == null && active != null) for (NetworkBinding.Candidate<Network> value : values) if (active.equals(value.network)) { chosen = value; break; }
             String ssid = chosen == null ? "" : chosen.ssid;
             String transport = chosen == null ? "unknown" : chosen.transport();
             if (chosen != null && transport.equals("unknown")) {
@@ -125,8 +155,9 @@ final class WifiNetwork {
                 if (cap != null && cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) transport = "cellular";
             }
             JSONObject result = DuckBle.obj("ssid", ssid, "ip4", chosen == null ? "" : chosen.ip4,
-                "connected", chosen != null && chosen.connected, "transport", transport);
-            if (ssid.isEmpty()) result.put("reason", "系统未提供 Wi-Fi 名称；可能缺少位置权限或位置服务未开启，可手动填写");
+                "connected", chosen != null && chosen.connected, "transport", transport, "target", target);
+            if (transport.equals("hotspot")) result.put("reason", "请保持本机热点开启，配网时手动填写热点名称");
+            else if (ssid.isEmpty()) result.put("reason", "系统未提供 Wi-Fi 名称；可能缺少位置权限或位置服务未开启，可手动填写");
             return result;
         } catch (Exception error) {
             return DuckBle.obj("ssid", "", "ip4", "", "connected", false, "transport", "unknown", "reason", "暂时无法读取手机网络信息。" + detail(error));
@@ -137,6 +168,7 @@ final class WifiNetwork {
         List<NetworkBinding.Candidate<Network>> result = new ArrayList<>();
         if (connectivity == null) return result;
         Network[] networks = connectivity.getAllNetworks();
+        List<String> managed = new ArrayList<>();
         int wifiCount = 0;
         for (Network network : networks) {
             NetworkCapabilities cap = connectivity.getNetworkCapabilities(network);
@@ -148,6 +180,7 @@ final class WifiNetwork {
             boolean isWifi = cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), vpn = cap.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
             String ip4 = ""; int prefix = 0;
             LinkProperties properties = connectivity.getLinkProperties(network);
+            if (properties != null) managed.add(properties.getInterfaceName());
             if (properties != null) for (LinkAddress address : properties.getLinkAddresses()) if (address.getAddress() instanceof Inet4Address) {
                 ip4 = address.getAddress().getHostAddress(); prefix = address.getPrefixLength(); break;
             }
@@ -164,6 +197,22 @@ final class WifiNetwork {
             result.add(new NetworkBinding.Candidate<>(network, isWifi, vpn, cap.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
                 info != null && info.isConnected(), ssid, ip4, prefix));
         }
+        // SoftAP is a downstream interface, usually absent from ConnectivityManager.
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface net = interfaces.nextElement();
+                String name = net.getName();
+                if (managed.contains(name) || !name.matches("(?:ap_br_)?(?:wlan|swlan|softap|ap|sap|wifi)[0-9]+(?:_ap)?")) continue;
+                if (!net.isUp() || net.isLoopback() || net.isPointToPoint()) continue;
+                for (InterfaceAddress address : net.getInterfaceAddresses()) {
+                    InetAddress local = address.getAddress();
+                    int prefix = address.getNetworkPrefixLength();
+                    if (local instanceof Inet4Address && local.isSiteLocalAddress() && prefix >= 8 && prefix <= 30)
+                        result.add(new NetworkBinding.Candidate<>(name, local.getHostAddress(), prefix));
+                }
+            }
+        } catch (SocketException | SecurityException ignored) { }
         return result;
     }
 
@@ -183,6 +232,16 @@ final class WifiNetwork {
         try { connectivity.registerDefaultNetworkCallback(defaultChanges, handler); }
         catch (RuntimeException error) { connectivity.unregisterNetworkCallback(changes); throw error; }
         watching = true;
+        if (observed.hotspot != null) {
+            hotspotCheck = new Runnable() {
+                public void run() {
+                    if (current != observed) return;
+                    if (!observed.hotspotAvailable()) lost(observed, "本机热点已关闭或地址已变化，请重新连接");
+                    else handler.postDelayed(this, 2000);
+                }
+            };
+            handler.postDelayed(hotspotCheck, 2000);
+        }
     }
     private void lost(Route route, String reason) {
         if (route == null || current != route) return;
@@ -190,7 +249,7 @@ final class WifiNetwork {
         listener.lost(route.generation, route.target, "目标 " + route.target + "，路由：" + route.describe() + "。" + reason);
     }
     private void defaultChanged(Route route, Network network, NetworkCapabilities capabilities) {
-        if (current != route || route.network == null) return;
+        if (current != route) return;
         if (route.transport.equals("vpn") && !route.network.equals(network)) lost(route, "系统默认网络已变化，请重新连接");
         else if (!route.transport.equals("vpn") && capabilities != null && capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
             lost(route, "系统已启用 VPN，已恢复系统路由；请重新连接以使用 VPN 路径");
@@ -204,6 +263,7 @@ final class WifiNetwork {
     private static boolean emulator() { return Build.FINGERPRINT.startsWith("generic") || Build.FINGERPRINT.startsWith("google/sdk_gphone") || Build.MODEL.contains("sdk_gphone") || Build.MODEL.contains("Android SDK built for"); }
     private static String label(String transport) {
         if (transport.equals("wifi")) return "Wi-Fi";
+        if (transport.equals("hotspot")) return "本机热点";
         if (transport.equals("vpn")) return "系统 VPN";
         if (transport.equals("ethernet")) return "模拟器以太网";
         if (transport.equals("loopback")) return "本机回环";
@@ -223,31 +283,43 @@ final class NetworkBinding<N> {
     interface Binder<N> { N bound(); boolean bind(N network); }
     static final class Candidate<N> {
         final N network; final boolean wifi, vpn, ethernet, connected;
-        final String ssid, ip4; final int prefix;
+        final String ssid, ip4, hotspotInterface; final int prefix;
         Candidate(N network, boolean wifi, boolean vpn, boolean ethernet, boolean connected, String ssid, String ip4, int prefix) {
             this.network = network; this.wifi = wifi; this.vpn = vpn; this.ethernet = ethernet; this.connected = connected;
-            this.ssid = ssid; this.ip4 = ip4; this.prefix = prefix;
+            this.ssid = ssid; this.ip4 = ip4; this.prefix = prefix; this.hotspotInterface = null;
         }
-        String transport() { return vpn ? "vpn" : wifi ? "wifi" : ethernet ? "ethernet" : "unknown"; }
+        Candidate(String hotspotInterface, String ip4, int prefix) {
+            this.network = null; this.wifi = this.vpn = this.ethernet = false; this.connected = true;
+            this.ssid = ""; this.ip4 = ip4; this.prefix = prefix; this.hotspotInterface = hotspotInterface;
+        }
+        String transport() { return vpn ? "vpn" : hotspotInterface != null ? "hotspot" : wifi ? "wifi" : ethernet ? "ethernet" : "unknown"; }
     }
-    static <N> Candidate<N> select(List<Candidate<N>> values, N active, String target, boolean emulator) throws IOException {
+    static <N> Candidate<N> preferred(List<Candidate<N>> values, N active, String target) {
         for (Candidate<N> value : values) if (value.connected && value.vpn && Objects.equals(value.network, active)) return value;
         Candidate<N> selected = null; int best = -1;
-        for (Candidate<N> value : values) if (value.connected && value.wifi && !value.vpn) {
-            int score = subnet(value.ip4, target, value.prefix) ? 100 + value.prefix : Objects.equals(value.network, active) ? 1 : 0;
+        for (Candidate<N> value : values) if (value.connected && !value.vpn && (value.wifi || value.hotspotInterface != null)) {
+            boolean hotspot = value.hotspotInterface != null;
+            boolean match = subnet(value.ip4, target, value.prefix, hotspot);
+            if (hotspot && !target.isEmpty() && !match) continue;
+            int score = match ? 100 + value.prefix : hotspot ? 0 : Objects.equals(value.network, active) ? 2 : 1;
             if (score > best) { best = score; selected = value; }
         }
+        return selected;
+    }
+    static <N> Candidate<N> select(List<Candidate<N>> values, N active, String target, boolean emulator) throws IOException {
+        Candidate<N> selected = preferred(values, active, target);
         if (selected != null) return selected;
         if (emulator) for (Candidate<N> value : values) if (value.connected && value.ethernet && !value.vpn && Objects.equals(value.network, active)) return value;
-        throw new IOException("未找到已连接的 Wi-Fi 网络；未使用其它网络连接目标 " + target);
+        throw new IOException("未找到可用的 Wi-Fi 或匹配的本机热点，请检查鸭子当前 IP " + target);
     }
-    private static boolean subnet(String a, String b, int prefix) {
+    private static boolean subnet(String a, String b, int prefix, boolean hotspot) {
         if (a.isEmpty() || prefix < 1 || prefix > 32) return false;
         String[] left = a.split("\\."), right = b.split("\\.");
         if (left.length != 4 || right.length != 4) return false;
         long x = 0, y = 0;
         for (int i = 0; i < 4; i++) { x = (x << 8) | Integer.parseInt(left[i]); y = (y << 8) | Integer.parseInt(right[i]); }
         long mask = (0xffffffffL << (32 - prefix)) & 0xffffffffL;
+        if (hotspot && (x == y || y == (x & mask) || y == (x | (0xffffffffL ^ mask)))) return false;
         return (x & mask) == (y & mask);
     }
     private final Binder<N> binder;
