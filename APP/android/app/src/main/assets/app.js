@@ -3,8 +3,8 @@
   const $ = id => document.getElementById(id);
   const C = window.DuckCore;
   const state = {
-    online: false, ble: false, connecting: false, scanning: false, devices: [], mode: 'web', signallingPort: 8443, foreground: true,
-    settings: C.settings(), host: '', name: '', serial: '', bleSerial: '', network: {},
+    online: false, ble: false, connecting: false, scanning: false, scanAt: 0, devices: [], mode: 'web', signallingPort: 8443, foreground: true,
+    settings: C.settings(), host: '', name: '', serial: '', bleSerial: '', bleAddress: '', network: {},
     phoneNetwork: null, phoneReason: '', duckNetworkAt: 0, networkSource: '', networkError: null,
     connectionPhase: '', discoveryWarning: '', connectionRoute: null, loginEpoch: null,
     networkBinding: null, connectionPin: '',
@@ -66,7 +66,7 @@
     if (event.type === 'scanResult' && state.scanning) {
       state.devices = C.rankDevices([ ...state.devices, ...(event.devices || (event.device ? [event.device] : [])) ]);
       $('scanStatus').textContent = `正在扫描 · 发现 ${state.devices.length} 只`;
-    } else if (event.type === 'scanDone') finishScan(event.devices);
+    } else if (event.type === 'scanDone') finishScan(event.devices, event.error || (event.cancelled ? '扫描已取消' : ''));
     else if (event.type === 'phoneSpeech') {
       if (!phoneSpeechTask || event.session !== phoneSpeechTask.session || !state.foreground) return;
       if (phoneSpeechTask.released && event.state !== 'processing') return;
@@ -75,7 +75,10 @@
       renderPhoneSpeech();
     }
     else if (event.type === 'updateProgress') { updater?.progress(event.progress); }
-    else if (event.type === 'disconnected') { state.ble = false; renderConnection(); }
+    else if (event.type === 'disconnected') {
+      state.ble = false; state.bleAddress = ''; state.scanAt = 0; renderConnection();
+      if ($('deviceDialog').open && !state.scanning && !state.connecting) renderDevices();
+    }
     else if (event.type === 'networkLost') {
       if (state.powerBusy) { closeRtc(); state.online = false; renderConnection(); return; }
       const retry = (state.online || webReconnect) && !updater?.applying;
@@ -196,13 +199,18 @@
     $('disconnectDevice').disabled = !state.online && !state.ble && !state.networkBinding && !webReconnect;
 
     $('scanDevices').disabled = state.scanning || state.connecting;
-    $('retryNetwork').disabled = !state.host || (state.loginEpoch !== null && !webReconnect) || state.wifiBusy;
+    for (const id of ['reconnectWifi', 'dialogReconnectWifi']) {
+      $(id).disabled = !state.ble || state.wifiBusy || state.connecting || state.powerBusy || updating
+        || servos.calibrating || Boolean(state.modelTask) || (state.loginEpoch !== null && !webReconnect);
+    }
+    $('retryNetwork').disabled = (!state.ble && !state.host) || (state.loginEpoch !== null && !webReconnect) || state.wifiBusy;
     for (const id of ['saveWifi', 'refreshDuckWifi']) $(id).disabled = !state.ble || state.wifiBusy;
+    if (state.wifiBusy) $('disconnectDevice').disabled = true;
     for (const item of document.querySelectorAll('.wifi-switch')) item.disabled = !state.ble || state.wifiBusy || item.classList.contains('current');
     for (const item of document.querySelectorAll('.wifi-forget')) item.disabled = state.wifiBusy;
     for (const id of ['skipWifi', 'closeWifiDialog']) $(id).disabled = state.wifiBusy;
     for (const id of ['wifiSsid', 'wifiPassword']) $(id).disabled = state.wifiBusy;
-    document.querySelectorAll('.device-button').forEach(item => { item.disabled = state.connecting; });
+    document.querySelectorAll('.device-button').forEach(item => { item.disabled = state.connecting || item.classList.contains('selected'); });
     const limited = state.mode === 'web';
     const capabilities = webBackend && webBackend.capabilities || {};
     const modelWrites = state.online && (!limited || capabilities.modelsManage)
@@ -245,7 +253,7 @@
     if (state.powerBusy) {
       document.querySelectorAll('[data-online], [data-ble], .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
       for (const id of ['openDevices', 'bannerConnect', 'scanDevices', 'retryNetwork', 'lanConnect', 'disconnectDevice', 'confirmPower', 'cancelPower']) $(id).disabled = true;
-    } else for (const id of ['openDevices', 'bannerConnect', 'lanConnect', 'confirmPower', 'cancelPower']) $(id).disabled = false;
+    } else for (const id of ['openDevices', 'bannerConnect', 'lanConnect', 'confirmPower', 'cancelPower']) $(id).disabled = state.wifiBusy;
     if (updating) {
       document.querySelectorAll('[data-online], [data-ble], .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
       for (const id of ['openDevices', 'bannerConnect', 'scanDevices', 'retryNetwork', 'lanConnect', 'disconnectDevice']) $(id).disabled = true;
@@ -285,7 +293,7 @@
   }
   function renderConnection() {
     $('duckName').textContent = state.name || '口袋遥控器';
-    $('connectionLabel').textContent = state.online ? '已连接' : webReconnect ? `自动重连 ${webReconnect.attempts}/10` : state.ble ? '蓝牙已连接' : '连接鸭子';
+    $('connectionLabel').textContent = state.online ? '已连接' : webReconnect?.waiting ? '等待 Wi-Fi' : webReconnect ? `自动重连 ${webReconnect.attempts}/10` : state.ble ? '蓝牙已连接' : '连接鸭子';
     $('connectionDot').className = 'dot' + (state.online ? ' online' : state.ble ? ' busy' : '');
     $('connectionBanner').hidden = state.online;
     $('systemBle').textContent = state.ble ? '已连接' : '未连接';
@@ -408,25 +416,31 @@
     cancelWebReconnect();
     state.scanning = true; state.devices = [];
     $('scanStatus').textContent = '正在扫描 · 3 秒';
-    empty($('deviceList'), '正在寻找附近的 DUCK…');
+    if (state.ble && state.bleAddress) renderDevices();
+    else empty($('deviceList'), '正在寻找附近的 DUCK…');
     renderEnabled();
     try {
       const result = await native('scan', {}, 20000);
       if (result && Array.isArray(result.devices) && state.scanning) finishScan(result.devices);
     } catch (error) {
-      state.scanning = false; renderEnabled();
-      $('scanStatus').textContent = '扫描未完成';
-      empty($('deviceList'), explain(error));
+      finishScan([], explain(error));
     }
   }
-  function finishScan(devices) {
+  function finishScan(devices, error = '') {
     if (!state.scanning) return;
     state.scanning = false;
+    state.scanAt = Date.now();
     state.devices = C.rankDevices(devices || state.devices);
-    $('scanStatus').textContent = `扫描结束 · ${state.devices.length} 只鸭子`;
+    renderDevices(error);
+  }
+  function renderDevices(error = '') {
+    const active = state.ble && state.bleAddress ? { address: state.bleAddress, name: state.name } : null;
+    const rows = C.rankDevices(state.devices, active);
+    if (!state.scanning) $('scanStatus').textContent = error ? '扫描未完成' : `共 ${rows.length} 只鸭子`;
     const list = $('deviceList'); list.replaceChildren();
-    if (!state.devices.length) empty(list, '未发现 DUCK\n请确认鸭子已开机且蓝牙可用，再次扫描。');
-    for (const device of state.devices) {
+    if (error) empty(list, error);
+    else if (!rows.length) empty(list, '未发现 DUCK\n请确认鸭子已开机且蓝牙可用，再次扫描。');
+    for (const device of rows) {
       const item = button(list, '', 'device-button', async () => {
         const checkUpdateOnConnect = checkAfterBle;
         cancelWebReconnect();
@@ -443,7 +457,11 @@
           closeRtc(); state.camera = false; cameraState('相机未开启'); renderConnection();
           const result = await native('connect', { address: device.address });
           if (selectionEpoch !== sessionEpoch) return;
-          state.ble = true; state.name = result.name || result.system && result.system.name || device.name;
+          // The previous duck was absent from the last scan while its BLE link was open.
+          if (state.bleAddress && state.bleAddress !== device.address) state.scanAt = 0;
+          state.bleAddress = result.address || device.address;
+          state.devices = state.devices.filter(d => d.address !== state.bleAddress);
+          state.mode = state.settings.connectionMode; state.ble = true; state.name = result.name || result.system && result.system.name || device.name;
           state.bleSerial = state.serial = result.serial || result.system && result.system.serial || '';
           setDuckNetwork(result.network || result.net || {}, '蓝牙');
           state.host = result.host || firstIp(state.network);
@@ -456,7 +474,7 @@
           }
           await readPhoneNetwork(false);
           if (selectionEpoch !== sessionEpoch || $('wifiDialog').open) return;
-          if (ssidMismatch()) { openWifiDialog(networkComparison()); return; }
+          if (ssidMismatch() || phoneNeedsWifi()) { openWifiDialog(networkComparison()); return; }
           if (state.host) {
             try { await login(state.host); $('deviceDialog').close(); }
             catch (error) {
@@ -465,15 +483,25 @@
             }
           } else openWifiDialog(networkComparison());
           $('deviceHelp').textContent = '蓝牙已连接，可在设置中修改名称和 Wi-Fi。';
-        } finally { state.connecting = false; renderEnabled(); }
+        } finally {
+          state.connecting = false; renderEnabled();
+          if (state.ble && !state.online && $('wifiDialog').open) resumePairedWifi();
+        }
       });
       const icon = document.createElement('span'); icon.className = 'device-icon'; icon.textContent = '◉';
       const label = document.createElement('div');
       const name = document.createElement('strong'); name.textContent = device.name;
       const address = document.createElement('small'); address.textContent = device.address;
-      const rssi = document.createElement('div'); rssi.className = 'rssi'; rssi.textContent = `${device.rssi} dBm`;
-      const quality = document.createElement('small'); quality.textContent = device.rssi > -60 ? '信号强' : device.rssi > -80 ? '信号中' : '信号弱';
-      rssi.append(quality); label.append(name, address); item.append(icon, label, rssi);
+      const rssi = document.createElement('div'); rssi.className = 'rssi';
+      if (device.connected) {
+        item.classList.add('selected');
+        rssi.textContent = '蓝牙已连接';
+      } else {
+        rssi.textContent = `${device.rssi} dBm`;
+        const quality = document.createElement('small'); quality.textContent = device.rssi > -60 ? '信号强' : device.rssi > -80 ? '信号中' : '信号弱';
+        rssi.append(quality);
+      }
+      label.append(name, address); item.append(icon, label, rssi);
     }
     renderEnabled();
   }
@@ -493,16 +521,22 @@
   }
   function suggestedSsid() { return onHotspot() ? '' : phoneSsid() || duckSsid() || state.wifiTarget || ''; }
   function ssidMismatch() { return Boolean(!onHotspot() && duckSsid() && phoneSsid() && state.phoneNetwork.connected !== false && duckSsid() !== phoneSsid()); }
+  function phoneNeedsWifi() {
+    // Android selects the phone hotspot for matching clients, even with cellular uplink.
+    return state.phoneNetwork?.transport === 'cellular' && state.phoneNetwork.target === phoneTarget();
+  }
   function networkComparison() {
     if (onHotspot()) return state.online ? '已通过本机热点连接鸭子，控制通道已验证。' : '将通过本机热点验证控制连接，请保持热点开启。';
     if (duckNeedsWifi()) return '可通过蓝牙让鸭子连接本机热点或 Wi-Fi，等待鸭子取得 IP。';
+    if (phoneNeedsWifi()) return '鸭子已联网，手机没有到它的 Wi-Fi 路由。请让手机加入鸭子的网络，或把鸭子切到本机热点。';
     if (ssidMismatch()) return '手机与鸭子连接的 Wi-Fi 不同，仍可通过蓝牙给鸭子配网。';
     if (duckSsid() && phoneSsid()) return state.online ? 'Wi-Fi 名称相同；控制通道已实际验证连通。' : 'Wi-Fi 名称相同，但不代表处于同一局域网或一定互通；将继续验证真实控制通道。';
     return '手机 Wi-Fi 名称未知，不据此判断是否同网；鸭子网络信息仍可通过蓝牙查看。';
   }
   function setDuckNetwork(value, source) {
     if (!value || typeof value !== 'object') return;
-    state.network = { ...state.network, ...value };
+    // net.status is a snapshot. An ESP32 waiting for DHCP omits both ssid and ip4.
+    state.network = source === '蓝牙' ? { ...value } : { ...state.network, ...value };
     state.duckNetworkAt = Date.now(); state.networkSource = source;
     const ip = firstIp(state.network);
     // A network report must not retarget an active control session, including an empty IP.
@@ -522,7 +556,7 @@
     for (const id of ['phoneWifiName', 'dialogPhoneSsid']) $(id).textContent = phone;
     for (const id of ['phoneWifiAddress', 'dialogPhoneNetwork']) $(id).textContent = phoneAddress;
     $('systemWifi').textContent = duck;
-    $('systemIp').textContent = firstIp(state.network) || state.host || '—';
+    $('systemIp').textContent = firstIp(state.network) || (state.ble && !state.online ? '' : state.host) || '—';
     $('duckNetworkUpdated').textContent = state.duckNetworkAt ? `鸭子信息最近由${state.networkSource}读取：${new Date(state.duckNetworkAt).toLocaleTimeString()}` : '鸭子网络信息尚未读取';
     $('networkComparison').textContent = networkComparison() + (state.loginEpoch !== null ? ` 正在验证：${state.connectionPhase}。` : '');
     $('wifiComparison').textContent = `鸭子：${duck} · ${duckAddress}。手机：${phone}。${state.phoneReason || networkComparison()}`;
@@ -588,8 +622,17 @@
     }
     renderConnection();
   }
+  function pairedEsp32() {
+    return state.ble && /^[0-9a-f]{12}$/i.test(state.bleSerial || '');
+  }
+  function resumePairedWifi() {
+    if (pairedEsp32() && !state.online && !webReconnect && state.loginEpoch === null
+        && !$('deviceDialog').open && state.settings.connectionMode === 'web') beginWebReconnect();
+  }
   function beginWebReconnect(error, rtcOnly = false) {
-    if (state.powerBusy || state.connecting || state.scanning || state.wifiBusy || updater?.applying || !validHost(state.host)) return;
+    const paired = !rtcOnly && pairedEsp32() && state.mode === 'web'
+      && (!state.serial || state.serial.toUpperCase() === state.bleSerial.toUpperCase());
+    if (state.powerBusy || state.connecting || state.scanning || state.wifiBusy || updater?.applying || (!paired && !validHost(state.host))) return;
     let attempts = 0;
     if (webReconnect) {
       if (rtcOnly || !webReconnect.rtcOnly) return;
@@ -598,12 +641,12 @@
       cancelWebReconnect();
     }
     const target = state.host, preview = state.camera, mode = state.mode, pin = state.connectionPin;
-    const serial = webBackend?.directJoystick ? webBackend.info.serial : '';
+    const serial = webBackend?.directJoystick ? webBackend.info.serial : paired ? state.bleSerial : '';
     if (!rtcOnly) disconnectLan(false, true);
     else { resetPads(); servos.disconnect(); }
     if (error) networkFailure(error, '控制连接中断', target);
     const task = webReconnect = { host: target, serial, mode, pin, preview, rtcOnly, attempts, timer: null, inFlight: false };
-    const schedule = () => {
+    const schedule = (waiting = false) => {
       if (webReconnect !== task) return;
       if (task.attempts >= 10) {
         cancelWebReconnect();
@@ -611,9 +654,10 @@
         toast('自动重连 10 次未成功，已停止。', true);
         return;
       }
-      state.connectionPhase = `2 秒后自动重连 ${task.attempts + 1}/10；点击连接或扫描可取消`;
+      task.waiting = waiting;
+      state.connectionPhase = waiting ? '等待 Wi-Fi 恢复' : `2 秒后自动重连 ${task.attempts + 1}/10；点击连接或扫描可取消`;
       renderConnection();
-      task.timer = setTimeout(attempt, 2000);
+      task.timer = setTimeout(attempt, waiting ? 5000 : 2000);
     };
     const attempt = async () => {
       if (webReconnect !== task) return;
@@ -626,19 +670,28 @@
           rtc.connect(task.host, state.signallingPort);
           await rtc.waitOpen();
         } else {
-          // Only ask the same paired ESP32 for a new address after a failed attempt.
-          if (task.serial && task.attempts % 3 === 2 && state.ble && state.bleSerial.toUpperCase() === task.serial.toUpperCase()) {
-            const report = await native('bleRpc', { method: 'net.status', params: {} }, 2500).catch(() => null);
+          // Never try the previous lease while BLE says the paired duck has no IP.
+          if (paired && !state.ble && !validHost(task.host)) { cancelWebReconnect(); return; }
+          if (paired && state.ble) {
+            if (state.bleSerial.toUpperCase() !== task.serial.toUpperCase()) { cancelWebReconnect(); return; }
+            const report = await native('bleRpc', { method: 'net.status', params: {} }, 8000);
             if (webReconnect !== task) return;
-            if (!state.foreground || document.hidden) { task.attempts--; schedule(); return; }
-            if (state.ble && state.bleSerial.toUpperCase() === task.serial.toUpperCase() && report?.state === 'connected' && validHost(firstIp(report))) {
-              task.host = firstIp(report); setDuckNetwork(report, '蓝牙');
+            if (!state.ble || state.bleSerial.toUpperCase() !== task.serial.toUpperCase()) { cancelWebReconnect(); return; }
+            setDuckNetwork(report, '蓝牙');
+            task.host = firstIp(report);
+            if (validHost(task.host)) await readPhoneNetwork(false);
+            if (webReconnect !== task) return;
+            if (!state.ble || state.bleSerial.toUpperCase() !== task.serial.toUpperCase()) { cancelWebReconnect(); return; }
+            if (!state.foreground || document.hidden || duckNeedsWifi() || !validHost(task.host) || ssidMismatch() || phoneNeedsWifi()) {
+              task.attempts--; schedule(true); return;
             }
           }
+          if (!validHost(task.host)) { cancelWebReconnect(); return; }
           await login(task.host, task.pin, task.mode, task);
         }
         if (webReconnect !== task) return;
         cancelWebReconnect(false);
+        if (paired && $('wifiDialog').open && !state.wifiSsidEdited && !$('wifiPassword').value) $('wifiDialog').close();
         if (task.preview) setCamera(true);
         toast('控制连接已恢复；运动保持归零，请重新操作。');
       } catch (failure) {
@@ -704,27 +757,87 @@
     renderNetwork(); renderEnabled();
   }
   async function refreshDuckNetwork() {
+    const epoch = sessionEpoch, device = state.bleSerial;
     const value = await native('bleRpc', { method: 'net.status', params: {} });
+    if (epoch !== sessionEpoch || !state.ble || device !== state.bleSerial) throw new Error('蓝牙连接已切换');
     setDuckNetwork(value, '蓝牙'); renderConnection();
     return value;
   }
-  async function retryNetwork() {
-    cancelWebReconnect();
-    if (state.ble) {
-      try { await refreshDuckNetwork(); }
-      catch (error) { networkFailure(error, '蓝牙网络状态读取'); throw error; }
-    }
+  async function connectReportedWifi(report, device) {
     await readPhoneNetwork(false);
-    if (state.ble && (duckNeedsWifi() || ssidMismatch())) { openWifiDialog(networkComparison()); return; }
-    const paired = state.ble && /^[0-9a-f]{12}$/i.test(state.bleSerial || '') && !state.online && state.mode === 'web';
-    const host = (paired && firstIp(state.network)) || state.host || $('hostInput').value.trim();
-    if (!host) { if (state.ble) openWifiDialog(networkComparison()); else throw new Error('请先填写鸭子 IP'); return; }
+    if (!state.ble || state.bleSerial !== device || firstIp(state.network) !== firstIp(report))
+      throw new Error('蓝牙设备或 IP 已变化，请刷新网络状态');
+    if (ssidMismatch() || phoneNeedsWifi()) {
+      state.wifiMessage = `鸭子已连接「${report.ssid}」 · IP ${firstIp(report)}。${networkComparison()}`;
+      renderNetwork();
+      return;
+    }
+    state.wifiMessage = '正在验证局域网控制连接…'; renderNetwork();
+    await login(firstIp(report), '', state.settings.connectionMode);
+    state.wifiMessage = 'Wi-Fi 和遥控已连接';
+    if ($('wifiDialog').open) $('wifiDialog').close();
+    toast(state.wifiMessage);
+  }
+  async function reconnectWifi() {
+    if (!state.ble || state.wifiBusy) return;
+    const device = state.bleSerial;
+    cancelWebReconnect();
+    state.wifiBusy = true; state.wifiMessageError = false;
+    state.wifiMessage = '正在通过蓝牙读取鸭子的 Wi-Fi…';
+    renderNetwork(); renderEnabled();
+    try {
+      let report = await refreshDuckNetwork();
+      if (state.online && rtc.isOpen() && !duckNeedsWifi() && state.host === firstIp(report) && Date.now() - state.lastStatusAt < 6500) {
+        toast('Wi-Fi 和遥控已连接'); state.wifiMessage = 'Wi-Fi 和遥控已连接'; return;
+      }
+      await disconnectLan();
+      if (!state.ble || state.bleSerial !== device) throw new Error('蓝牙连接已切换');
+      if (duckNeedsWifi() && pairedEsp32()) {
+        state.wifiMessage = '正在查找鸭子保存的 Wi-Fi…'; renderNetwork();
+        const scan = await native('bleRpc', { method: 'net.scan', params: {} });
+        report = await refreshDuckNetwork();
+        if (duckNeedsWifi()) {
+          const ssid = scan.networks?.find(ap => ap.saved === true && ap.ssid)?.ssid;
+          if (!ssid) throw new Error('未找到鸭子保存的 Wi-Fi，请开启对应热点或修改鸭子 Wi-Fi');
+          state.wifiMessage = `正在重连「${ssid}」…`; renderNetwork();
+          const result = await native('bleRpc', { method: 'net.connect', useDeviceProfile: true, params: { ssid } });
+          report = await refreshDuckNetwork();
+          if (result.outcome !== 'connected' || report.ssid !== ssid)
+            throw new Error('鸭子未能重新接入保存的 Wi-Fi，请检查热点或重新配网');
+        }
+      }
+      if (duckNeedsWifi() || !validHost(firstIp(report))) throw new Error('鸭子还未取得 IP，请检查热点或修改鸭子 Wi-Fi');
+      await connectReportedWifi(report, device);
+      if (!state.online) toast(state.wifiMessage);
+    } catch (error) {
+      state.wifiMessage = explain(error); state.wifiMessageError = true;
+      networkFailure(error, '重连 Wi-Fi', firstIp(state.network)); toast(state.wifiMessage, true);
+    } finally {
+      state.wifiBusy = false; renderNetwork(); renderEnabled();
+      if (state.bleSerial === device) resumePairedWifi();
+    }
+  }
+  for (const id of ['reconnectWifi', 'dialogReconnectWifi'])
+    $(id).onclick = () => busy($(id), reconnectWifi);
+  async function retryNetwork() {
+    if (state.ble) {
+      if (!$('reconnectWifi').disabled) await reconnectWifi();
+      return;
+    }
+    cancelWebReconnect();
+    await readPhoneNetwork(false);
+    const host = state.host || $('hostInput').value.trim();
+    if (!host) throw new Error('请先填写鸭子 IP');
     await login(host, '', state.mode);
   }
   function openDevices() {
     checkAfterBle = false;
     cancelWebReconnect(); resetPads(); webBackend?.cancelMouth(); servos.release();
     if (!$('deviceDialog').open) $('deviceDialog').showModal();
+    if (!state.scanning && !state.connecting) {
+      if (!state.scanAt || Date.now() - state.scanAt > 15000) scan();
+      else renderDevices();
+    }
   }
   $('openDevices').onclick = openDevices;
   $('bannerConnect').onclick = openDevices;
@@ -745,6 +858,7 @@
     state.network = {}; state.duckNetworkAt = 0; state.networkError = null; state.wifiTarget = ''; state.networkBinding = null;
     cameraState('相机未开启'); renderConnection(); renderStatus();
     $('deviceHelp').textContent = '连接已断开，可再次选择鸭子。';
+    if ($('deviceDialog').open && !state.scanning) scan();
   });
   $('lanConnect').onclick = () => busy($('lanConnect'), async () => {
     const pin = $('lanPin').value.trim();
@@ -754,7 +868,7 @@
   $('connectionMode').onchange = () => { $('lanPin').disabled = $('connectionMode').value !== 'service'; };
   $('readPhoneWifi').onclick = () => busy($('readPhoneWifi'), async () => {
     await readPhoneNetwork(true);
-    if (state.ble && ssidMismatch()) openWifiDialog(networkComparison());
+    if (state.ble && (ssidMismatch() || phoneNeedsWifi())) openWifiDialog(networkComparison());
   });
   $('openWifiSettings').onclick = () => busy($('openWifiSettings'), () => native('openWifiSettings'));
   $('networkPhoneSettings').onclick = () => busy($('networkPhoneSettings'), () => native('openWifiSettings'));
@@ -780,6 +894,7 @@
     if (state.wifiBusy || !state.ble) return;
     const device = state.bleSerial;
     const useSaved = savedSsid !== undefined;
+    let resume = false;
     const ssid = useSaved ? savedSsid : $('wifiSsid').value;
     const psk = useSaved ? '' : $('wifiPassword').value;
     $('wifiPassword').value = '';
@@ -811,30 +926,25 @@
         const reasons = { bad_key: 'Wi-Fi 密码不正确，请重新输入', not_found: '鸭子未发现此 Wi-Fi，请核对名称或靠近路由器', timeout: '连接或获取 IP 超时，可以重试', unsupported: '此 Wi-Fi 的安全类型暂不支持' };
         throw new Error(reasons[result && result.reason] || '鸭子未连接到所选 Wi-Fi，请核对信息后重试');
       }
+      resume = !report || report.state !== 'connected' || !firstIp(report);
       if (report?.state !== 'connected' || report.ssid !== ssid || !firstIp(report))
         throw new Error('尚未确认鸭子已连接目标 Wi-Fi 并取得 IP，请刷新鸭子网络状态');
-      state.wifiMessage = `鸭子已连接「${ssid}」 · IP ${firstIp(report)}。手机网络未更改。`;
+      resume = true;
       $('skipWifi').textContent = '完成';
-      if (result.profileWarning) { state.wifiMessage += '本机保存失败，下次需重新输入。'; return; }
-      // Quick switching is BLE-only. It must work even when the phone hosts the hotspot.
-      if (useSaved) return;
-      await readPhoneNetwork(false);
-      if (!state.ble || state.bleSerial !== device || firstIp(state.network) !== firstIp(report)) return;
-      if (!onHotspot() && (phoneSsid() !== ssid || !state.phoneNetwork.connected)) return;
-      state.wifiMessage = '鸭子网络已更新，正在验证局域网控制连接…'; renderNetwork();
-      try {
-        await login(firstIp(report), '', state.settings.connectionMode);
-        $('wifiDialog').close(); toast('鸭子 Wi-Fi 已更新，控制通道已连接');
-      } catch (error) {
-        state.wifiMessage = `鸭子 Wi-Fi 已更新，但局域网连接未完成：${explain(error)}。可暂不修改后重试，或检查手机网络。`;
+      try { await connectReportedWifi(report, device); }
+      catch (error) {
+        state.wifiMessage = `鸭子已接入「${ssid}」，遥控尚未连通。${explain(error)}`;
         state.wifiMessageError = true;
       }
+      if (result.profileWarning) toast('本机保存 Wi-Fi 失败，下次需重新输入', true);
+      if (!state.online) state.wifiSsidEdited = false;
     } catch (error) {
       state.wifiMessage = explain(error); state.wifiMessageError = true;
       networkFailure(error, '蓝牙 Wi-Fi 配网');
     } finally {
       $('wifiPassword').value = ''; state.wifiBusy = false; renderNetwork(); renderEnabled();
       if ($('wifiDialog').open) $('wifiResult').scrollIntoView({block: 'nearest'});
+      if (resume && state.bleSerial === device) resumePairedWifi();
     }
   }
   $('wifiForm').onsubmit = event => { event.preventDefault(); saveWifi(); };
@@ -2028,7 +2138,7 @@
       const info = await native('appInfo', {}, 10000);
       $('appVersion').textContent = info.version || info.versionName || 'Android';
     } catch (error) { toast(explain(error), true); }
-    openDevices(); scan();
+    openDevices();
   }
   start();
 })();

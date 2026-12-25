@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
     private volatile int motionEpoch = 0;
     private volatile int connectionEpoch = 0;
     private final java.util.concurrent.atomic.AtomicLong controlSequence = new java.util.concurrent.atomic.AtomicLong();
-    private String serial = "default", lastAddress = "";
+    private String serial = "default", lastAddress = "", bleHost = "";
     private JSONObject permissionRequest;
     private volatile UploadRequest uploadRequest;
     private Uri selectedUpload;
@@ -97,7 +97,10 @@ public final class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient());
         WebView.setWebContentsDebuggingEnabled((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0);
         web.addJavascriptInterface(new Bridge(), "DuckNative");
-        ble = new DuckBle(this, this::event);
+        ble = new DuckBle(this, message -> {
+            if ("disconnected".equals(message.optString("type"))) main.post(() -> bleHost = "");
+            event(message);
+        });
         phoneSpeech = new PhoneSpeech(this, main, new PhoneSpeech.Listener() {
             public boolean current(int generation) { return foreground && !isDestroyed() && generation == connectionEpoch && !connectionMode.isEmpty(); }
             public void event(String session, String state, String text) {
@@ -227,13 +230,13 @@ public final class MainActivity extends Activity {
                     release();
                     wifiNetwork.clear(); route = null;
                     final int generation = ++connectionEpoch;
-                    token = ""; host = ""; connectionMode = ""; motionEpoch++;
+                    token = ""; host = ""; bleHost = ""; connectionMode = ""; motionEpoch++;
                     ble.stopScan();
                     work(bluetooth, r, () -> {
                         JSONObject result = ble.connect(r.getString("address"));
                         return onMain(() -> {
                             if (generation != connectionEpoch) throw new IllegalStateException("连接已切换，请重新选择设备");
-                            host = cleanHost(result.optString("host", ""), true);
+                            host = bleHost = cleanHost(result.optString("host", ""), true);
                             serial = result.optString("serial", r.getString("address"));
                             lastAddress = r.getString("address");
                             getPreferences(MODE_PRIVATE).edit().putString("lastAddress", lastAddress).apply();
@@ -243,7 +246,7 @@ public final class MainActivity extends Activity {
                 }
                 case "disconnect":
                     cancelPhoneSpeech("连接已断开，已取消本次语音");
-                    release(); connectionEpoch++; wifiNetwork.clear(); route = null; ble.disconnect(); host = ""; token = ""; connectionMode = ""; serial = "default";
+                    release(); connectionEpoch++; wifiNetwork.clear(); route = null; ble.disconnect(); host = ""; bleHost = ""; token = ""; connectionMode = ""; serial = "default";
                     answer(r, DuckBle.obj("ok", true), null); event(DuckBle.obj("type", "disconnected")); break;
                 case "wifiProfiles":
                 case "forgetWifiProfile": {
@@ -269,7 +272,12 @@ public final class MainActivity extends Activity {
                     }
                     final int generation = connectionEpoch;
                     work(bluetooth, r, () -> {
-                        if (method.equals("net.connect")) return provisionWifi(params, r.optBoolean("useSaved"), generation);
+                        if (method.equals("net.connect")) {
+                            if (!r.optBoolean("useDeviceProfile")) return provisionWifi(params, r.optBoolean("useSaved"), generation);
+                            // No password crosses the bridge or replaces a saved Android credential.
+                            if (generation != connectionEpoch) throw new IllegalStateException("连接已切换");
+                            return ble.rpc(method, DuckBle.obj("ssid", params.getString("ssid")), 110000);
+                        }
                         JSONObject value = ble.rpc(method, params, method.equals("update.apply") ? 3600000 : 110000);
                         if (method.equals("net.status")) {
                             String next = cleanHost(value.optString("ip4", ""), true);
@@ -277,6 +285,7 @@ public final class MainActivity extends Activity {
                                 if (generation != connectionEpoch) throw new IllegalStateException("连接已切换");
                                 // A discovery snapshot must not tear down a working LAN session.
                                 // Explicit login owns target changes, including a new DHCP address.
+                                bleHost = next;
                                 if (route == null && connectionMode.isEmpty()) host = next;
                                 return value;
                             });
@@ -292,7 +301,8 @@ public final class MainActivity extends Activity {
                     final String selected = cleanHost(r.optString("host", host), false);
                     release();
                     final int generation = ++connectionEpoch;
-                    if (!selected.equals(host)) { ble.disconnect(); serial = "default"; event(DuckBle.obj("type", "disconnected", "transport", "ble")); }
+                    // DHCP may change the paired duck's IP while the old route is still bound.
+                    if (!selected.equals(host) && !selected.equals(bleHost)) { ble.disconnect(); bleHost = ""; serial = "default"; event(DuckBle.obj("type", "disconnected", "transport", "ble")); }
                     host = selected; token = ""; connectionMode = ""; route = null;
                     final WifiNetwork.Route selectedRoute = wifiNetwork.acquire(generation, selected);
                     route = selectedRoute;
@@ -403,7 +413,7 @@ public final class MainActivity extends Activity {
                     getPreferences(MODE_PRIVATE).edit().putString("settings-" + serial, r.getJSONObject("value").toString()).apply();
                     answer(r, DuckBle.obj("ok", true), null); break;
                 case "loadSettings": answer(r, new JSONObject(getPreferences(MODE_PRIVATE).getString("settings-" + serial, "{}")), null); break;
-                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.34", "android", Build.VERSION.RELEASE), null); break;
+                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.36", "android", Build.VERSION.RELEASE), null); break;
                 case "pickUpload": {
                     if (uploadRequest != null) throw new IllegalStateException("已有文件正在选择或上传");
                     String kind = r.getString("kind");

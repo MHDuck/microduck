@@ -19,6 +19,7 @@
       <div class="card-heading"><h2>网络连接</h2><button class="text-button" id="editNetworkWifi" data-ble>修改鸭子 Wi-Fi</button></div>
       <dl class="info-list network-info"><div><dt>鸭子 Wi-Fi</dt><dd id="duckWifiName">未报告 SSID</dd></div><div><dt>鸭子状态 / IP</dt><dd id="duckWifiAddress">尚未读取</dd></div><div><dt>手机 Wi-Fi</dt><dd id="phoneWifiName">尚未读取</dd></div><div><dt>手机网络 / IP</dt><dd id="phoneWifiAddress">尚未读取</dd></div></dl>
       <p class="hint" id="duckNetworkUpdated"></p><p class="hint" id="networkComparison">蓝牙连接与局域网控制分别确认。</p><p class="hint" id="requestedWifi" hidden></p>
+      <button type="button" class="secondary full" id="reconnectWifi" data-ble>重连 Wi-Fi</button>
       <div class="network-error" id="networkError" hidden role="alert"><strong id="networkErrorTitle">局域网连接未完成</strong><p id="networkErrorMessage"></p><div class="network-actions"><button class="secondary" id="retryNetwork">重试连接</button><button class="secondary" id="fixNetworkWifi" data-ble>修改鸭子 Wi-Fi</button><button class="text-button" id="networkPhoneSettings">手机 Wi-Fi 设置</button></div></div>
       <details class="network-diagnostics" id="networkDiagnostics" hidden><summary>连接诊断</summary><p class="hint" id="networkDiscoveryWarning"></p></details>
     </article>
@@ -102,8 +103,9 @@
     </section>
   </main>
   <nav class="bottom-nav" aria-label="主导航"><button class="active" data-tab="control"><span>⌘</span>控制</button><button data-tab="features"><span>◈</span>功能</button><button data-tab="system"><span>◉</span>系统</button><button data-tab="settings"><span>⚙</span>设置</button></nav>
-  <dialog id="deviceDialog"><div class="sheet-handle"></div><div class="card-heading"><div><span class="eyebrow">NEARBY DUCKS</span><h2>连接你的鸭子</h2></div><button class="icon-button" id="closeDevices" aria-label="关闭">×</button></div><p class="hint">扫描 3 秒，结束后按信号强度固定排序。</p><div class="scan-heading"><span id="scanStatus">等待扫描</span><button class="secondary" id="scanDevices">↻ 再次扫描</button></div><div id="deviceList" class="device-list"><p class="empty">正在寻找附近的 DUCK…</p></div><p class="hint" id="deviceHelp">点选一只鸭子，即可通过蓝牙连接。</p><div class="button-row"><button class="secondary" id="disconnectDevice" disabled>断开连接</button><button class="text-button" id="showLan">改用局域网连接 →</button></div></dialog>
+  <dialog id="deviceDialog"><div class="sheet-handle"></div><div class="card-heading"><div><span class="eyebrow">NEARBY DUCKS</span><h2>连接你的鸭子</h2></div><button class="icon-button" id="closeDevices" aria-label="关闭">×</button></div><p class="hint">已连接的鸭子排在最前，附近的鸭子按信号强度排序。</p><div class="scan-heading"><span id="scanStatus">等待扫描</span><button class="secondary" id="scanDevices">↻ 再次扫描</button></div><div id="deviceList" class="device-list"><p class="empty">正在寻找附近的 DUCK…</p></div><p class="hint" id="deviceHelp">点选一只鸭子，即可通过蓝牙连接。</p><div class="button-row"><button class="secondary" id="disconnectDevice" disabled>断开连接</button><button class="text-button" id="showLan">改用局域网连接 →</button></div></dialog>
   <dialog id="wifiDialog" aria-labelledby="wifiDialogTitle"><div class="sheet-handle"></div><div class="card-heading"><div><span class="eyebrow">DUCK WI-FI</span><h2 id="wifiDialogTitle">修改鸭子的 Wi-Fi</h2></div><button class="icon-button" id="closeWifiDialog" aria-label="暂不修改">×</button></div>
+    <button type="button" class="secondary full" id="dialogReconnectWifi" data-ble>重连 Wi-Fi</button>
     <section id="wifiHistory" hidden>
       <h3>最近使用 <span id="wifiCount"></span></h3>
       <div id="wifiProfiles"></div>

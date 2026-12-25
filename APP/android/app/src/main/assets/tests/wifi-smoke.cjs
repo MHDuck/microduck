@@ -48,7 +48,7 @@ close(){this.readyState=3;}
 window.RTCPeerConnection=class{
 async setRemoteDescription(){} async createAnswer(){return{type:'answer',sdp:'fake'}} async addIceCandidate(){}
 async setLocalDescription(){setTimeout(()=>{if(this.closed)return;const dc=this.dc={label:'control',readyState:'connecting',send:text=>{for(const line of text.trim().split(/\r?\n/)){const r=JSON.parse(line);__rpcCalls.push(r);let result={accepted:true},error;
-if(r.method==='system.info')result={name:'测试鸭',serial:'wifi-test'};
+if(r.method==='system.info')result={name:'测试鸭',serial:__scenario.serial||'wifi-test'};
 else if(r.method==='robot.subscribe'){result={accepted:true,...__models};setTimeout(()=>dc.onmessage&&dc.onmessage({data:JSON.stringify({method:'robot.state',params:__state()})}),1);}
 else if(r.method==='robot.health'){if(__scenario.healthError)error={code:-32603,message:__scenario.healthError};else result={healthy:true,battery:{volts:7.5,percent:65},cpu_temp_c:45,motors:{max_c:38}};}
 else if(r.method==='robot.mode')result={mode:'walk'};
@@ -65,7 +65,7 @@ window.DuckNative={send:json=>{const r=JSON.parse(json);__calls.push(r);let resu
 if(r.op==='loadSettings')result={};
 if(r.op==='appInfo')result={version:'0.1.2 UI TEST'};
 if(r.op==='scan'){result={scanning:true};setTimeout(()=>duckNativeEvent({type:'scanDone',devices:[{address:'MOCK',name:'测试鸭',rssi:-35}]}),10);}
-if(r.op==='connect')result={name:'测试鸭',serial:'wifi-test',host:__scenario.duck.ip4||'',network:{...__scenario.duck}};
+if(r.op==='connect')result={name:'测试鸭',serial:__scenario.serial||'wifi-test',host:__scenario.duck.ip4||'',network:{...__scenario.duck}};
 if(r.op==='wifiInfo')result={...__scenario.phone};
 if(r.op==='wifiProfiles')result={ssids:__scenario.saved||[]};
 if(r.op==='forgetWifiProfile')result={ssids:__scenario.saved=__scenario.saved.filter(s=>s!==r.ssid)};
@@ -76,12 +76,13 @@ else result={host:r.host,mode:'web',signallingPort:8443,networkGeneration:++__ge
 }
 if(r.op==='bleRpc'){
 if(r.method==='net.status')result={...__scenario.duck};
+else if(r.method==='net.scan')result={networks:__scenario.networks||[]};
 else if(r.method==='net.connect'){
 if(__scenario.joinFailure)result={outcome:'failed',reason:__scenario.joinFailure};
 else{
   if(!__scenario.staleReport)__scenario.duck={state:'connected',ssid:r.params.ssid,ip4:__scenario.newIp||'192.168.5.77'};
   __scenario.saved=[r.params.ssid,...(__scenario.saved||[]).filter(s=>s!==r.params.ssid)].slice(0,5);
-  result={outcome:'connected',ssids:__scenario.saved};
+  result={outcome:'connected',ssids:__scenario.saved,profileWarning:__scenario.profileWarning};
 }
 }else error='Unexpected BLE method';
 }
@@ -232,7 +233,7 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     await screenshot('05-saved-networks');
     await evaluate(`__calls.length=0;wifiPassword.value='unrelated';const row=document.querySelector('.wifi-switch');row.click();row.click()`);
     await until(`!saveWifi.disabled && wifiResult.textContent.includes('192.168.5.77')`);
-    assert.deepEqual(await evaluate(`__calls.map(r=>r.method||r.op)`), ['net.connect','net.status']);
+    assert.deepEqual(await evaluate(`__calls.map(r=>r.method||r.op)`), ['net.connect','net.status','wifiInfo']);
     assert.deepEqual(await evaluate(`__calls[0].params`), {ssid:'手机热点'});
     assert.equal(await evaluate(`__calls[0].useSaved && !wifiPassword.value && !wifiResult.classList.contains('error')`), true);
     assert.equal(await evaluate(`dialogPhoneSsid.textContent`), '其他网络');
@@ -246,13 +247,49 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     await until(`!saveWifi.disabled && wifiResult.textContent.includes('尚未确认')`);
     await evaluate(`delete __scenario.staleReport;__scenario.newIp='192.168.3.130';document.querySelector('.wifi-switch').click()`);
     await until(`!saveWifi.disabled && wifiResult.textContent.includes('192.168.3.130')`);
-    assert.equal(await evaluate(`__calls.some(r=>['login','openWifiSettings','wifiInfo'].includes(r.op))`), false);
+    assert.equal(await evaluate(`__calls.some(r=>['login','openWifiSettings'].includes(r.op))`), false);
     await evaluate(`window.confirm=()=>true;document.querySelector('.wifi-forget').click()`);
     await until(`document.querySelectorAll('.wifi-switch').length===4`);
     assert.equal(await evaluate(`__calls.at(-1).op`), 'forgetWifiProfile');
     assert.equal(await evaluate(`dialogDuckSsid.textContent`), '办公室');
     assert.deepEqual(await evaluate(`__errors`), []);
-    console.log('PASS: five recent networks, BLE-only quick switch and return, no duplicate submission, stale status, local forget.');
+    console.log('PASS: five recent networks, known SSID mismatch, no duplicate submission, stale status, local forget.');
+    const serial = 'C49E7EFB2CA4';
+    await load({ serial, duck: duck('Office'), phone: phone('Phone Home'), saved: ['Phone Home'], profileWarning: true });
+    await until("!!document.querySelector('.wifi-switch')");
+    await evaluate("document.querySelector('.wifi-switch').click()");
+    await until("connectionLabel.textContent==='已连接' && !wifiDialog.open");
+    assert.equal(await evaluate("__calls.filter(r=>r.op==='login').at(-1).host"), '192.168.5.77');
+    await evaluate("__calls=[];__scenario.duck={state:'connecting'};duckNativeEvent({type:'networkLost',reason:'test'})");
+    await until("dialogDuckNetwork.textContent.includes('未取得 IP')", 4000);
+    assert.equal(await evaluate("__calls.some(r=>r.op==='login')"), false, 'Never reuse a stale IP while DHCP is pending');
+    await evaluate("__scenario.duck={state:'connected',ip4:'192.168.5.91',ssid:'Phone Home'}");
+    await until("connectionLabel.textContent==='已连接'", 8000);
+    assert.deepEqual(await evaluate("__calls.filter(r=>r.op==='login').map(r=>r.host)"), ['192.168.5.91']);
+    assert.equal(await evaluate("systemBle.textContent"), '已连接');
+    await load({ serial, duck: {state:'connecting'}, phone: phone('Home'), networks: [{ssid:'Other'}, {ssid:'Home',saved:true}] });
+    await until('wifiDialog.open && !dialogReconnectWifi.disabled');
+    await evaluate("dialogReconnectWifi.click();dialogReconnectWifi.click()");
+    await until("connectionLabel.textContent==='已连接' && !wifiDialog.open");
+    assert.deepEqual(await evaluate("__calls.filter(r=>r.method==='net.connect').map(r=>[r.useDeviceProfile,r.params])"), [[true,{ssid:'Home'}]]);
+    await load({ serial, duck: {state:'connecting'}, phone: phone('Home') });
+    await until('wifiDialog.open');
+    await evaluate("dialogReconnectWifi.click()");
+    await until("wifiResult.textContent.includes('未找到') && !saveWifi.disabled");
+    assert.equal(await evaluate("__calls.some(r=>r.method==='net.connect'||r.op==='login')"), false);
+    await evaluate("__scenario.duck={state:'connected',ssid:'Home',ip4:'192.168.5.50'};skipWifi.click();reconnectWifi.click()");
+    await until("connectionLabel.textContent==='已连接'");
+    assert.equal(await evaluate("__calls.filter(r=>r.op==='login').at(-1).host"), '192.168.5.50');
+    assert.equal(await evaluate("__calls.some(r=>r.method==='net.connect')"), false);
+    assert.deepEqual(await evaluate("__errors"), []);
+    await load({serial, duck:duck('Office'), phone:{transport:'cellular',connected:true,target:'192.168.3.130'}});
+    await until("wifiDialog.open && wifiDialogReason.textContent.includes('路由')");
+    await until("connectionLabel.textContent==='等待 Wi-Fi'", 3500);
+    assert.equal(await evaluate("__calls.some(r=>r.op==='login')"), false);
+    await evaluate("__scenario.phone={transport:'hotspot',connected:true,target:'192.168.3.130'}");
+    await until("connectionLabel.textContent==='已连接' && !wifiDialog.open", 8000);
+    assert.deepEqual(await evaluate("__errors"), []);
+    console.log('PASS: saved profile recovery, DHCP address change, BLE-only retry, missing AP, phone route recovery and both reconnect buttons.');
     console.log('PASS: immediate BLE SSID/state/IP; mismatch before HTTP; unknown phone SSID; persistent web/WS diagnostics; no-IP prompt; password failure/retry/success; native binding cleanup; lost LAN preserves BLE; board temperature; 320px keyboard viewport.');
     console.log('Screenshots: ' + screenshots);
   } finally {

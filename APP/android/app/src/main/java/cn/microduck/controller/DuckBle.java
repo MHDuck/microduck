@@ -155,12 +155,17 @@ final class DuckBle {
             Object result = message.opt("result");
             return result instanceof JSONObject ? (JSONObject)result : obj("value", result);
         } catch (TimeoutException e) {
-            disconnect(); // A partially sent NDJSON request must not contaminate the next request.
+            dropRpcConnection(); // A partially sent NDJSON request must not contaminate the next request.
             throw new IllegalStateException("蓝牙响应超时，请重新连接", e);
         } catch (Exception e) {
-            if (!fullyWritten) disconnect();
+            if (!fullyWritten) dropRpcConnection();
             throw e;
         } finally { replies.remove(id); write = null; }
+    }
+    private void dropRpcConnection() {
+        // Local close clears gatt before the Android disconnect callback can notify the UI.
+        disconnect();
+        events.send(obj("type", "disconnected", "transport", "ble"));
     }
     void disconnect() {
         BluetoothGatt old = gatt;

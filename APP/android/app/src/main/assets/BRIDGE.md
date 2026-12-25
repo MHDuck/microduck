@@ -6,7 +6,7 @@
 
 | op | 参数 | 结果 / 事件 |
 | --- | --- | --- |
-| scan | 无 | 扫描 DUCK 服务 1 秒；事件 `scanResult {devices:[{address,name,rssi}]}`、`scanDone {devices?}`；也支持直接返回 `{devices}` |
+| scan | 无 | 扫描 DUCK 服务 3 秒，界面独立合并本机当前已握手的蓝牙连接；事件 `scanResult {devices:[{address,name,rssi}]}`、`scanDone {devices?,error?,cancelled?}`；也支持直接返回 `{devices}` |
 | connect | address | 直接建立 BLE 连接，返回 `{host,name,serial,system,network}`；UI 自动调用无 PIN 的 login |
 | disconnect | 无 | 断开 BLE 与 HTTP 登录 |
 | login | host?,mode?,pin? | 默认 `mode:web` 只读8080网页，返回 `{host,mode,signallingPort,apiVersion?,network,networkGeneration,discoveryWarning?}`；显式 `service` 才调用8081 `/api/session`，token保存在原生 |
@@ -14,7 +14,7 @@
 | setIdentity | host,serial | 校验host仍为当前连接，将网页system.info序列号用于按鸭保存设置 |
 | request | method,path,body?,modelLibrary?,modelPin? | 扩展服务请求使用8081与Bearer；只读诊断、网页音频库及模型库使用8080，其余网页控制使用WebRTC JSON-RPC |
 | controlEnvelope | body | 校验前台并分配共享单调序号，返回 `{token,command:{...body,seq}}`，供一次 `app.control` RPC 使用 |
-| bleRpc | method,params,useSaved? | `net.connect` 成功后返回 outcome 和最新 ssids，本机保存失败时返回 profileWarning。快捷切换带 useSaved=true 和 params.ssid，原生层查找密码。其他方法返回 JSON-RPC 结果对象 |
+| bleRpc | method,params,useSaved?,useDeviceProfile? | `net.connect` 成功后返回 outcome 和最新 ssids，本机保存失败时返回 profileWarning。快捷切换带 useSaved=true 和 params.ssid，原生层查找密码。ESP32 重连带 useDeviceProfile=true，仅提交 net.scan 中标记 saved 的 SSID，复用板载凭据，不改本机历史。其他方法返回 JSON-RPC 结果对象 |
 | wifiProfiles | 无 | 返回本机最近成功配网的 `{ssids:[...]}`，最近使用的排在前面，最多 5 条 |
 | forgetWifiProfile | ssid | 仅删除本机对应记录，返回更新后的 `{ssids:[...]}`，不向鸭子发送指令 |
 | wifiInfo | requestPermission? | 默认不弹权限，返回 `{ssid,ip4,connected,transport,reason?}`；仅用户显式请求时授权读取SSID，未知名称为空 |
@@ -32,7 +32,7 @@
 
 BLE后优先呈现鸭子网络，手机网络独立读取。SSID不同或鸭子没有已连接网络/IP时先弹配网，不先等待HTTP失败；同名SSID仅表示名称一致。弹窗与设置页共用net.connect，失败不清掉鸭子信息，密码在发送前及关闭时清空。首页/系统板载温度统一为health.cpu_temp_c，缺失不回退舵机温度。
 
-初始化及意外断线后，UI 沿用上次 IP/模式自动重连：首次等待 2 秒，每次失败结束后再等 2 秒，最多 10 次，后台暂停。点击连接入口、扫描或主动断开即取消，包括忽略在途旧响应。自动重连不扫描 BLE、不重发控制或重启指令；扩展服务自定义 PIN 仅在内存中复用。
+初始化及意外断线后，有 ESP32 蓝牙连接时，UI 通过 net.status 更新 IP，等待 DHCP 或手机同网期间每 5 秒检查一次，不消耗登录次数。其他情况沿用上次 IP/模式。首次等待 2 秒，每次失败结束后再等 2 秒，最多 10 次，后台暂停。点击连接入口、扫描或主动断开即取消，包括忽略在途旧响应。自动重连不扫描 BLE、不重发控制或重启指令；扩展服务自定义 PIN 仅在内存中复用。
 
 UI 不持久化 PIN、Wi-Fi 密码和 HTTP token。原生层使用 Android Keystore 密钥加密保存最近 5 组 Wi-Fi 信息，已存密码不回传 WebView。默认模式读取网页给出的WS端口，等待WebRTC控制通道打开并成功读取状态后才显示已连接；网页模式通过 WebRTC 控制，并在8080管理文件。扩展服务模式才使用`app.control`和HTTP备用，二者共用令牌和仲裁器，失败不重放旧运动。
 

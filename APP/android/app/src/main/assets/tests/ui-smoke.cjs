@@ -149,7 +149,7 @@ if(r.op==='loadSettings'){window.__loadingSettings++;result=JSON.parse(JSON.stri
 if(r.op==='saveSettings')window.__settingsBySerial[window.__nativeSerial]=JSON.parse(JSON.stringify(r.value));
 if(r.op==='appInfo')result={version:'0.1.11 UI TEST'};
 if(r.op==='controlEnvelope')result={...r.body,seq:window.__controlSeq=(window.__controlSeq||0)+1,token:'fake-token'};
-if(r.op==='scan'){setTimeout(()=>{window.duckNativeEvent({type:'scanResult',devices:[{address:'B',name:'远处鸭',rssi:-80},{address:'A',name:'橙子鸭',rssi:-35}]});window.duckNativeEvent({type:'scanDone'});},100);result={scanning:true};}
+if(r.op==='scan'){setTimeout(()=>{window.duckNativeEvent({type:'scanResult',devices:[{address:'B',name:'远处鸭',rssi:-80},{address:'A',name:'橙子鸭',rssi:-35}].filter(d=>d.address!==window.__silentDuck)});window.duckNativeEvent({type:'scanDone'});},100);result={scanning:true};}
 if(r.op==='connect'){window.__nativeSerial=window.__deviceSerial;result={host:'192.168.1.2',name:'橙子鸭',serial:window.__deviceSerial,network:{ssid:'Duck Home',ip4:'192.168.1.2'}};}
 if(r.op==='wifiInfo')result={ssid:'Duck Home'};
 if(r.op==='login'){window.__loginTimes.push(performance.now());window.__mode=r.mode||'web';if(window.__mode==='service')window.__voice=true;result={host:'192.168.1.2',mode:window.__mode,signallingPort:8443,networkGeneration:window.__generation=(window.__generation||0)+1};if(window.__loginHold){window.__finishLogin=()=>window.duckNativeResult({id:r.id,result});return;}}
@@ -356,7 +356,7 @@ async function robotRestartCases() {
     assert.equal(await evaluate(`document.getElementById('restartRobot').disabled`), true, 'A disconnected transport cannot submit another restart');
     await click(); await sleep(80); assert.equal((await restartCalls()).length, 1);
     assert.equal(await evaluate(`window.__calls.some(r=>r.op==='login')`), false, 'Reconnection waits two seconds after the restart response');
-    await waitFor(`document.getElementById('connectionLabel').textContent==='已连接'&&window.__cameraChannel.readyState==='open'`, `${mode}: initialization must reconnect automatically`);
+    await waitFor(`document.getElementById('connectionLabel').textContent==='已连接'&&window.__cameraChannel.readyState==='open'&&!document.getElementById('restartRobot').disabled`, `${mode}: initialization must reconnect automatically and finish login before the next command`);
     assert.equal(await evaluate(`window.__calls.filter(r=>r.op==='login').length`), 1);
     assert.ok(await evaluate(`window.__loginTimes[0]-window.__reconnectStart>=1900`), 'The first attempt waits two seconds');
     assert.equal(await evaluate(`window.__calls.some(r=>['scan','connect'].includes(r.op))`), false, 'Recovery must not need BLE discovery');
@@ -844,6 +844,23 @@ async function reconnectCases() {
     await sleep(500);
     assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '已连接');
     assert.equal(await evaluate(`document.getElementById('voiceToggle').checked`), true);
+    if (process.env.DUCK_TEST_BLE_LIST_ONLY === '1') {
+      const rows = "[...document.querySelectorAll('.device-button')].map(b=>[b.querySelector('small').textContent,b.disabled])";
+      await evaluate("window.__silentDuck='A';document.getElementById('openDevices').click();document.getElementById('scanDevices').click()");
+      await waitFor("!document.getElementById('scanDevices').disabled", 'BLE rescan failed');
+      assert.deepEqual(await evaluate(rows), [['A', true], ['B', false]]);
+      assert.equal(await evaluate("document.querySelector('.selected .rssi').textContent"), '蓝牙已连接');
+      await evaluate("document.querySelector('.device-button:not(.selected)').click()");
+      await waitFor("!document.getElementById('deviceDialog').open && document.getElementById('connectionLabel').textContent==='已连接'", 'Switch failed');
+      await evaluate("window.__silentDuck='B';document.getElementById('openDevices').click()");
+      await waitFor("!document.getElementById('scanDevices').disabled", 'Missing rescan after switching');
+      assert.deepEqual(await evaluate(rows), [['B', true], ['A', false]]);
+      await evaluate("window.duckNativeEvent({type:'disconnected',transport:'ble'})");
+      assert.deepEqual(await evaluate(rows), [['A', false]]);
+      assert.deepEqual(await evaluate("window.__errors"), []);
+      console.log('BLE list switch, rescan and disconnect passed');
+      return;
+    }
     if (process.env.DUCK_TEST_JOYSTICK_ONLY === '1') { await joystickCases(); return; }
     if (process.env.DUCK_TEST_ESP32_ONLY === '1') { await esp32Cases(); return; }
     if (process.env.DUCK_TEST_TIMED_MOTIONS_ONLY === '1') { await timedMotionCases(); return; }

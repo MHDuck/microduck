@@ -33,13 +33,17 @@
     return { source: source || '来源未知', status };
   }
 
-  function rankDevices(devices) {
+  function rankDevices(devices, connected) {
     const unique = new Map();
     for (const item of devices || []) {
       if (!item || typeof item.address !== 'string') continue;
       unique.set(item.address, { address: item.address, name: item.name || '未命名 DUCK', rssi: Number.isFinite(item.rssi) ? item.rssi : -127 });
     }
-    return [...unique.values()].sort((a, b) => b.rssi - a.rssi || a.address.localeCompare(b.address));
+    // An active GATT peripheral may no longer advertise. Never invent a scan RSSI for it.
+    if (connected?.address) unique.delete(connected.address);
+    const ranked = [...unique.values()].sort((a, b) => b.rssi - a.rssi || a.address.localeCompare(b.address));
+    if (connected?.address) ranked.unshift({ address: connected.address, name: connected.name, connected: true });
+    return ranked;
   }
 
   function settings(value) {

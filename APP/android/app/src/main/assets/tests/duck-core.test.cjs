@@ -36,6 +36,18 @@ test('BLE results deduplicate by address and freeze in descending RSSI order', (
   assert.equal(result[0].rssi, -40);
 });
 
+test('the live BLE link is separate from advertising results and expires on disconnect', () => {
+  const active = { address: 'C4:9E:7E:FB:2C:A6', name: 'DUCK-FB2CA4' };
+  const other = { address: 'C4:9E:7E:FB:2C:8A', name: 'DUCK-FB2C88', rssi: -40 };
+  const nearby = [other];
+  assert.deepEqual(C.rankDevices(nearby, active), [{ ...active, connected: true }, other]);
+  assert.deepEqual(C.rankDevices([], active), [{ ...active, connected: true }]);
+  assert.deepEqual(C.rankDevices([...nearby, { ...active, name: 'old', rssi: -30 }], active),
+    [{ ...active, connected: true }, other]);
+  assert.deepEqual(C.rankDevices(nearby, null), [other]);
+  assert.deepEqual(C.rankDevices([], null), []);
+});
+
 test('saved layout rejects unknown actions and repairs duplicate/incomplete order', () => {
   const result = C.settings({ actionOrder: ['roulade', 'bad', 'roulade'], hiddenActions: ['bad', 'kick_left', 'kick_left'], actionsPerPage: -1 });
   assert.equal(result.actionOrder[0], 'roulade');
