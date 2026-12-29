@@ -67,7 +67,7 @@ async createAnswer(){return{type:'answer',sdp:'fake-answer'};}
 async addIceCandidate(){}
 async setLocalDescription(){setTimeout(()=>{if(this.closed)return;const dc=this.dc={label:'control',readyState:'connecting',send:text=>{for(const line of text.trim().split(/\\r?\\n/)){const r=JSON.parse(line);window.__rpcCalls.push(r);let result={accepted:true};let error;
 if(r.method==='media.video')result={width:1280,height:720,rotate:0};
-else if(r.method==='system.info')result={name:'橙子鸭',serial:window.__deviceSerial};
+else if(r.method==='system.info')result={name:'橙子鸭',serial:window.__deviceSerial,uptime_seconds:123,...(window.__se9?{variant:'se9',axes:9,platform:'esp32s3'}:{})};
 else if(r.method==='update.status')result=window.__updateStatus();
 else if(r.method==='update.check')result=window.__updateCheck();
 else if(r.method==='robot.subscribe'){result=Object.fromEntries(Object.entries(window.__models.slots).map(([k,v])=>[k,v.path]));setTimeout(()=>dc.onmessage&&dc.onmessage({data:JSON.stringify({jsonrpc:'2.0',method:'robot.state',params:window.__robotState()})+'\\n'}),8);}
@@ -193,6 +193,63 @@ async function waitFor(expression, message, timeout = 4500) {
     await sleep(50);
   }
   assert.fail(message);
+}
+
+async function rustSe9Cases() {
+  const button = id => "document.getElementById('" + id + "')";
+  const click = async id => { await evaluate(button(id) + '.click()'); await sleep(180); };
+  const visibleIds = () => evaluate("[...document.querySelectorAll('.servo-row')].filter(r=>r.offsetWidth).map(r=>+r.dataset.servoId)");
+  const play = async tag => {
+    await evaluate("window.__rpcCalls=[];document.querySelector('.sound-entry[data-tag=" + tag + "] .audio-play').click()");
+    await sleep(200);
+    const calls = await evaluate("window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play'||['robot.mouth','robot.enable'].includes(r.method))");
+    assert.deepEqual(calls.map(r=>[r.method,r.params]), [['robot.audio',{op:'play',tag,mouth:true}]]);
+    await click('stopAudio');
+    assert.equal(await evaluate("window.__audio.state"), 'idle');
+  };
+  assert.match(await evaluate(button('duckEdition') + '.textContent'), /Rust/);
+  assert.equal((await visibleIds()).length, 15);
+  await evaluate(`window.__se9=true;window.__servoSupported=true;window.__esp32=true;window.__deviceSerial='AABBCCDDEEFF';
+    window.__driveMode='roller';window.__models.slots.roller={path:'rollerse9_v1.0'};window.__audioSupported=true;
+    window.__audio.mouth_idle=true;window.__netStatus=window.__health.network={state:'connected',ssid:'Duck Home',
+    ip4:'192.168.1.2',rssi_dbm:-65,signal:70};window.__rpcCalls=[];document.getElementById('lanConnect').click()`);
+  await waitFor("document.body.classList.contains('se9') && !document.getElementById('shakeHead').disabled", 'SE9 login');
+  assert.deepEqual(await visibleIds(), [20,21,22,31,32,34,10,11,12]);
+  await evaluate("window.__health.network={...window.__netStatus,rssi_dbm:-55,signal:90};document.querySelector('.joysticks').scrollIntoView({block:'start'})");
+  await waitFor(button('duckWifiSignal') + ".textContent==='-55 dBm · 90%'", 'SE9 refresh');
+  for (const id of ['systemWifiSignal','dialogDuckWifiSignal'])
+    assert.equal(await evaluate(button(id) + '.textContent'), '-55 dBm · 90%');
+  await screenshot('se9-control');
+  for (const id of ['openMouth','closeMouth','shakeHead','nodHead']) await click(id);
+  assert.deepEqual(await evaluate("window.__rpcCalls.filter(r=>['robot.mouth','robot.do'].includes(r.method)).map(r=>r.params)"),
+    [{open:1},{open:0},{skill:'shake'},{skill:'nod'}]);
+  await evaluate("document.querySelector('.bottom-nav [data-tab=features]').click();document.getElementById('builtinAudio').scrollIntoView({block:'center'})");
+  await sleep(300);
+  await screenshot('se9-audio');
+  assert.equal(await evaluate("document.querySelectorAll('#builtinAudio .audio-play').length"), 8);
+  await play('greet');
+  await evaluate("window.__emitPolicy('none')");
+  await waitFor(button('nodHead') + '.disabled', 'limp head block');
+  assert.ok(await evaluate(button('audioMouth') + '.checked'));
+  await play('chirp');
+  await evaluate('delete window.__audio.mouth_idle');
+  await click('refreshSystem');
+  assert.ok(await evaluate(button('audioMouth') + '.disabled && !' + button('audioMouth') + '.checked'), '0.6.15 limp');
+  await evaluate(`window.__esp32=window.__se9=window.__voice=false;window.__deviceSerial='rust-15';window.__driveMode='walk';
+    delete window.__models.slots.roller;delete window.__health.network;window.__netStatus={state:'connected',signal:42};
+    window.__audio.file_audio=window.__audio.builtin_overrides=window.__audioLibrarySupported=true;
+    document.getElementById('lanConnect').click()`);
+  await waitFor("document.getElementById('duckEdition').textContent.includes('Rust') && !document.getElementById('uploadAudio').disabled", 'Rust library restored');
+  assert.equal(await evaluate(button('duckWifiSignal') + '.textContent'), '42%');
+  await play('greet');
+  await evaluate("document.querySelector('.bottom-nav [data-tab=control]').click();document.querySelector('.drive-mode').scrollIntoView({block:'start'})");
+  await sleep(300);
+  assert.equal((await visibleIds()).length, 15);
+  assert.ok(await evaluate("document.getElementById('driveWalk').offsetWidth && document.getElementById('quickShutdown').offsetWidth && document.querySelector('#actionGrid .action-button')!==null"));
+  assert.equal(await evaluate(button('shakeHead') + '.offsetWidth'), 0);
+  await screenshot('rust-control');
+  assert.deepEqual(await evaluate('window.__errors'), []);
+  console.log('PASS Rust → SE9 → Rust, 15/9/15 servos, actions, Wi-Fi, linked audio, 0.6.15 fallback and Rust library. Screenshots: ' + output);
 }
 
 async function esp32Cases() {
@@ -513,8 +570,9 @@ async function audioLibraryCases() {
   assert.match(await evaluate(`document.querySelector(${JSON.stringify(tag)}).textContent`), /welcome.*恢复内置/);
   assert.match(await evaluate(`document.getElementById('toast').textContent`), /打招呼.*已替换/);
   assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.audio'&&r.params.op!=='status'||r.method==='robot.mouth')`), false, 'Replacing files must not play or move mouth');
+  assert.ok(await evaluate("document.getElementById('audioMouth').checked"));
   await click(`${tag} .audio-play`);
-  assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`), [{op:'play',tag:'greet',mouth:false}]);
+  assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`), [{op:'play',tag:'greet',mouth:true}]);
   await click('#stopAudio');
   await click(`${tag} .audio-restore`);
   assert.equal(await evaluate(`window.__audioLibrary.overrides.greet===undefined`), true);
@@ -530,6 +588,7 @@ async function audioLibraryCases() {
   assert.equal(await evaluate(`window.__audioLibrary.items.length`), 1);
   assert.equal(await evaluate(`window.__audioLibrary.items[0].id`), id, 'Replacement keeps stable file ID');
   assert.match(await evaluate(`document.getElementById('audioList').textContent`), /replacement.wav/);
+  await click('#audioMouth'); await click('#refreshAudioLibrary');
   await evaluate(`window.__rpcCalls=[]`); await click('#audioList .audio-file-play');
   assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`), [{op:'play',file_id:id,mouth:false}]);
   await click('#stopAudio');
@@ -719,8 +778,8 @@ async function phoneVoiceCases() {
   await clear(); await say('Relax'); assert.ok(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.relax')`));
   await evaluate(`window.__audioSupported=true;${el('refreshSystem')}.click()`); await sleep(120);
   await evaluate(`${el('audioMouth')}.checked=true`); await clear(); await say('Hello');
-  assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`),[{op:'play',tag:'greet',mouth:false}]);
-  assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.mouth')`),false,'Voice sound ignores mouth-link checkbox');
+  assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`),[{op:'play',tag:'greet',mouth:true}]);
+  assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.mouth')`),false,'Board controls the beak during audio playback');
   await clear(); await say('Stop sound'); assert.ok(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.audio'&&r.params.op==='stop')`));
   assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.stop')`),false,'Quiet affects sound only');
   for(const phrase of ['关机','Restart']){
@@ -745,7 +804,7 @@ async function phoneVoiceCases() {
   await evaluate(`document.querySelector('.bottom-nav [data-tab="control"]').click();${el('phoneSpeak')}.scrollIntoView({block:'center'})`);
   await screenshot('0.1.11-phone-voice-control');
   assert.deepEqual(await evaluate(`window.__errors`),[]);
-  console.log('PASS: bilingual hold/release, strict 30 commands and 10 templates, continuous/parameter movement and caps, old-timer ownership, joystick/background/network cancellation, distinct init and target posture, sound-only playback and touch-confirmed power; web and service.');
+  console.log('PASS: bilingual hold/release, command templates, movement limits, cancellation, init, target posture, linked audio and touch-confirmed power on web and service.');
   console.log('Screenshots: '+output);
 }
 
@@ -844,6 +903,7 @@ async function reconnectCases() {
     await sleep(500);
     assert.equal(await evaluate(`document.getElementById('connectionLabel').textContent`), '已连接');
     assert.equal(await evaluate(`document.getElementById('voiceToggle').checked`), true);
+    if (process.env.DUCK_TEST_RUST_SE9_ONLY === '1') { await rustSe9Cases(); return; }
     if (process.env.DUCK_TEST_BLE_LIST_ONLY === '1') {
       const rows = "[...document.querySelectorAll('.device-button')].map(b=>[b.querySelector('small').textContent,b.disabled])";
       await evaluate("window.__silentDuck='A';document.getElementById('openDevices').click();document.getElementById('scanDevices').click()");
@@ -1330,7 +1390,8 @@ async function reconnectCases() {
     assert.match(await evaluate(`document.getElementById('mouthReading').textContent`),/—/,'Stale actual mouth angle must be hidden');
     await evaluate(`window.__pauseRobotTelemetry=false;window.__audioSupported=true;document.getElementById('refreshSystem').click()`);await sleep(100);
     for(const id of ['audioMouth','stopAudio'])assert.equal(await evaluate(`document.getElementById('${id}').disabled`),false,'New runtime enables '+id+' using read-only capability discovery');
-    await evaluate(`document.querySelector('.bottom-nav [data-tab="features"]').click();window.__rpcCalls=[];document.getElementById('audioMouth').click()`);
+    await evaluate(`document.querySelector('.bottom-nav [data-tab="features"]').click();window.__rpcCalls=[]`);
+    assert.ok(await evaluate("document.getElementById('audioMouth').checked"));
     assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.audio'&&r.params.op==='play')`),false,'Selecting mouth sync does not start any sound or movement');
     await evaluate(`document.querySelector('#builtinAudio [data-tag="greet"] .audio-play').click()`);await sleep(150);
     assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`),[{op:'play',tag:'greet',mouth:true}]);

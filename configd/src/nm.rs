@@ -170,6 +170,33 @@ trait AccessPoint {
     fn wpa_flags(&self) -> zbus::Result<u32>;
 }
 
+// SignalPoll reads the current link over the existing system bus. It needs neither
+// a Wi-Fi scan nor netlink access in configd's AF_UNIX-only sandbox.
+#[zbus::proxy(
+    interface = "fi.w1.wpa_supplicant1",
+    default_service = "fi.w1.wpa_supplicant1",
+    default_path = "/fi/w1/wpa_supplicant1"
+)]
+trait Supplicant {
+    fn get_interface(&self, ifname: &str) -> zbus::Result<OwnedObjectPath>;
+}
+
+#[zbus::proxy(
+    interface = "fi.w1.wpa_supplicant1.Interface",
+    default_service = "fi.w1.wpa_supplicant1"
+)]
+trait SupplicantInterface {
+    fn signal_poll(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+}
+
+fn signal_dbm(values: &HashMap<String, OwnedValue>) -> Option<i8> {
+    ["rssi", "avg-rssi"].into_iter().find_map(|key| {
+        let dbm = i32::try_from(values.get(key)?).ok()?;
+        // Suppress unknown/sentinel values, including 0 and -127.
+        (-126..=-1).contains(&dbm).then_some(dbm as i8)
+    })
+}
+
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager.IP4Config",
     default_service = "org.freedesktop.NetworkManager"
@@ -215,6 +242,25 @@ impl NetworkManager {
         Ok(Self {
             bus: zbus::Connection::system().await?,
         })
+    }
+
+    async fn link_rssi(&self, iface: &str) -> Option<i8> {
+        // Some images use a different backend. Keep net.status useful for IP
+        // discovery and BLE even when the supplicant is missing or stalled.
+        tokio::time::timeout(Duration::from_millis(200), async {
+            let supplicant = SupplicantProxy::new(&self.bus).await.ok()?;
+            let path = supplicant.get_interface(iface).await.ok()?;
+            let link = SupplicantInterfaceProxy::builder(&self.bus)
+                .path(path)
+                .ok()?
+                .build()
+                .await
+                .ok()?;
+            signal_dbm(&link.signal_poll().await.ok()?)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The first wifi device NM knows about.
@@ -376,6 +422,7 @@ impl Net for NetworkManager {
                 state: proto::NetState::Unavailable,
                 ssid: None,
                 signal: None,
+                rssi_dbm: None,
                 ip4: None,
                 ip6: None,
                 mac: None,
@@ -420,7 +467,9 @@ impl Net for NetworkManager {
                 .await
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok());
-            signal = ap.strength().await.ok();
+            if state == proto::NetState::Connected {
+                signal = ap.strength().await.ok().filter(|s| *s <= 100);
+            }
         }
 
         let mut ip4 = None;
@@ -449,14 +498,20 @@ impl Net for NetworkManager {
             ip6 = self.first_address(addresses).await;
         }
 
+        let iface = device.interface().await.ok();
+        let rssi_dbm = match (state, iface.as_deref()) {
+            (proto::NetState::Connected, Some(name)) => self.link_rssi(name).await,
+            _ => None,
+        };
         Ok(proto::NetStatusResult {
             state,
             ssid,
             signal,
+            rssi_dbm,
             ip4,
             ip6,
             mac: wireless.hw_address().await.ok(),
-            iface: device.interface().await.ok(),
+            iface,
         })
     }
 
@@ -793,6 +848,60 @@ impl Net for NetworkManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_poll_prefers_current_dbm_and_rejects_invalid_readings() {
+        let mut values = HashMap::from([("noise".to_owned(), OwnedValue::from(-92_i32))]);
+        assert_eq!(signal_dbm(&values), None);
+        for invalid in [-300, -128, -127, 0, 74, 200] {
+            values.insert("rssi".into(), OwnedValue::from(invalid));
+            assert_eq!(signal_dbm(&values), None);
+        }
+        values.insert("avg-rssi".into(), OwnedValue::from(-71_i32));
+        assert_eq!(signal_dbm(&values), Some(-71));
+        values.insert("rssi".into(), OwnedValue::from(-48_i32));
+        assert_eq!(signal_dbm(&values), Some(-48));
+    }
+
+    struct FakeSupplicant;
+
+    #[zbus::interface(name = "fi.w1.wpa_supplicant1")]
+    impl FakeSupplicant {
+        fn get_interface(&self, name: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+            if name != "wlx123" {
+                return Err(zbus::fdo::Error::UnknownObject(name.into()));
+            }
+            Ok("/fi/w1/wpa_supplicant1/Interfaces/7".try_into().unwrap())
+        }
+    }
+
+    struct FakeLink;
+
+    #[zbus::interface(name = "fi.w1.wpa_supplicant1.Interface")]
+    impl FakeLink {
+        fn signal_poll(&self) -> HashMap<String, OwnedValue> {
+            HashMap::from([("rssi".into(), OwnedValue::from(-58_i32))])
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_signal_only_from_the_requested_wifi_interface() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = zbus::connection::Builder::unix_stream(server)
+            .server(zbus::Guid::generate())
+            .unwrap()
+            .p2p()
+            .serve_at("/fi/w1/wpa_supplicant1", FakeSupplicant)
+            .unwrap()
+            .serve_at("/fi/w1/wpa_supplicant1/Interfaces/7", FakeLink)
+            .unwrap()
+            .build();
+        let client = zbus::connection::Builder::unix_stream(client).p2p().build();
+        let (_server, bus) = tokio::try_join!(server, client).unwrap();
+        let net = NetworkManager { bus };
+        assert_eq!(net.link_rssi("wlx123").await, Some(-58));
+        assert_eq!(net.link_rssi("wlan0").await, None);
+    }
 
     /// The security mapping decides whether a client asks for a password, and which kind. Pure
     /// arithmetic on NM's flags, so it is testable without a bus — and worth testing, because

@@ -64,6 +64,7 @@ impl Net for UnavailableNet {
             state: proto::NetState::Unavailable,
             ssid: None,
             signal: None,
+            rssi_dbm: None,
             ip4: None,
             ip6: None,
             mac: self.mac.clone(),
@@ -161,6 +162,7 @@ impl Net for FakeNet {
                     .iter()
                     .find(|(n, _)| &n.ssid == ssid)
                     .map(|(n, _)| n.signal),
+                rssi_dbm: None,
                 ip4: Some("192.168.50.63".into()),
                 ip6: None,
                 mac: Some("50:37:cd:16:1b:92".into()),
@@ -170,6 +172,7 @@ impl Net for FakeNet {
                 state: proto::NetState::Disconnected,
                 ssid: None,
                 signal: None,
+                rssi_dbm: None,
                 ip4: None,
                 ip6: None,
                 mac: Some("50:37:cd:16:1b:92".into()),
@@ -248,6 +251,21 @@ impl Net for FakeNet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_status_keeps_signal_percent_independent_of_optional_dbm() {
+        let old = serde_json::json!({
+            "state": "connected", "ssid": "Cafe", "signal": 0,
+            "ip4": null, "ip6": null, "mac": null, "iface": "wlan0"
+        });
+        let mut status: proto::NetStatusResult = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(status.rssi_dbm, None);
+        assert_eq!(serde_json::to_value(&status).unwrap(), old);
+        status.rssi_dbm = Some(-84);
+        let reply = serde_json::to_value(&status).unwrap();
+        assert_eq!(reply["signal"], 0);
+        assert_eq!(reply["rssi_dbm"], -84);
+    }
 
     /// The whole point of degrading rather than exiting: every call still answers. `status` and
     /// `scan` report the truth, and only joining — which cannot be faked — is an error, carrying

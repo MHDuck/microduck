@@ -2978,6 +2978,9 @@ pub struct NetStatusResult {
     pub ssid: Option<String>,
     /// 0-100. NetworkManager's own scale, not dBm — a percentage is what a phone shows.
     pub signal: Option<u8>,
+    /// Received signal on the robot's active Wi-Fi interface, when the driver reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi_dbm: Option<i8>,
     pub ip4: Option<String>,
     pub ip6: Option<String>,
     /// The wifi interface's hardware address. Useful as a stable robot identifier until

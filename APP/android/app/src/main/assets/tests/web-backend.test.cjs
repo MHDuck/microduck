@@ -32,6 +32,101 @@ class FakeRTC {
   }
 }
 
+test('Rust fork and SE9 keep separate models, gestures, audio and Wi-Fi polling', async () => {
+  for (const se9 of [true, false]) {
+    const rtc = new FakeRTC(), rpc = rtc.rpc.bind(rtc), requests = [];
+    const network = { state: 'connected', ssid: 'Lab', signal: 75, rssi_dbm: -60 };
+    const backend = new DuckWebBackend(rtc, async (method, path) => {
+      requests.push(path); return { items: [], overrides: {}, uploads: true };
+    });
+    rtc.audio = { available: true, mouth_audio: true, stop_supported: true, state: 'idle',
+      ...(se9 ? { mouth_idle: true } : { file_audio: true, builtin_overrides: true }) };
+    rtc.rpc = async (name, params) => {
+      const value = await rpc(name, params);
+      if (name === 'system.info') return { ...value, serial: 'AABBCCDDEEFF',
+        ...(se9 ? { platform: 'esp32s3', variant: 'se9', axes: 9 } : {}) };
+      if (name === 'robot.subscribe' && se9) return { stand: 'fixed_crouch', walk: 'se9', roller: 'se9' };
+      if (name === 'robot.mode') return { mode: 'roller' };
+      if (name === 'robot.health' && se9) return { ...value, network };
+      if (name === 'net.status') return network;
+      if (name === 'robot.speech') return { available: false, enabled: false, state: 'unavailable' };
+      return value;
+    };
+    await backend.initialize();
+    assert.equal(backend.se9, se9);
+    assert.equal(backend.rust, !se9);
+    assert.equal(backend.directJoystick, se9);
+    assert.deepEqual(requests, se9 ? [] : ['/api/audio']);
+    assert.equal(backend.capabilities.idleMouthAudio, se9);
+    assert.equal(backend.capabilities.audioFiles, !se9);
+    rtc.calls = [];
+    const status = await backend.refreshStatus(true);
+    assert.equal(status.network.rssi_dbm, -60);
+    assert.equal(rtc.calls.some(([name]) => name === 'net.status'), !se9);
+    if (se9) await backend.control({ kind: 'gesture', action: 'shake' });
+    else {
+      await assert.rejects(backend.control({ kind: 'gesture', action: 'shake' }), /不支持/);
+      await backend.control({ kind: 'action', action: 'kick_left' });
+    }
+    assert.deepEqual(rtc.calls.filter(([name]) => name === 'robot.do'),
+      [['robot.do', { skill: se9 ? 'shake' : 'kick_left' }]]);
+    backend.close();
+  }
+});
+
+test('upstream Rust accepts named skills, basic enable and seven legacy sounds without client mouth writes', async () => {
+  const rtc = new FakeRTC(), rpc = rtc.rpc.bind(rtc), backend = new DuckWebBackend(rtc);
+  rtc.rpc = async (name, params) => {
+    const value = await rpc(name, params);
+    if (name === 'robot.subscribe') return { accepted: true, walk: 'walk.onnx', stand: 'stand.onnx', skills: ['kick_right'] };
+    if (['robot.speech', 'robot.vision'].includes(name)) throw Object.assign(new Error('unknown method'), {code: -32601});
+    return value;
+  };
+  const status = await backend.initialize();
+  assert.ok(backend.upstreamRust && !backend.se9);
+  assert.equal(status.models.slots.kick_right.id, 'kick_right');
+  assert.equal(status.models.slots.kick_left.id, null);
+  assert.equal(status.audio.tags.length, 7);
+  assert.ok(!status.audio.tags.includes('laugh'));
+  rtc.calls = [];
+  await backend.request('POST', '/api/audio/play', { tag: 'chirp', mouth: false });
+  assert.deepEqual(rtc.calls, [['robot.speech',{}], ['robot.sound', {tag:'chirp'}]]);
+  await backend.control({kind:'enable'});
+  assert.deepEqual(rtc.calls.filter(([name]) => name === 'robot.enable'), [['robot.enable',{on:true, toggle:false}]]);
+  backend.close();
+});
+
+test('upstream Rust omits empty skills and can enable a walk-only policy after health checks', async () => {
+  const rtc = new FakeRTC(), rpc = rtc.rpc.bind(rtc), backend = new DuckWebBackend(rtc);
+  const models = { accepted: true, walk: 'roller.onnx' };
+  let healthy = true;
+  rtc.rpc = async (name, params) => {
+    const value = await rpc(name, params);
+    if (name === 'robot.subscribe') return models;
+    if (name === 'robot.mode') return { mode: 'roller' };
+    if (name === 'robot.health') return { ...value, healthy };
+    if (['robot.speech', 'robot.vision'].includes(name)) throw Object.assign(new Error('unknown method'), {code: -32601});
+    return value;
+  };
+  const status = await backend.initialize();
+  assert.ok(backend.upstreamRust && !backend.se9 && !backend.directJoystick);
+  assert.equal(status.audio.tags.length, 7);
+  rtc.calls = [];
+  await backend.control({kind: 'enable'});
+  assert.deepEqual(rtc.calls.filter(([name]) => name === 'robot.enable'), [['robot.enable', {on: true, toggle: false}]]);
+  rtc.calls = [];
+  healthy = false;
+  await assert.rejects(backend.control({kind: 'enable'}), /未就绪/);
+  healthy = true;
+  models.unavailable = '加载失败';
+  await assert.rejects(backend.control({kind: 'enable'}), /加载失败/);
+  delete models.unavailable;
+  delete models.walk;
+  await assert.rejects(backend.control({kind: 'enable'}), /未配置运动策略/);
+  assert.ok(!rtc.calls.some(([name]) => name === 'robot.enable'));
+  backend.close();
+});
+
 test('web initialization queries actual RPCs only and does not send movement or enable features', async () => {
   const rtc = new FakeRTC(); const backend = new DuckWebBackend(rtc);
   const status = await backend.initialize();

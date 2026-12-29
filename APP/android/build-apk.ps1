@@ -61,7 +61,7 @@ foreach ($modelName in @('speech-model-cn', 'speech-model-en')) {
 $resources = Join-Path $buildDir 'resources.zip'
 Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('compile','--dir',(Join-Path $sourceDir 'res'),'-o',$resources)
 $unsigned = Join-Path $buildDir 'unsigned.apk'
-Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('link','--debug-mode','-o',$unsigned,'--manifest',(Join-Path $sourceDir 'AndroidManifest.xml'),'-I',$androidJar,'--java',$generated,'--min-sdk-version','28','--target-sdk-version','36','--version-code','39','--version-name','0.1.38',$resources)
+Run-Checked (Join-Path $sdkTools 'aapt2.exe') @('link','--debug-mode','-o',$unsigned,'--manifest',(Join-Path $sourceDir 'AndroidManifest.xml'),'-I',$androidJar,'--java',$generated,'--min-sdk-version','28','--target-sdk-version','36','--version-code','40','--version-name','0.1.38',$resources)
 $javaSources = @(Get-ChildItem -LiteralPath (Join-Path $sourceDir 'java'),$generated -Recurse -Filter '*.java' | ForEach-Object { $_.FullName })
 Run-Checked $javac (@('-encoding','UTF-8','--release','17','-classpath',((@($androidJar) + $dependencyJars) -join ';'),'-d',$classes) + $javaSources)
 $classJar = Join-Path $buildDir 'classes.jar'

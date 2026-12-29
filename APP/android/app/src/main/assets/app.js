@@ -10,6 +10,7 @@
     networkBinding: null, connectionPin: '',
     wifiBusy: false, wifiTarget: '', wifiMessage: '', wifiMessageError: false, wifiSsidEdited: false,
     status: null, models: { items: [], slots: {} }, audio: { items: [], tags: [] }, webSoundPlayed: false,
+    preferAudioMouth: true,
     actionPage: 0, camera: false, cameraRotation: 0, stopLatched: false, driveModeTask: null, modelTask: null,
     requireCenter: false, rearmPending: false, lastStatusAt: 0, statusPending: false,
     powerBusy: false, powerMessage: '', mouthAt: 0, mouthTime: null, mouthAngle: null
@@ -225,9 +226,12 @@
       for (const [id, capability] of [['voiceToggle', 'voice'], ['detectionToggle', 'detection'], ['stopAudio', 'audioStop'], ['audioMouth', 'mouthAudio']]) {
         $(id).disabled = !state.online || !capabilities[capability];
       }
-      if (se9 && !upright) $('audioMouth').disabled = true;
-      if (!capabilities.mouthAudio || (se9 && !upright)) $('audioMouth').checked = false;
     }
+    // 0.6.15 仅站稳后能联动。新固件和 Rust 扩展服务允许身体卸力时单独控制嘴部。
+    const needsStand = se9 && !capabilities.idleMouthAudio && !upright;
+    const canLink = state.online && (!limited || capabilities.mouthAudio) && !needsStand;
+    $('audioMouth').disabled = !canLink;
+    $('audioMouth').checked = Boolean(canLink && state.preferAudioMouth);
     $('uploadAudio').disabled = !state.online || Boolean(audioUploadTask) || state.audio.uploads !== true;
     $('refreshAudioLibrary').disabled = !state.online || Boolean(audioUploadTask);
     $('audioLibraryHint').textContent = se9 ? 'SE 九轴可直接播放下方八种内置声音，卸力时也能播放。'
@@ -252,9 +256,11 @@
       $(id).disabled = !state.online || servos.locked || (se9 && (!upright || Boolean(standUpTask))) || (!se9 && id.endsWith('Head'));
     $('mouthHint').textContent = se9 ? (upright ? '张嘴后保持，点闭嘴或停止可合上。摇头、点头各两次后回中。' : '请先扶稳鸭子，起身站稳后再操作。')
       : mouthPlaying ? '点击张嘴或闭嘴会结束本次联动播放，再应用嘴部指令。' : '单独控制嘴巴，不会使身体起身。';
-    $('audioMouthHint').textContent = se9 && !upright ? '起身站稳后可勾选嘴巴联动。' : limited && state.online && !capabilities.mouthAudio
-      ? '当前板端尚未提供嘴巴联动，请安装新版板端运行时。'
-      : '勾选后，下次播放按声音强弱开合嘴巴；不勾选只播放声音。';
+    $('audioMouthHint').textContent = limited && state.online && !capabilities.mouthAudio
+      ? '当前板端只支持播放声音，无法自动联动嘴巴。'
+      : needsStand ? '当前固件需先起身站稳才能联动嘴巴。'
+      : state.preferAudioMouth ? '发声时张嘴，播放结束或停止后闭嘴。身体卸力时只驱动嘴部。'
+      : '已关闭联动，下次只播放声音。';
     $('powerStatus').hidden = !state.powerMessage; $('powerStatus').textContent = state.powerMessage;
     if (state.powerBusy) {
       document.querySelectorAll('[data-online], [data-ble], .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
@@ -300,7 +306,10 @@
   function renderConnection() {
     const se9 = state.online ? webBackend?.se9 : state.ble && state.bleSe9;
     document.body.classList.toggle('se9', Boolean(se9));
-    $('duckEdition').textContent = se9 ? 'SE · ESP32-S3 · 9轴' : 'MICRODUCK';
+    const rust = state.online && (state.mode === 'service' || webBackend?.rust);
+    $('duckEdition').textContent = se9 ? 'SE · ESP32-S3 · 9轴' : rust ? 'MicroDuck · Rust' : 'MICRODUCK';
+    for (const button of document.querySelectorAll('[data-control="enable"]'))
+      button.textContent = webBackend?.upstreamRust ? '启用策略' : '起身';
     $('expressionTitle').textContent = se9 ? '头部与嘴巴' : '嘴巴';
     $('duckName').textContent = state.name || '口袋遥控器';
     $('connectionLabel').textContent = state.online ? '已连接' : webReconnect?.waiting ? '等待 Wi-Fi' : webReconnect ? `自动重连 ${webReconnect.attempts}/10` : state.ble ? '蓝牙已连接' : '连接鸭子';
@@ -1095,7 +1104,7 @@
       }
       case 'sound':
         if (standUpTask || servos.locked || !(state.audio.tags || []).includes(command.tag)) throw new Error('当前状态不能播放此声音。');
-        await post('/api/audio/play', { tag: command.tag, mouth: false }, token);
+        await post('/api/audio/play', { tag: command.tag, mouth: $('audioMouth').checked }, token);
         if (state.mode === 'web') state.webSoundPlayed = !webBackend?.capabilities.audioStop;
         await refreshAudio(); return `${command.label}请求已发送。`;
       case 'audioStop': availableButton('stopAudio'); await post('/api/audio/stop', {}, token); await refreshAudio(); return '已停止播放。';
@@ -1361,7 +1370,8 @@
   function waitForStandUpResult(task, remaining) {
     clearTimeout(task.timer);
     const delay = remaining === undefined ? 14000 : Math.min(remaining * 1000 + 2000, 2147483647);
-    task.timer = setTimeout(() => finishStandUp(task, '未确认起身完成，请检查鸭子状态，不会自动重发。', true), delay);
+    const timeout = task.basicEnable ? '未确认策略启用，请检查鸭子状态，不会自动重发。' : '未确认起身完成，请检查鸭子状态，不会自动重发。';
+    task.timer = setTimeout(() => finishStandUp(task, timeout, true), delay);
   }
   function observeStandUp(robot) {
     if (!robot || !Number.isFinite(robot.t) || (standUpRobotTime !== null && robot.t <= standUpRobotTime)) return;
@@ -1377,9 +1387,10 @@
       } else {
         standUpMessage('起身中，请保持支撑，等待板端完成。');
       }
-    } else if (task.sawStandUp && ['stand', 'walk'].includes(robot.policy)) {
+    } else if ((task.sawStandUp || task.basicEnable && task.accepted) && ['stand', 'walk'].includes(robot.policy)
+        && !robot.safety?.limp && !robot.safety?.fallen) {
       task.completed = true;
-      if (task.accepted) finishStandUp(task, '起身完成，请松手回中后重新推动摇杆。');
+      if (task.accepted) finishStandUp(task, task.basicEnable ? '策略已启用，请松手回中后重新推动摇杆。' : '起身完成，请松手回中后重新推动摇杆。');
     } else if (task.sawStandUp && ['protection', 'limp', 'held', 'none'].includes(robot.policy)) {
       finishStandUp(task, robot.policy === 'protection' ? '起身未完成：板端触发保护，请查看系统状态。' : '起身过程已中断，请检查鸭子状态。', true);
     }
@@ -1391,10 +1402,11 @@
     if (!state.online || !state.foreground || state.loginEpoch !== null) throw new Error('请在前台连接鸭子并等待连接完成');
     if (state.powerBusy || updater?.applying || servos.locked) throw new Error('请先结束电源、升级或舵机调节操作');
     const task = { epoch: sessionEpoch, submitted: false, accepted: false, sawStandUp: false, completed: false, timer: null };
+    task.basicEnable = webBackend?.upstreamRust;
     standUpTask = task;
     const current = () => standUpTask === task && task.epoch === sessionEpoch && state.online && state.foreground;
     manual.suspend(); resetPads(); renderEnabled(); renderActions();
-    standUpMessage('正在准备起身，请扶稳鸭子。');
+    standUpMessage(task.basicEnable ? '正在准备启用策略，请扶稳鸭子。' : '正在准备起身，请扶稳鸭子。');
     try {
       // Drain an already queued release before enabling; it must not arrive after the new command.
       if (manual.pending) await manual.pending.catch(() => {});
@@ -1406,7 +1418,7 @@
         submitted: () => {
           if (!current()) return;
           task.submitted = true;
-          standUpMessage('起身请求已发送，等待板端起身状态…');
+          standUpMessage(task.basicEnable ? '已请求启用策略，等待板端状态…' : '起身请求已发送，等待板端起身状态…');
           waitForStandUpResult(task);
         }
       };
@@ -1423,7 +1435,7 @@
       if (!current()) return;
       task.accepted = true;
       if (task.completed) finishStandUp(task, '起身完成，请松手回中后重新推动摇杆。');
-      else if (!task.sawStandUp) standUpMessage('板端已接受请求，等待起身状态；尚未确认完成。');
+      else if (!task.sawStandUp) standUpMessage(task.basicEnable ? '板端已接受请求，正在确认策略是否启用。' : '板端已接受请求，等待起身状态；尚未确认完成。');
     } catch (error) {
       if (!current()) return;
       const detail = explain(error);
@@ -1939,6 +1951,7 @@
       ? `${audio.playback_state === 'queued' ? '准备播放' : '正在播放'}：${audio.playing.name || audioNames[audio.playing.tag] || audio.playing.tag || '语音'}${audio.mouth ? ' · 嘴巴联动' : ''}` : '当前没有播放声音');
   }
   $('uploadAudio').onclick = () => busy($('uploadAudio'), () => uploadAudio());
+  $('audioMouth').onchange = () => { state.preferAudioMouth = $('audioMouth').checked; renderEnabled(); };
   $('refreshAudioLibrary').onclick = () => busy($('refreshAudioLibrary'), refreshAudio);
   $('stopAudio').onclick = () => busy($('stopAudio'), async () => { await post('/api/audio/stop', {}); await refreshAudio(); });
   async function setBoardVoice(enabled) {

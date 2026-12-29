@@ -75,7 +75,7 @@
       return value;
     }
 
-    static async standUp(rpc, { current = () => true, progress = () => {}, submitted = () => {} } = {}) {
+    static async standUp(rpc, { current = () => true, progress = () => {}, submitted = () => {}, basicEnable = false } = {}) {
       const check = () => {
         if (!current()) { const error = new Error('起身操作已取消'); error.code = 'CANCELLED'; throw error; }
       };
@@ -91,19 +91,22 @@
       check(); progress('正在检查机器人与 IMU 状态…');
       const health = await call('robot.health');
       requireValue(health.healthy === true && health.imu?.ready === true, health.reason || '机器人或 IMU 未就绪，请稍后重试');
-      progress('正在检查起身模型…');
+      progress(basicEnable ? '正在检查运动策略…' : '正在检查起身模型…');
       const models = await call('robot.subscribe', { hz: 2 });
-      requireValue(!models.unavailable && modelPath(models.stand), models.unavailable || '板端未配置起身模型');
+      // Upstream can use the walk policy at zero velocity without a separate stand model.
+      const loaded = modelPath(models.stand) || (basicEnable && modelPath(models.walk));
+      requireValue(!models.unavailable && loaded, models.unavailable || (basicEnable ? '板端未配置运动策略' : '板端未配置起身模型'));
       progress('正在停止当前动作…');
       await call('robot.stop');
-      progress('正在提交起身请求…');
+      progress(basicEnable ? '正在启用运动策略…' : '正在提交起身请求…');
       check(); submitted();
-      const params = { on: true, toggle: false, stand_up: true, ignore_protection: true };
+      const params = basicEnable ? { on: true, toggle: false }
+        : { on: true, toggle: false, stand_up: true, ignore_protection: true };
       let result;
       try { result = await call('robot.enable', params); }
       catch (error) {
         // Only an explicit parameter rejection proves that this attempt did not execute.
-        if (error.code !== -32602 || !/\bunknown field\s+[`'"]?ignore_protection\b[`'"]?/i.test(error.message || '')) throw error;
+        if (basicEnable || error.code !== -32602 || !/\bunknown field\s+[`'"]?ignore_protection\b[`'"]?/i.test(error.message || '')) throw error;
         check(); progress('旧板端不支持 ignore_protection，正在使用兼容起身请求…');
         const { ignore_protection, ...compatible } = params;
         result = await call('robot.enable', compatible);
@@ -119,12 +122,12 @@
       const version = ++this.standUpVersion;
       this.standUpActive = true;
       try {
-        return await DuckWebBackend.standUp(this.rtc.rpc.bind(this.rtc), { ...options,
+        return await DuckWebBackend.standUp(this.rtc.rpc.bind(this.rtc), { ...options, basicEnable: this.upstreamRust,
           current: () => version === this.standUpVersion && this.standUpActive && !this.powerPending && (!options.current || options.current()) });
       } finally { if (version === this.standUpVersion) this.standUpActive = false; }
     }
 
-    static async setPosture(rtc, target, { current = () => true, progress = () => {}, afterTime } = {}) {
+    static async setPosture(rtc, target, { current = () => true, progress = () => {}, afterTime, basicEnable = false } = {}) {
       requireValue(['stand', 'sit'].includes(target), '目标姿态无效');
       requireValue(typeof rtc.onNotification === 'function', '无法读取实时姿态，未发送切换指令');
       let frame = null, frameAt = 0, lastTime = Number.isFinite(afterTime) ? afterTime : -Infinity;
@@ -192,8 +195,10 @@
           return result(completed);
         }
         progress('正在进入起身流程…');
-        await DuckWebBackend.standUp(rtc.rpc.bind(rtc), { current: () => current() && rtc.isOpen(), progress, submitted: () => { standupSince = lastTime; } });
+        await DuckWebBackend.standUp(rtc.rpc.bind(rtc), { basicEnable, current: () => current() && rtc.isOpen(), progress, submitted: () => { standupSince = lastTime; } });
+        if (basicEnable) standupSince = lastTime;
         const completed = await waitFrame(value => {
+          if (basicEnable) return ['stand', 'walk', 'protection'].includes(value.policy);
           return sawStandUp && ['stand', 'walk', 'protection', 'held', 'limp', 'none'].includes(value.policy);
         }, standupSince, 14000, '14 秒内未确认起身完成；不会自动重发');
         requireValue(['stand', 'walk'].includes(completed.policy), '起身未完成，请检查鸭子状态');
@@ -208,7 +213,7 @@
       const version = ++this.standUpVersion;
       this.standUpActive = true;
       try {
-        return await DuckWebBackend.setPosture(this.rtc, target, { ...options, afterTime: this.lastRobotTime,
+        return await DuckWebBackend.setPosture(this.rtc, target, { ...options, afterTime: this.lastRobotTime, basicEnable: this.upstreamRust,
           current: () => version === this.standUpVersion && this.standUpActive && !this.powerPending && (!options.current || options.current()) });
       } finally { if (version === this.standUpVersion) this.standUpActive = false; }
     }
@@ -239,10 +244,24 @@
 
     get se9() { return DuckWebBackend.isSe9(this.info); }
 
+    // Rust configd reports name, serial and uptime. Its robot.subscribe exposes the
+    // active gait as walk even in roller mode. Older ESP32 builds add a roller slot.
+    get rust() {
+      return !this.info.platform && Number.isFinite(this.info.uptime_seconds)
+        && !Object.prototype.hasOwnProperty.call(this.models, 'roller');
+    }
+
+    // Rust omits skills when the list is empty. Check for the missing extension
+    // methods before sending enable. Never retry a power request on timeout.
+    get upstreamRust() {
+      return this.rust && !this.audioState && this.voice.accepted === false
+        && (Array.isArray(this.models.skills) || this.vision.accepted === false);
+    }
+
     get directJoystick() {
-      // The ESP32 firmware identifies itself by MAC serial and a dedicated roller slot.
-      return this.noBoardSpeech === true && /^[0-9a-f]{12}$/i.test(this.info.serial || '')
-        && Object.prototype.hasOwnProperty.call(this.models, 'roller') && !this.voice.enabled && !this.voiceChanging;
+      const legacy = !this.info.platform && /^[0-9a-f]{12}$/i.test(this.info.serial || '')
+        && Object.prototype.hasOwnProperty.call(this.models, 'roller');
+      return (this.se9 || legacy) && this.noBoardSpeech === true && !this.voice.enabled && !this.voiceChanging;
     }
 
     get steeringEsp32() { return Boolean(this.joystick && this.directJoystick); }
@@ -324,7 +343,9 @@
       const slots = { ...this.modelLibrary?.slots };
       for (const slot of [...SLOTS, ...TIMED_SKILLS]) {
         if (TIMED_SKILLS.includes(slot) || !(slot in slots)) {
-          slots[slot] = { id: null, path: modelPath(this.models[slot]) };
+          const listed = !this.se9 && ACTIONS.includes(slot) && Array.isArray(this.models.skills)
+            && this.models.skills.includes(slot);
+          slots[slot] = { id: listed ? slot : null, path: modelPath(this.models[slot]) };
         }
       }
       const mode = this.mode.mode;
@@ -362,7 +383,8 @@
       this.capabilities.uploads = library.uploads === true && this.audioState?.file_audio === true;
       this.capabilities.audioFiles = this.capabilities.uploads;
       this.capabilities.builtinOverrides = this.capabilities.uploads && this.audioState?.builtin_overrides === true;
-      const common = { items: library.items, tags: [...TAGS], overrides: library.overrides,
+      // The upstream Rust robot.sound enum has seven tags. The fork adds laugh.
+      const common = { items: library.items, tags: TAGS.filter(tag => !this.upstreamRust || tag !== 'laugh'), overrides: library.overrides,
         uploads: this.capabilities.uploads, builtin_overrides: this.capabilities.builtinOverrides,
         library_reason: library.library_reason || (!this.capabilities.uploads ? UNSUPPORTED.files : '') };
       if (this.audioState) {
@@ -402,6 +424,7 @@
       this.audioState = value;
       this.capabilities.audioPlayback = value.available;
       this.capabilities.mouthAudio = value.available && value.mouth_audio;
+      this.capabilities.idleMouthAudio = this.capabilities.mouthAudio && value.mouth_idle === true;
       this.capabilities.audioStop = value.stop_supported;
     }
 
@@ -411,7 +434,8 @@
       catch (error) {
         if (error.code !== -32601) throw error;
         if (version === this.audioVersion) {
-          this.audioState = null; this.capabilities.mouthAudio = false; this.capabilities.audioStop = false;
+          this.audioState = null; this.capabilities.mouthAudio = false; this.capabilities.idleMouthAudio = false;
+          this.capabilities.audioStop = false;
           this.capabilities.audioPlayback = true;
         }
       }
@@ -484,11 +508,11 @@
         }
         if (path === '/api/audio/play') {
           const custom = body.id !== undefined;
-          this.audioStatus();
+          const { tags } = this.audioStatus();
           if (custom) {
             if (!this.capabilities.audioFiles) unsupported(UNSUPPORTED.files);
             requireValue(body.tag === undefined && typeof body.id === 'string' && this.audioLibrary.items.some(item => item.id === body.id), '请选择音频库中的有效文件');
-          } else if (!TAGS.includes(body.tag)) unsupported('声音用途无效');
+          } else if (!tags.includes(body.tag)) unsupported('声音用途无效');
           if (!custom && this.audioLibrary.overrides[body.tag] && !this.capabilities.builtinOverrides) unsupported(UNSUPPORTED.files);
           requireValue(body.mouth === undefined || typeof body.mouth === 'boolean', '嘴部联动开关必须为布尔值');
           if (body.mouth === true && !this.capabilities.mouthAudio) unsupported(UNSUPPORTED.mouthAudio);
