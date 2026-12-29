@@ -54,6 +54,22 @@ class DeploymentTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def test_ota_installs_voice_once_with_shared_installer(self):
+        release = self.root / "release"
+        self.write(release / "systemd/voiced.service", "[Install]\n")
+        self.write(release / "bin/voiced", "new binary")
+        self.write(release / "scripts/setup-voiced.py", """
+from pathlib import Path
+import sys
+assert sys.argv[1:] == ['--voice-only', 'bin/voiced', 'systemd/voiced.service']
+Path('voice-installed').touch()
+""")
+        hook = self.write(release / "postinstall", (ROOT / "hooks/postinstall").read_text()
+                          .replace("UNIT_DIR=/etc/systemd/system", 'UNIT_DIR="$REMOTE/../units"'))
+        subprocess.run(["sh", str(hook)], cwd=release, env=self.env, check=True)
+        self.assertTrue((release / "voice-installed").exists())
+        self.assertFalse((self.root / "units/voiced.service").exists())
+
     def test_ota_unit_recovers_immutable_protection_if_replacement_fails(self):
         release = self.root / "release"
         source = self.write(release / "systemd/configd.service", "[Install]\n# new unit\n")
@@ -110,7 +126,7 @@ if sys.argv[1] == 'metadata':
 elif sys.argv[1] == 'board':
     target = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-unknown-linux-gnu/release'
     target.mkdir(parents=True, exist_ok=True)
-    for name in ('updaterd', 'robotctl', 'robotd', 'configd', 'btd', 'padd', 'mediad',
+    for name in ('updaterd', 'robotctl', 'robotd', 'configd', 'btd', 'padd', 'mediad', 'voiced',
                  'sounds', 'pet-detect', 'pet-features', 'tofd'):
         (target / name).write_bytes(b'stub binary')
 elif 'package' in sys.argv:
@@ -139,6 +155,9 @@ else:
         self.assertNotIn("--features=robotd/testlog", build)
         self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
         for source, destination in (
+            ("voiced/systemd/voiced.service", "systemd/voiced.service"),
+            ("tools/factory-update/Install-Board.py", "scripts/setup-voiced.py"),
+            ("docs/robot/app-xiaozhi-protocol.md", "docs/robot/app-xiaozhi-protocol.md"),
             ("docs/robot/walk-testlog.md", "docs/walk-testlog.md"),
             ("scripts/analyze-walk-testlog.py", "docs/walk-testlog/analyze-walk-testlog.py"),
             ("Get-Walk-TestLog.bat", "docs/walk-testlog/Get-Walk-TestLog.bat"),
@@ -454,7 +473,7 @@ if '-O' in sys.argv:
     def push_fixture(self):
         script = self.write(self.root / "xh_push.sh", (ROOT / "xh_push.sh").read_text())
         binaries = self.root / "target/native/aarch64-unknown-linux-gnu/release"
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.write(binaries / name, f"new {name}")
         self.env["XH_BIN_DIR"] = str(binaries)
         self.write(self.root / "deploy/robotd.toml", "new config")
@@ -462,6 +481,18 @@ if '-O' in sys.argv:
         self.write(self.root / "configd/systemd/configd.service", (ROOT / "configd/systemd/configd.service").read_text())
         self.write(self.root / "policies/walk.onnx", "model")
         self.write(self.root / "APP/board/duck_app_server.py", "new model worker")
+        self.write(self.root / "voiced/systemd/voiced.service", "new voiced service")
+        # The actual voice install transaction is exercised in test_factory_update.py.
+        self.write(self.root / "tools/factory-update/Install-Board.py", """
+import os, sys, shutil
+from pathlib import Path
+assert sys.argv[1] == '--voice-only'
+root = Path(os.environ['BOARD_ROOT'])
+for arg, name in zip(sys.argv[2:], ['opt/robot/voice/bin/voiced', 'etc/systemd/system/voiced.service'], strict=True):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(arg, path)
+""")
         for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py", "capture-stand-calibration.py"):
             self.write(self.root / "scripts" / name, f"new {name}")
         board_temp = tempfile.TemporaryDirectory(prefix="duck-push-")
@@ -469,7 +500,7 @@ if '-O' in sys.argv:
         board_root = Path(board_temp.name)
         self.env["BOARD_ROOT"] = str(board_root)
         release = board_root / "opt/robot/daemon/releases/old"
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.write(release / "bin" / name, f"old {name}")
         self.write(release / "policies/walk.onnx", "old model")
         self.write(board_root / "etc/robot/robotd.toml", "old config")
@@ -589,18 +620,22 @@ path.write_text(json.dumps(states))
 """)
         return script, binaries, release, states
 
-    def test_push_updates_four_binaries_and_restarts_in_order(self):
+    def test_push_updates_five_binaries_and_restarts_in_order(self):
         script, binaries, release, states = self.push_fixture()
         self.run_script(script, "radxa@board")
         self.assertTrue((release / "scripts/capture-stand-calibration.py").is_file())
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.assertEqual((release / "bin" / name).read_bytes(), (binaries / name).read_bytes())
-            self.assertTrue(json.loads(states.read_text())[name])
+            if name != "voiced":
+                self.assertTrue(json.loads(states.read_text())[name])
         calls = self.calls()
         scp = next(call for call in calls if call[0] == "scp")
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.assertIn(str(binaries / name), scp)
         self.assertIn("configd/systemd/configd.service", scp)
+        self.assertIn("voiced/systemd/voiced.service", scp)
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "opt/robot/voice/bin/voiced").read_bytes(),
+                         (binaries / "voiced").read_bytes())
         transitions = [call[1:] for call in calls if call[0] == "systemctl" and call[1] in ("start", "stop", "restart")]
         self.assertEqual(transitions, [["stop", "padd", "mediad", "robotd"], ["restart", "configd"], ["start", "robotd"], ["start", "mediad"], ["start", "padd"]])
         self.assertEqual([call[1:] for call in calls if call[0] == "chattr"],
@@ -657,7 +692,7 @@ path.write_text(json.dumps(states))
 
     def test_push_missing_binary_stops_before_ssh(self):
         script, binaries, _, _ = self.push_fixture()
-        for name in ("padd", "configd"):
+        for name in ("padd", "configd", "voiced"):
             with self.subTest(binary=name):
                 (binaries / name).unlink()
                 result = self.run_script(script, "radxa@board", success=False)
@@ -667,7 +702,7 @@ path.write_text(json.dumps(states))
 
     def test_push_checks_new_binary_hashes(self):
         script, _, _, _ = self.push_fixture()
-        for name in ("mediad", "padd", "configd"):
+        for name in ("mediad", "padd", "configd", "voiced"):
             with self.subTest(binary=name):
                 self.env["CORRUPT_BINARY"] = name
                 result = self.run_script(script, "radxa@board", success=False)
@@ -823,7 +858,7 @@ for i, arg in enumerate(sys.argv):
     if arg == '-p': (target / sys.argv[i + 1]).write_text('built ' + sys.argv[i + 1])
 """)
         self.run_script(script, "--build", "radxa@board")
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.assertEqual((release / "bin" / name).read_text(), f"built {name}")
 
     def recording_push_fixture(self):
@@ -861,7 +896,7 @@ for i, arg in enumerate(sys.argv):
         self.assertFalse(json.loads(services.read_text())["padd"])
         self.assertEqual((release / "policies/new roller.onnx").read_text(), "trained model")
         self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), "new config")
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.assertEqual((release / "bin" / name).read_text(), "recording " + name)
         log, = (self.remote / "log").glob("walk-testlog-*.jsonl")
         original = log.read_bytes()
@@ -870,7 +905,7 @@ for i, arg in enumerate(sys.argv):
         self.assertIn("policy recording disabled", result.stdout)
         self.assertFalse(any(call[:2] == ["systemctl", "show"] for call in self.calls()))
         self.assertEqual(log.read_bytes(), original)
-        for name in ("robotd", "mediad", "padd", "configd"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
             self.assertEqual((release / "bin" / name).read_text(), "plain " + name)
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
 
@@ -964,7 +999,7 @@ echo diagnostic > "$dir/robotd"
         self.write(self.root / "scripts/cross-sysroot.sh", "#!/bin/sh\necho 'export PKG_CONFIG_SYSROOT_DIR=/fixture'\n")
         self.fake("cargo", "assert os.environ['PKG_CONFIG_SYSROOT_DIR'] == '/fixture'\n")
         self.run_script(script, "--offline")
-        self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "-p", "mediad", "-p", "padd", "-p", "configd", "--offline"])
+        self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "-p", "mediad", "-p", "padd", "-p", "configd", "-p", "voiced", "--offline"])
         self.run_script(script, "-p", "robotd", "--offline")
         self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "--offline"])
         self.log.unlink()
@@ -1175,6 +1210,7 @@ exit "${VISION_EXIT:-0}"
         script = self.write(self.root / "scripts/web.sh", (ROOT / "scripts/web.sh").read_text())
         web = self.root / "tools/servo-web"
         self.write(web / "server.py", "updated server")
+        self.write(web / "name-access.sh", 'test "$1" = radxa && touch "$HOME/name-access-called"\n')
         self.write(web / "deploy-board.sh", '#!/bin/sh\necho "install $*" >> "$CALLS.steps"\nexit "${INSTALL_EXIT:-0}"\n')
         self.write(web / "package.py", '''import hashlib, tarfile
 from pathlib import Path
@@ -1182,7 +1218,7 @@ root = Path(__file__).parent
 (root / "dist").mkdir(exist_ok=True)
 archive = root / "dist/servo-web-board.tar.gz"
 with tarfile.open(archive, "w:gz") as bundle:
-    for name in ("server.py", "deploy-board.sh"):
+    for name in ("server.py", "deploy-board.sh", "name-access.sh"):
         bundle.add(root / name, arcname=name)
 archive.with_suffix(".gz.sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest() + "  " + archive.name + "\\n")
 ''')
@@ -1202,7 +1238,7 @@ if os.environ.get('CORRUPT_UPLOAD'):
 """)
         self.fake("systemctl", """
 active = pathlib.Path(os.environ['REMOTE']) / 'active'
-if sys.argv[1] == 'show': print(pathlib.Path(os.environ['REMOTE']) / 'microduck/tools/servo-web')
+if sys.argv[1] == 'show': print('radxa' if 'User' in sys.argv else pathlib.Path(os.environ['REMOTE']) / 'microduck/tools/servo-web')
 elif sys.argv[1] == 'is-active': sys.exit(0 if active.exists() else 3)
 elif sys.argv[1] == 'stop': active.unlink()
 elif sys.argv[1] == 'restart': active.touch()
@@ -1222,6 +1258,7 @@ else: sys.exit('unexpected systemctl call')
                 self.assertEqual((app / "server.py").read_text(), "updated server")
                 for name in ("directions.json", "poses/custom.json", "calib/local.json", "data/record.wav"):
                     self.assertEqual((app / name).read_text(), "board data")
+                self.assertTrue((self.remote / "name-access-called").exists())
                 self.assertEqual((self.remote / "active").exists(), active)
                 changes = [call for call in self.calls() if call[:2] == ["sudo", "systemctl"]]
                 self.assertEqual(changes, [["sudo", "systemctl", "stop", "servo-web.service"],

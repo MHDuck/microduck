@@ -35,9 +35,13 @@
       </article>
       <article class="card drive-mode"><div class="card-heading"><h2>运动模式</h2><span class="badge" id="driveModeCurrent">当前模式：待读取</span></div><div class="button-row"><button class="secondary" id="driveWalk" data-online aria-pressed="false">行走</button><button class="secondary" id="driveRoller" data-online aria-pressed="false">轮滑 · rollers</button></div><p class="hint" id="driveModeStatus" role="status" aria-live="polite">关闭板载语音后切换；先扶稳鸭子并装好轮滑鞋。切换时停止运动，完成后重新推动摇杆。</p></article>
       <article class="card phone-voice-card">
-        <div class="card-heading"><h2>手机语音遥控</h2><button class="primary" id="phoneSpeak" data-online>按住说话</button></div>
+        <div class="card-heading"><h2>手机语音</h2><button class="primary" id="phoneSpeak" data-online>按住说话</button></div>
         <div class="phone-language-row"><label for="phoneLanguage">识别语言</label><select id="phoneLanguage"><option value="zh">中文</option><option value="en">English</option></select><button class="text-button" id="phoneCancel" hidden>取消识别</button></div>
-        <p class="hint" id="phoneSpeechStatus" role="status" aria-live="polite">按住，等“正在听”后说一句口令；松开后识别并执行。</p><p class="phone-transcript" id="phoneTranscript" hidden></p>
+        <p class="hint">松开后优先执行完整口令。小智就绪时，其他话会自动以文字发给小智。</p>
+        <p class="hint" id="phoneSpeechStatus" role="status" aria-live="polite">按住，等“正在听”后说一句话。</p><p class="phone-transcript" id="phoneTranscript" hidden></p>
+        <div class="card-heading" id="phoneChatControls"><p class="hint" role="status" id="phoneChatStatus">小智未连接</p><button type="button" class="text-button" data-tab="features">小智设置</button></div>
+        <p class="phone-transcript" id="phoneChatReply" hidden></p>
+        <button type="button" class="danger" id="phoneChatCancel" hidden>打断小智</button>
         <p class="hint">“前进 / 后退 / 左移 / 右移”持续执行，说“停止”或推动摇杆接管；左转 / 右转默认 1 秒。关机 / 重启需触屏确认。</p>
         <details id="phoneVoiceHelp"><summary class="text-button">查看中英文语音指令表</summary><div class="voice-table-scroll"><table class="voice-table"><thead><tr><th>可以说</th><th>对应操作</th></tr></thead><tbody id="phoneVoiceCommands"></tbody></table></div></details>
         <p class="hint" id="phoneSpeechEngine">内置中文和英文离线模型；首次使用或切换语言需加载，看到“正在听”再说话。录音最长 20 秒。</p>
@@ -51,6 +55,30 @@
     </section>
     <section class="page" id="page-features" aria-label="功能">
       <div class="page-title"><div><span class="eyebrow">MORE TO EXPLORE</span><h1>看见，也听见</h1></div></div>
+      <article class="card" id="chatCard">
+        <div class="feature-line"><div class="feature-icon mint">✦</div>
+          <div class="feature-description"><h2>小智对话</h2><p>开启后，控制页未匹配口令的话会自动发给小智。关闭不影响原语音口令。</p></div>
+          <label class="switch"><input type="checkbox" id="chatToggle" disabled aria-label="开启小智对话"><span></span></label>
+        </div>
+        <div class="card-heading">
+          <p id="chatStatus" class="hint" role="status">请先连接鸭子</p>
+          <button id="chatQuery" class="text-button" type="button" disabled>刷新状态</button>
+        </div>
+        <div id="chatBinding" class="notice" hidden>
+          <p>登录 xiaozhi.me，在控制台添加设备，输入下方设备码。请勿向他人透露。</p>
+          <strong id="chatCode"></strong>
+          <p>完成后点下方按钮重新检查。码失效时也可重新获取。</p>
+        </div>
+        <button class="secondary full" id="chatRestart" hidden>重新连接小智</button>
+        <div id="chatBody" hidden>
+          <p id="chatReply" class="phone-transcript" aria-live="polite"></p>
+          <form id="chatForm"><label class="field-label" for="chatText">发给小智的文字</label>
+            <input id="chatText" autocomplete="off" enterkeyhint="send" placeholder="今天过得怎么样？">
+            <div class="button-row"><button class="secondary" type="button" id="chatToVoice" data-tab="control">去按住说话</button><button class="primary" id="chatSend">发送</button><button type="button" class="danger" id="chatCancel" hidden>打断</button></div>
+          </form>
+          <p class="hint" id="chatTip">手动输入的文字只用于聊天，不执行动作。</p>
+        </div>
+      </article>
       <article class="card"><div class="feature-line"><div class="feature-icon mint">◉</div><div class="feature-description"><h2>板载语音控制</h2><p id="voiceDescription">由鸭子板端识别语音指令</p></div><label class="switch"><input type="checkbox" id="voiceToggle" data-online aria-label="开启语音控制"><span></span></label></div><p class="hint" id="voiceStatus">未连接</p></article>
       <article class="card camera-card"><div class="card-heading"><h2>Camera 实时预览</h2><button class="text-button" id="cameraToggle" data-online>开启预览</button></div><div id="videoBox"><div id="cameraFrame"><video id="cameraVideo" muted playsinline></video><svg id="detectionBoxes" preserveAspectRatio="none" aria-hidden="true"></svg></div><div class="camera-placeholder" id="cameraPlaceholder"><span>▣</span><strong id="cameraState">相机未开启</strong><small>连接鸭子后查看实时画面</small></div></div><div class="camera-footer"><span><i class="dot" id="cameraDot"></i> <span id="cameraCaption">视频未连接</span></span><span id="detectionCount">检测 —</span></div></article>
       <article class="card"><div class="feature-line"><div class="feature-icon violet">⌖</div><div class="feature-description"><h2>视觉检测</h2><p>识别画面里的鸭子，显示检测框</p></div><label class="switch"><input type="checkbox" id="detectionToggle" data-online aria-label="开启视觉检测"><span></span></label></div><p class="hint" id="detectionStatus">只读检测，不连接运动服务，不驱动舵机。</p></article>
@@ -117,6 +145,6 @@
   <dialog id="powerDialog" aria-labelledby="powerDialogTitle"><div class="sheet-handle"></div><h2 id="powerDialogTitle">确认电源操作</h2><p class="hint" id="powerDialogMessage"></p><div class="button-row"><button class="secondary" id="cancelPower">取消</button><button class="danger" id="confirmPower">确认</button></div></dialog>
   <dialog id="updateDialog" aria-labelledby="updateDialogTitle"><div class="sheet-handle"></div><h2 id="updateDialogTitle">安装鸭子软件更新</h2><p class="hint" id="updateConfirmText"></p><div class="button-row"><button class="secondary" id="cancelUpdate">取消</button><button class="primary" id="confirmUpdate">确认安装</button></div></dialog>
   <div id="toast" role="status" aria-live="polite"></div>
-  <script src="duck-core.js"></script><script src="web-backend.js"></script><script src="servo-control.js"></script><script src="ota.js"></script><script src="diagnostics.js"></script><script src="phone-voice.js"></script><script src="app.js"></script>
+  <script src="duck-core.js"></script><script src="web-backend.js"></script><script src="servo-control.js"></script><script src="ota.js"></script><script src="diagnostics.js"></script><script src="phone-voice.js"></script><script src="voice-chat.js"></script><script src="app.js"></script>
 </body>
 </html>

@@ -145,7 +145,9 @@
     return milliseconds;
   }
 
-  function parse(text, options = {}) {
+  // A recognized parameter template with a refused value is not a chat fallback.
+  const invalidParameter = Symbol('invalidParameter');
+  function matchCommand(text, options) {
     const sentence = normalize(text);
     if (!sentence) return null;
     if (phrases.has(sentence)) return phrases.get(sentence);
@@ -159,16 +161,33 @@
         if (!match) continue;
         let value = number(match[1]);
         const unit = /^(秒|seconds?)$/.test(match[2]) ? 'seconds' : /^(步|steps?)$/.test(match[2]) ? 'steps' : 'meters';
-        if (command.axis !== 'vx' && unit !== 'seconds') return null;
+        if (command.axis !== 'vx' && unit !== 'seconds') return invalidParameter;
         if (/^(厘米|centi)/.test(match[2])) value /= 100;
         const parameter = Object.freeze({ unit, value });
         try {
           const durationMs = duration(parameter, options);
           return Object.freeze({ ...command, parameter, durationMs });
-        } catch { return null; }
+        } catch { return invalidParameter; }
       }
     }
     return null;
+  }
+
+  function parse(text, options = {}) {
+    const match = matchCommand(text, options);
+    return match === invalidParameter ? null : match;
+  }
+
+  // Only call for a current, released recording's final text. Never reclassify
+  // after executing a command, and never feed replies or typed chat into this.
+  function routeSpeech(text, options = {}) {
+    if (typeof text !== 'string' || !text.trim() ||
+        /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\ud800-\udfff]/u.test(text))
+      return { kind: 'reject', reason: 'invalid_text' };
+    const command = matchCommand(text, options);
+    if (command === invalidParameter) return { kind: 'reject', reason: 'invalid_parameter' };
+    if (command) return { kind: 'command', command };
+    return { kind: 'chat', text: text.trim() };
   }
 
   function planMovement(command, current = {}, options = {}) {
@@ -199,5 +218,5 @@
     velocity[axis] = Math.max(-cap, Math.min(cap, requested)) || 0;
     return { velocity, axis, durationMs, mode: durationMs === null ? 'continuous' : 'timed', limited: Math.abs(requested) > cap };
   }
-  return { commands, templates, DEFAULT_LIMITS, parse, planMovement };
+  return { commands, templates, DEFAULT_LIMITS, parse, routeSpeech, planMovement };
 });

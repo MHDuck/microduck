@@ -33,6 +33,7 @@
   const diagnostics = new window.DuckDiagnostics.Monitor(
     () => native('request', { method: 'GET', path: '/api/diagnostics' }, 12000),
     view => window.DuckDiagnostics.render(document, ['controlHardware', 'systemHardware'], view));
+  const chat = window.DuckVoiceChat.mount(document, (method, params) => rtc.rpc(method, params, 4500));
   function closeRtc() { $('modelPin').value = ''; $('modelResult').textContent = ''; state.models = { items: [], slots: {} }; renderModels(); servos.disconnect(); if (webBackend) webBackend.close(); webBackend = null; rtc.close(); standUpRobotTime = null; }
   function toast(message, error = false) {
     $('toast').textContent = message;
@@ -72,7 +73,7 @@
       if (!phoneSpeechTask || event.session !== phoneSpeechTask.session || !state.foreground) return;
       if (phoneSpeechTask.released && event.state !== 'processing') return;
       phoneSpeechTask.state = event.state;
-      $('phoneSpeechStatus').textContent = event.state === 'loading' ? '正在加载内置语音模型，请保持按住，等“正在听”后再说话…' : event.state === 'processing' ? '正在识别完整口令，请稍候…' : '正在听，请说一句指令，松开后识别。';
+      $('phoneSpeechStatus').textContent = event.state === 'loading' ? '正在加载内置语音模型，请保持按住，等“正在听”后再说话…' : event.state === 'processing' ? '正在识别整句话，请稍候…' : '正在听，请说一句话，松开后识别。';
       renderPhoneSpeech();
     }
     else if (event.type === 'updateProgress') { updater?.progress(event.progress); }
@@ -191,7 +192,15 @@
     if (tab === 'settings' && state.online && !state.modelTask) refreshModels().catch(error => toast(explain(error), true));
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
+  $('chatToVoice').addEventListener('click', () => $('phoneSpeak').scrollIntoView({ block: 'center' }));
+  function syncChat() {
+    const esp = webBackend?.se9 || webBackend?.directJoystick || webBackend?.info?.platform === 'esp32s3';
+    $('chatCard').hidden = Boolean(esp);
+    $('phoneChatControls').hidden = Boolean(esp);
+    chat.sync(state.online && !esp && state.loginEpoch === null && rtc.isOpen(), sessionEpoch, state.foreground && !document.hidden);
+  }
   function renderEnabled() {
+    syncChat();
     const updateBle = state.ble && (!state.bleSerial || !state.serial || state.bleSerial === state.serial);
     updater?.connection(state.serial || state.host, updateBle ? 'ble' : state.online && rtc.isOpen() ? 'lan' : null);
     const updating = Boolean(updater?.applying);
@@ -1118,15 +1127,30 @@
     const task = { session: `phone-${++phoneGeneration}`, epoch: sessionEpoch, pointerId, released: false, state: 'loading' };
     phoneSpeechTask = task;
     $('phoneTranscript').hidden = true;
-    $('phoneSpeechStatus').textContent = '保持按住，等“正在听”后说一句口令，松开识别。'; renderPhoneSpeech();
+    $('phoneSpeechStatus').textContent = '保持按住，等“正在听”后说一句话，松开识别。'; renderPhoneSpeech();
     try {
       const result = await native('phoneSpeechStart', { session: task.session, language: state.settings.voice.language }, 120000);
       if (phoneSpeechTask !== task || task.epoch !== sessionEpoch || !state.foreground || !state.online) return;
       if (!task.released || !result || result.session !== task.session || typeof result.text !== 'string') throw new Error('没有收到松开后的完整识别结果，未执行指令。');
-      phoneSpeechTask = null; renderPhoneSpeech();
       $('phoneTranscript').hidden = false; $('phoneTranscript').textContent = `识别结果：${result.text}`;
-      const command = window.DuckPhoneVoice.parse(result.text, voiceOptions());
-      if (!command) { $('phoneSpeechStatus').textContent = '口令未匹配或参数超出范围，未执行操作。请查看指令表和语音参数。'; return; }
+      const route = window.DuckPhoneVoice.routeSpeech(result.text, voiceOptions());
+      if (route.kind === 'reject') {
+        $('phoneSpeechStatus').textContent = route.reason === 'invalid_parameter'
+          ? '口令参数无效或超出范围，未执行，也未发给小智。' : '没有识别到有效内容，请重试。';
+        return;
+      }
+      if (route.kind === 'chat') {
+        if ($('chatCard').hidden) {
+          $('phoneSpeechStatus').textContent = '口令未匹配，未执行操作。请查看指令表和语音参数。'; return;
+        }
+        if (!rtc.isOpen() || document.hidden || $('phoneSpeak').disabled || document.querySelector('dialog[open]')) {
+          $('phoneSpeechStatus').textContent = '当前无法使用小智，本次未发送。'; return;
+        }
+        $('phoneSpeechStatus').textContent = chat.submitSpeech(route.text) || '已转到小智对话，请查看下方状态。';
+        return;
+      }
+      const command = route.command;
+      phoneSpeechTask = null; renderPhoneSpeech();
       phoneCommandTask = task;
       $('phoneSpeechStatus').textContent = `已识别“${command.label}”，正在处理…`;
       const message = await executePhoneCommand(command, task);
@@ -1336,6 +1360,7 @@
   }, 100);
   function suspendControls() {
     state.foreground = false;
+    chat.suspend();
     cancelStandUp('APP 已离开前台，已停止等待起身结果；回到前台后请检查鸭子状态。');
     webBackend?.stopSkill();
     webBackend?.cancelMouth();
@@ -2011,9 +2036,10 @@
     if (width > 0 && height > 0) $('videoBox').style.aspectRatio = `${width} / ${height}`;
   }
   const rtc = new C.DuckRTC({
-    controlReady: () => { if (state.online && !servos.connected) servos.connect(webBackend?.directJoystick); },
+    controlReady: () => { syncChat(); if (state.online && !servos.connected) servos.connect(webBackend?.directJoystick); },
     state: message => {
       cameraState(message);
+      syncChat();
       if (message === '视频已连接') {
         if (webReconnect?.rtcOnly && !webReconnect.inFlight && rtc.isOpen()) cancelWebReconnect(false);
         if (state.online && rtc.isOpen() && !servos.connected) servos.connect(webBackend?.directJoystick);

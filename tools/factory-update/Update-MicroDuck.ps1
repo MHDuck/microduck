@@ -1,6 +1,7 @@
 ﻿#Requires -Version 5.1
 param([string]$Board = '', [switch]$Quick)
 $ErrorActionPreference = 'Stop'
+$defaultBoard = ([string]$env:MICRODUCK_BOARD).Trim()
 $transcriptStarted = $false
 
 try {
@@ -65,16 +66,36 @@ try {
         }
     )
     if ($files.Count -le 1) { throw '没有可更新文件；请在 bin、deploy、policies 等目录中保留需要更新的文件。' }
+    if (-not $Quick -and ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin/voiced')) -or
+            (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'systemd/voiced.service')))) {
+        foreach ($name in @('bin/mediad','bin/voiced','systemd/voiced.service')) {
+            $path = Join-Path $PSScriptRoot $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+                throw "小智组件不完整，请重新解压完整包。缺少或为空的文件为 $name"
+            }
+        }
+        Write-Host '将安装并启动小智服务，重启后自动运行。对话由 App 开启。'
+    }
+    Write-Host '请确认机器人已停稳、解除使能并保持供电。更新会断开控制连接，包内的 robotd.toml 会覆盖板端同名配置。'
     if ([string]::IsNullOrWhiteSpace($Board)) {
-        $Board = Read-Host '主板地址（用户名@IP 或主机名，直接回车使用 radxa@192.168.3.182）'
-        if ([string]::IsNullOrWhiteSpace($Board)) { $Board = 'radxa@192.168.3.182' }
+        $hint = if ($defaultBoard) { "，回车使用 $defaultBoard" } else { '' }
+        $Board = Read-Host "主板地址（IP 或 用户名@IP$hint）"
+        if ([string]::IsNullOrWhiteSpace($Board)) { $Board = $defaultBoard }
     }
     $Board = $Board.Trim()
-    if ($Board -match '(^-|\s)') { throw '主板地址不能以 - 开头或包含空格，请输入 用户名@IP 或主机名。' }
+    if ($Board -match '^[0-9]{1,3}(\.[0-9]{1,3}){3}$') { $Board = "radxa@$Board" }
+    if ($Board -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
+        throw '请填写目标板 IP 或 用户名@主机名。未连接任何设备。'
+    }
     Write-Host "更新包 $packageVersion：目标 $Board，更新 $($files.Count - 1) 个现有文件。"
     $payload = @($files | ForEach-Object { $_.FullName })
+    # FileInfo.FullName expands Windows 8.3 names. Derive both sides from FileInfo.
+    $rootPrefix = (Get-Item -LiteralPath $installer).DirectoryName.TrimEnd('\') + '\'
     $receive = foreach ($file in $files) {
-        $name = $file.FullName.Substring($PSScriptRoot.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+        if (-not $file.FullName.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "文件路径超出更新目录 $($file.FullName)"
+        }
+        $name = $file.FullName.Substring($rootPrefix.Length).Replace('\', '/')
         Write-Host "  $name ($($file.Length) bytes)"
         $encodedName = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name))
         "receive $encodedName $($file.Length)"
@@ -123,7 +144,10 @@ rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_d
     }
     if ($status -ne 0) { throw "板端未确认完成（SSH 退出码 $status）。请保留上面的提示和备份路径。" }
 
-    Write-Host '[3/3] 更新完成，已恢复原有文件保护和服务状态。请保留过程日志及板端备份路径。' -ForegroundColor Green
+    Write-Host '[3/3] 更新完成，已恢复原有文件保护。请保留过程日志及板端备份路径。' -ForegroundColor Green
+    if (-not $Quick -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin/voiced'))) {
+        Write-Host '小智服务已通过本机状态检查。请重新连接 App，在「功能 → 小智对话」开启，首次使用按提示绑定设备。'
+    }
     exit 0
 } catch {
     Write-Host "更新未确认成功。$($_.Exception.Message)" -ForegroundColor Red

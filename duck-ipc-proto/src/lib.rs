@@ -186,7 +186,11 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `robot.audio` accepts an opaque `file_id` instead of a tag; tag playback uses installed overrides.
 /// # v23 — restart the robot control service
 /// `system.restartRobot` asks configd to restart robotd, even when robotd cannot answer.
-pub const API_VERSION: u32 = 23;
+/// # v24 — independent text-only XiaoZhi chat
+/// `voice.chat` goes to voiced. No motion or microphone commands are accepted there.
+/// # v25 — XiaoZhi uses the existing control session
+/// `voice.chat` takes no additional credentials. Cloud device binding stays on the board.
+pub const API_VERSION: u32 = 25;
 
 /// The longest an update may legitimately go quiet, in seconds — the pre-install hook's ceiling.
 ///
@@ -227,6 +231,7 @@ pub mod socket {
     /// Under `/run/tofd/` for the same reason as the pad's: it is that unit's
     /// `RuntimeDirectory=`, so systemd removes the socket when the daemon stops.
     pub const TOF: &str = "/run/tofd/tof.sock";
+    pub const VOICE: &str = "/run/voiced/voice.sock";
 }
 
 /// Where each daemon publishes what it is running: `/run/<service>/identity.json`.
@@ -341,6 +346,7 @@ pub mod method {
     /// Turn policy execution on or off.
     pub const ROBOT_ENABLE: &str = "robot.enable";
     pub const ROBOT_SPEECH: &str = "robot.speech";
+    pub const VOICE_CHAT: &str = "voice.chat";
     pub const ROBOT_VISION: &str = "robot.vision";
     pub const ROBOT_JOINTS: &str = "robot.joints";
     /// Set all HD1910 servos' current positions to the official zero after unloading.
@@ -607,6 +613,26 @@ pub enum Id {
 
 // ── calls ────────────────────────────────────────────────────────────────────
 
+/// Reuse the App control session. Keep chat text out of logs.
+/// Empty struct variants keep strict field validation even for operations without arguments.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VoiceChatParams {
+    Enable {},
+    Disable {},
+    Restart {},
+    Status {},
+    Submit { turn_id: String, text: String },
+    Turn { turn_id: String },
+    Cancel { turn_id: String },
+}
+
+impl std::fmt::Debug for VoiceChatParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VoiceChatParams(<redacted>)")
+    }
+}
+
 /// A method together with its parameters.
 ///
 /// Every request is built from one of these and read back as one, so a method can never be
@@ -648,6 +674,7 @@ pub enum Call {
     RobotEnable(EnableParams),
     /// Query or enable microphone keyword control. Off after every daemon restart.
     RobotSpeech(FeatureParams),
+    VoiceChat(VoiceChatParams),
     /// Reserved recognition control; currently reports unavailable.
     RobotVision(FeatureParams),
     /// Exclusive, leased single-joint adjustment through the control loop.
@@ -744,6 +771,8 @@ pub enum Service {
     Pad,
     /// `tofd` — the depth stream.
     Tof,
+    /// Text chat and speaker playback. Receives no movement commands.
+    Voice,
 }
 
 /// How long answering a call holds a connection, and therefore which connection carries it.
@@ -800,6 +829,7 @@ impl Call {
             Call::RobotLook(_) => method::ROBOT_LOOK,
             Call::RobotStop => method::ROBOT_STOP,
             Call::RobotEnable(_) => method::ROBOT_ENABLE,
+            Call::VoiceChat(_) => method::VOICE_CHAT,
             Call::RobotSpeech(_) => method::ROBOT_SPEECH,
             Call::RobotVision(_) => method::ROBOT_VISION,
             Call::RobotJoints(_) => method::ROBOT_JOINTS,
@@ -891,6 +921,7 @@ impl Call {
             // The version handshake. `updaterd` answers it because it is the service on the
             // recovery path — the one that must reply when the rest of the robot does not.
             Call::Hello(_) => (Updater, Prompt),
+            Call::VoiceChat(_) => (Voice, Prompt),
 
             // ── updaterd ────────────────────────────────────────────────────
             //
@@ -1025,6 +1056,7 @@ impl Call {
             Call::RobotHead(p) => encode(p),
             Call::RobotLook(p) => encode(p),
             Call::RobotEnable(p) => encode(p),
+            Call::VoiceChat(p) => encode(p),
             Call::RobotSpeech(p) | Call::RobotVision(p) => encode(p),
             Call::RobotJoints(p) => encode(p),
             Call::RobotDo(p) => encode(p),
@@ -1104,6 +1136,7 @@ impl Call {
             method::ROBOT_LOOK => Call::RobotLook(decode(params)?),
             method::ROBOT_STOP => Call::RobotStop,
             method::ROBOT_ENABLE => Call::RobotEnable(decode(params)?),
+            method::VOICE_CHAT => Call::VoiceChat(decode(params)?),
             method::ROBOT_SPEECH => Call::RobotSpeech(decode(params)?),
             method::ROBOT_VISION => Call::RobotVision(decode(params)?),
             method::ROBOT_JOINTS => Call::RobotJoints(decode(params)?),
@@ -1257,6 +1290,7 @@ pub mod test_support {
             Call::RobotSpeech(FeatureParams {
                 enabled: Some(false),
             }),
+            Call::VoiceChat(VoiceChatParams::Status {}),
             Call::RobotVision(FeatureParams::default()),
             Call::RobotJoints(JointsParams::default()),
             Call::RobotCalibrateServos,
@@ -4235,7 +4269,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            52,
+            53,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }

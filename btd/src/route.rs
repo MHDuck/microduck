@@ -51,7 +51,7 @@ impl TryFrom<proto::Service> for Upstream {
             // Not sockets `btd` holds. Unreachable in practice, because `permits` refuses every
             // call these answer — and an error rather than a panic so that staying true is not
             // something this file has to be careful about.
-            proto::Service::Pad | proto::Service::Tof => Err(()),
+            proto::Service::Pad | proto::Service::Tof | proto::Service::Voice => Err(()),
         }
     }
 }
@@ -273,7 +273,7 @@ fn permits(call: &proto::Call) -> bool {
         // `tofd`, which is not one of the sockets `btd` holds. When a phone has a
         // reason to see what the robot sees, it will be through `mediad`'s video path
         // (`architecture.md` §5.2), where depth belongs next to the frame it annotates.
-        TofStream => false,
+        TofStream | VoiceChat(_) => false,
     }
 }
 

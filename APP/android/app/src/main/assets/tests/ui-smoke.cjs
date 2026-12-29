@@ -67,6 +67,12 @@ async createAnswer(){return{type:'answer',sdp:'fake-answer'};}
 async addIceCandidate(){}
 async setLocalDescription(){setTimeout(()=>{if(this.closed)return;const dc=this.dc={label:'control',readyState:'connecting',send:text=>{for(const line of text.trim().split(/\\r?\\n/)){const r=JSON.parse(line);window.__rpcCalls.push(r);let result={accepted:true};let error;
 if(r.method==='media.video')result={width:1280,height:720,rotate:0};
+else if(r.method==='voice.chat'){
+  const {op,turn_id}=r.params;
+  if(op==='enable')window.__chatOn=true;
+  if(op==='disable')window.__chatOn=false;
+  result=op==='submit'?{state:'thinking',turn_id}:{enabled:!!window.__chatOn,state:window.__chatOn?'ready':'disabled'};
+}
 else if(r.method==='system.info')result={name:'橙子鸭',serial:window.__deviceSerial,uptime_seconds:123,...(window.__se9?{variant:'se9',axes:9,platform:'esp32s3'}:{})};
 else if(r.method==='update.status')result=window.__updateStatus();
 else if(r.method==='update.check')result=window.__updateCheck();
@@ -215,6 +221,8 @@ async function rustSe9Cases() {
     ip4:'192.168.1.2',rssi_dbm:-65,signal:70};window.__rpcCalls=[];document.getElementById('lanConnect').click()`);
   await waitFor("document.body.classList.contains('se9') && !document.getElementById('shakeHead').disabled", 'SE9 login');
   assert.deepEqual(await visibleIds(), [20,21,22,31,32,34,10,11,12]);
+  assert.ok(await evaluate("document.getElementById('chatCard').hidden && document.getElementById('phoneChatControls').hidden"));
+  assert.equal(await evaluate("window.__rpcCalls.some(r=>r.method==='voice.chat')"), false, 'SE9 never receives XiaoZhi RPCs');
   await evaluate("window.__health.network={...window.__netStatus,rssi_dbm:-55,signal:90};document.querySelector('.joysticks').scrollIntoView({block:'start'})");
   await waitFor(button('duckWifiSignal') + ".textContent==='-55 dBm · 90%'", 'SE9 refresh');
   for (const id of ['systemWifiSignal','dialogDuckWifiSignal'])
@@ -419,6 +427,8 @@ async function robotRestartCases() {
     assert.equal(await evaluate(`window.__calls.some(r=>['scan','connect'].includes(r.op))`), false, 'Recovery must not need BLE discovery');
     assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.init','robot.enable','robot.mouth','robot.do'].includes(r.method)||r.method==='robot.move'&&(r.params.vx||r.params.vy||r.params.vyaw))`), false, 'Recovery cannot replay movement');
     assert.equal((await restartCalls()).length, 1, 'Reconnect does not resubmit initialization');
+    // The connection label can turn green while login still refreshes settings.
+    await waitFor(`!document.getElementById('restartRobot').disabled`, `${mode}: restart button usable after login completes`);
     await evaluate(`window.__rpcCalls=[];window.__calls=[];window.__restartError={code:-32601,message:'unknown method'}`);
     await click(); await sleep(80);
     assert.equal((await restartCalls()).length, 1);
@@ -666,6 +676,37 @@ async function phoneVoiceCases() {
 
   await clear(); await click('phoneSpeak');
   assert.equal(await evaluate(`window.__phoneRequests.length`), 0, 'A click without hold is not a recording');
+  const submissions = () => evaluate(`window.__rpcCalls.filter(r=>r.method==='voice.chat'&&r.params.op==='submit').map(r=>r.params.text)`);
+  await clear(); await say('讲个笑话');
+  assert.deepEqual(await submissions(), [], 'Disabled XiaoZhi never auto-starts');
+  assert.match(await evaluate(`${el('phoneSpeechStatus')}.textContent`), /小智已关闭/);
+  await click('chatToggle');
+  await until(()=>evaluate(`!${el('chatSend')}.disabled`),'Shared control can now chat');
+  await click('chatToVoice');
+  await clear(); const spoken = await say('你会坐下吗？');
+  await evaluate(`window.__phoneReply('你会坐下吗？',${JSON.stringify(spoken)})`); await sleep(40);
+  assert.deepEqual(await submissions(), ['你会坐下吗？'], 'One final speech result submits once');
+  assert.equal((await commandRpcs()).length,0,'Mentioning a command cannot actuate');
+  await clear(); await say('张嘴');
+  assert.equal((await commandRpcs()).filter(r=>r.method==='robot.mouth').length,1,'Controls remain available during chat');
+  assert.deepEqual(await submissions(),[]);
+  await clear(); await say('前进101步');
+  assert.deepEqual(await submissions(),[]);
+  assert.equal((await commandRpcs()).length,0);
+  await evaluate(`window.__initError={code:-32000,message:'safety protection latched'}`);
+  await clear(); await say('初始化');
+  assert.equal((await commandRpcs()).filter(r=>r.method==='robot.init').length,1);
+  assert.deepEqual(await submissions(),[], 'Rejected action never becomes a chat');
+  await evaluate(`window.__initError=null`);
+  await clear(); await say('不要坐下');
+  assert.equal((await commandRpcs()).length,0);
+  assert.deepEqual(await submissions(),['不要坐下']);
+  await clear(); const ignored = await start(); await click('phoneCancel');
+  await evaluate(`window.__phoneReply('讲个笑话',${JSON.stringify(ignored)})`); await sleep(50);
+  assert.deepEqual(await submissions(),[], 'No chat after cancellation');
+  await click('chatToggle');
+
+  await clear();
   const early = await start();
   assert.match(await evaluate(`${el('phoneSpeechEngine')}.textContent`), /中文和英文离线模型/);
   await evaluate(`window.__phoneReply('张嘴')`); await sleep(100);
@@ -768,9 +809,13 @@ async function phoneVoiceCases() {
   await evaluate(`window.__initError=null`);
   await evaluate(`window.__emitPolicy('stand')`); await clear(); await say('Stand up');
   assert.equal(await evaluate(`window.__rpcCalls.some(r=>['robot.enable','robot.do'].includes(r.method))`),false,'Already standing does not toggle');
+  await click('chatToggle');
   await clear(); await say('坐下'); await until(()=>evaluate(`window.__policy==='sit'`),'Sit reaches seated pose');
+  assert.deepEqual(await submissions(), [], 'Sit remains a command when chat is enabled');
   assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.do'&&r.params.skill==='sit_toggle').length`),1);
   await clear(); await say('sitdown'); assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.do')`),false,'Already seated stays seated');
+  assert.deepEqual(await submissions(), [], 'A no-op posture does not fall through to chat');
+  await click('chatToggle');
   await clear(); await say('起来'); await until(()=>evaluate(`window.__policy==='stand'`),'Stand from seated pose');
   assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.do'&&r.params.skill==='sit_toggle').length`),1);
   await clear(); await say('捡东西');
@@ -1393,6 +1438,19 @@ async function reconnectCases() {
     await evaluate(`document.querySelector('.bottom-nav [data-tab="features"]').click();window.__rpcCalls=[]`);
     assert.ok(await evaluate("document.getElementById('audioMouth').checked"));
     assert.equal(await evaluate(`window.__rpcCalls.some(r=>r.method==='robot.audio'&&r.params.op==='play')`),false,'Selecting mouth sync does not start any sound or movement');
+    // A chat interaction must reuse the active signalling socket and control DataChannel.
+    await waitFor(`!document.getElementById('chatToggle').disabled`, 'Chat automatically fetched status via control');
+    assert.equal(await evaluate(`document.getElementById('chatStatus').textContent`),'已关闭');
+    await evaluate(`window.__chatSocket=window.__lastSocket;window.__chatControl=window.__cameraChannel`);
+    await evaluate(`document.getElementById('chatToggle').click()`);
+    await waitFor(`!document.getElementById('chatSend').disabled`, 'Chat enabled via control');
+    await evaluate(`document.getElementById('chatText').value='你好';document.getElementById('chatSend').click()`);
+    await waitFor(`!document.getElementById('chatCancel').hidden`, 'Chat accepted via control');
+    await evaluate(`document.getElementById('chatToggle').click()`);
+    await waitFor(`document.getElementById('chatStatus').textContent==='已关闭'`, 'Chat disabled via control');
+    assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='voice.chat').map(r=>r.params.op)`),['enable','submit','disable']);
+    assert.equal(await evaluate(`window.__chatSocket===window.__lastSocket&&window.__chatControl===window.__cameraChannel&&window.__chatControl.readyState==='open'`),true);
+    assert.equal(await evaluate(`window.__rpcCalls.filter(r=>r.method==='voice.chat').every(r=>!('key' in r.params))`),true);
     await evaluate(`document.querySelector('#builtinAudio [data-tag="greet"] .audio-play').click()`);await sleep(150);
     assert.deepEqual(await evaluate(`window.__rpcCalls.filter(r=>r.method==='robot.audio'&&r.params.op==='play').map(r=>r.params)`),[{op:'play',tag:'greet',mouth:true}]);
     assert.match(await evaluate(`document.getElementById('audioPlaying').textContent`),/打招呼.*嘴巴联动/);

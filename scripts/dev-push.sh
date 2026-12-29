@@ -451,6 +451,8 @@ cp "$BIN"/padd staged/
 # The WebRTC gateway. Its unit ships with an `[Install]` section, so postinstall enables and starts
 # it and `on_apply` restarts it, exactly as for every other daemon here.
 cp "$BIN"/mediad staged/
+# Only ship the runtime. Each board keeps its own XiaoZhi identity.
+cp "$BIN"/voiced staged/
 # The voice generator (postinstall renders the per-robot bank with it) and the
 # mic classifier pair — pet-detect for live listening, pet-features for training.
 cp "$BIN"/sounds staged/
@@ -543,6 +545,9 @@ cargo run -p xtask -- package \
     --include "btd/systemd/sysusers.d/btd.conf=systemd/sysusers.d/btd.conf" \
     --include "padd/systemd/padd.service=systemd/padd.service" \
     --include "padd/systemd/sysusers.d/padd.conf=systemd/sysusers.d/padd.conf" \
+    --include "voiced/systemd/voiced.service=systemd/voiced.service" \
+    --include "tools/factory-update/Install-Board.py=scripts/setup-voiced.py" \
+    --include "docs/robot/app-xiaozhi-protocol.md=docs/robot/app-xiaozhi-protocol.md" \
     --include "mediad/systemd/mediad.service=systemd/mediad.service" \
     --include "mediad/systemd/sysusers.d/mediad.conf=systemd/sysusers.d/mediad.conf" \
     --include "tof/systemd/tofd.service=systemd/tofd.service" \

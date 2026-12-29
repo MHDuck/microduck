@@ -1,0 +1,34 @@
+[Unit]
+Description=MicroDuck XiaoZhi text chat and speaker
+After=local-fs.target sound.target
+
+[Service]
+Type=exec
+ExecStart=/opt/robot/voice/bin/voiced /etc/robot/voiced.json
+User=voiced
+Group=mediad
+SupplementaryGroups=voiced audio
+Environment=HOME=/var/lib/voiced
+RuntimeDirectory=voiced
+RuntimeDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+Nice=5
+MemoryMax=96M
+TasksMax=24
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# RK3566 card 0, device 0. Only mixer control and playback, no PCM capture.
+DevicePolicy=closed
+DeviceAllow=/dev/snd/controlC0 rw
+DeviceAllow=/dev/snd/pcmC0D0p rw
+
+[Install]
+WantedBy=multi-user.target

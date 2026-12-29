@@ -10,6 +10,10 @@ master 已集成独立视觉功能，支持 ArUco 注视与停走跟随；部署
 
 重新安装或更新软件：[重新部署软件](重新部署软件.md) → [校准](校准.md)。断连或刷机恢复见 [断开连接处理](断开连接处理.md)。
 
+## 小智对话 · App 联调
+
+使用本分支编译的 Android 0.1.39 和配套板端。个人调试用 `sh xh_push.sh --build 用户名@板端IP`，工厂请使用[完整更新包](docs/robot/xh-release.md)。安装后在「功能 → 小智对话」开启。参见[首次绑定](docs/robot/xiaozhi-binding.md)和[接口文档](docs/robot/app-xiaozhi-protocol.md)。
+
 ## 1. 项目简介
 
 本工程 fork 自 [Pollen Robotics / microduck](https://github.com/pollen-robotics/microduck)，在其 Rust 运行时基础上适配 **飞特 HD1910 电机**，并将 IMU 改为通过 **I²C（IIC）连接的 BNO085**。
@@ -140,9 +144,9 @@ bash build.sh
 sh xh_push.sh radxa@192.168.2.90
 ```
 
-上传入口为仓库根目录的 [xh_push.sh](xh_push.sh)。`bash build.sh` 默认编译 `robotd`、`mediad`、`padd`、`configd`，输出到 `target/native/aarch64-unknown-linux-gnu/release/`，并自动准备 ARM64 GStreamer / udev sysroot。已有这四个程序的最新编译产物时，可直接上传。
+上传入口为仓库根目录的 [xh_push.sh](xh_push.sh)。`bash build.sh` 默认编译 `robotd`、`mediad`、`padd`、`configd`、`voiced`，输出到 `target/native/aarch64-unknown-linux-gnu/release/`，并自动准备 ARM64 GStreamer / udev sysroot。已有这五个程序的最新编译产物时，可直接上传。
 
-上传脚本下发四个程序、`configd.service`、`policies/*.onnx`、控制 / 诊断脚本与 `deploy/robotd.toml`，校验四个二进制、`configd.service`、键盘脚本和配置的 SHA-256。更新时先停止 `robotd` / `mediad` / `padd`，替换文件并重新加载 systemd，再重启 `configd`、启动 `robotd`，最后恢复原本运行中的 `mediad` / `padd`；原本停止的客户端保持停止。不带 `--build` 时不会自动编译；也可用 `sh xh_push.sh --build <用户@地址>` 一次编译并上传（Cargo 缓存需齐全）。此入口用于已有运行环境的板子，其他系统服务定义和运行库由完整部署入口安装。
+上传脚本下发五个程序、`voiced.service`、`configd.service`、`policies/*.onnx`、控制 / 诊断脚本与 `deploy/robotd.toml`，校验五个二进制、`configd.service`、键盘脚本和配置的 SHA-256。更新时先停止 `robotd` / `mediad` / `padd`，替换文件并重新加载 systemd，再重启 `configd`、启动 `robotd`，最后恢复原本运行中的 `mediad` / `padd`；原本停止的客户端保持停止。不带 `--build` 时不会自动编译；也可用 `sh xh_push.sh --build <用户@地址>` 一次编译并上传（Cargo 缓存需齐全）。此入口用于已有运行环境的板子，其他系统服务定义和运行库由完整部署入口安装。
 
 若 8080 网页的“初始化”提示“不支持 `system.restartRobot`”，旧版上传脚本曾遗漏 `configd` 及其服务配置，导致新网页仍连接旧版配置服务。使用当前仓库重跑 `./xh_push.sh --build <用户@地址>`，脚本会一起更新它们，授权 `mediad` 调用重启接口并重启 `configd`。完成后强制刷新网页，再重新 connect。
 
@@ -152,7 +156,7 @@ sh xh_push.sh radxa@192.168.2.90
 
 重新启动板端键盘程序，核对启动时或按 **L** 显示的 `[键盘]` 行。它记录启动时的脚本路径、进程号和 SHA-256 前 12 位，校验码应与上传结果一致。按 Enter 只会重启 `robotd` 并请求起身，已运行的 Python 进程仍使用原来的代码。新版键盘只显示 `robotd` 上报的起身剩余时间。
 
-兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的四个程序、`configd.service`、音频目录配置、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。原有 `robotd.toml` 和 `configd.service` 会分别保留一份 `.xh-backup`。
+兼容 Direct Update 的文件写保护：`xh_push.sh` 用 `lsattr` 检查本次覆盖的五个程序、`voiced.service`、`configd.service`、音频目录配置、`policies/*.onnx`、控制/诊断脚本及 `/etc/robot/robotd.toml`，对已有 `i` 属性的文件先执行 `sudo chattr -i`，远程安装结束后恢复 `sudo chattr +i`。部署失败或收到 HUP/INT/TERM 时也会尝试恢复；解锁失败会阻止安装，恢复失败会报错退出。原本未保护或新增的文件保持可写，未参与本次上传的文件及引导配置保持原状。原有 `robotd.toml` 和 `configd.service` 会分别保留一份 `.xh-backup`。
 
 上传时也会安装 `mediad` 的 `60-duck-audio.conf` 并执行 `systemctl daemon-reload`。服务启动后由 systemd 创建并授权 `/var/lib/duck-audio`，使开启 `ProtectSystem=strict` 的媒体服务可以保存手机上传的音频。已有音频文件会保留；原本停止的 mediad 仍保持停止，下次启动时配置生效。
 

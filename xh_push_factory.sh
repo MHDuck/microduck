@@ -24,7 +24,7 @@ while (($#)); do
                 'Usage: bash xh_push_factory.sh [--artifact daemon-X.tar.zst] [--apk app.apk] [--output directory]' \
                 'Default: rebuild the complete board package and Android APK in WSL, then generate' \
                 'dist/MicroDuck-Factory/ and dist/MicroDuck-Factory.zip for Windows deployment.' \
-                '--artifact: reuse an explicitly selected full board package instead of rebuilding.' \
+                '--artifact: reuse a full factory artifact containing mediad, voiced and voiced.service.' \
                 '--apk: use an explicitly selected, tested APK instead of rebuilding it.' \
                 'Factory builds always compile robotd without testlog. --artifact reuses an existing build as-is.' \
                 '--output: choose another factory directory (paths are relative to this repository).' \
@@ -73,5 +73,6 @@ fi
 
 python3 tools/factory-update/package.py --artifact "$artifact" --apk "$apk" --output "$output" --replace
 printf '%s\n' 'Factory kit ready. Give the complete folder or ZIP to the factory.' \
-    'On Windows, double-click Update-MicroDuck.cmd for a full update.' \
+    'Double-click Update-MicroDuck.cmd to install and start voiced with chat initially disabled.' \
+    'Quick mode does not install or upgrade voiced.' \
     'Double-click Update-MicroDuck-Quick.cmd to update robotd, mediad, configd, configd.service, robotd.toml, scripts/keyboard-control.py, policies/*.onnx and the packaged servo-web files.'

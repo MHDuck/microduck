@@ -115,6 +115,12 @@ if [ -d systemd/sysusers.d ]; then
     fi
 fi
 
+# The voice installer handles the account, per-board identity, immutable files,
+# restart and local status check. It must run after mediad's group is created.
+if [ -f bin/voiced ] || [ -f systemd/voiced.service ]; then
+    python3 -I scripts/setup-voiced.py --voice-only bin/voiced systemd/voiced.service
+fi
+
 # The unit files themselves.
 #
 # Overwritten rather than merged, matching what `install.sh` does: the unit file belongs to the
@@ -157,6 +163,7 @@ fi
 for unit in systemd/*.service systemd/*.timer; do
     [ -f "$unit" ] || continue
     name="$(basename "$unit")"
+    [ "$name" != voiced.service ] || continue
     install_unit "$unit" "${UNIT_DIR}/${name}"
     units="${units} ${name}"
 done

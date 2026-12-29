@@ -46,6 +46,7 @@ pub struct Sockets {
     pub config: PathBuf,
     pub pad: PathBuf,
     pub tof: PathBuf,
+    pub voice: PathBuf,
 }
 
 impl Default for Sockets {
@@ -56,6 +57,7 @@ impl Default for Sockets {
             config: proto::socket::CONFIG.into(),
             pad: proto::socket::PAD.into(),
             tof: proto::socket::TOF.into(),
+            voice: proto::socket::VOICE.into(),
         }
     }
 }
@@ -68,6 +70,7 @@ impl Sockets {
             proto::Service::Config => &self.config,
             proto::Service::Pad => &self.pad,
             proto::Service::Tof => &self.tof,
+            proto::Service::Voice => &self.voice,
         }
     }
 }

@@ -70,3 +70,7 @@ body:not(.se9) .se9-only,.se9 #quickShutdown,.se9 .drive-mode,.se9 .action-layou
 .se9 #standUpStatus.reported{margin:0 0 12px}
 .se9 .standard-only,.se9 #exitServos,.se9 .servo-unlock,.se9 .servo-row input,.se9 .servo-target,
 .se9 .servo-scale,.se9 .servo-reading span{display:none}
+#chatCode{display:block;font:600 26px/1.6 ui-monospace,monospace;letter-spacing:.22em;color:var(--text);user-select:text}
+#chatReply{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7}
+#chatCard .button-row button{padding-inline:6px}
+#chatStatus{overflow-wrap:anywhere}

@@ -371,7 +371,7 @@ fn the_artifact_carries_what_install_sh_reads() {
 /// it. Derived from the units rather than from a list kept by hand: adding a service and
 /// forgetting to stage its binary fails here.
 ///
-/// Two destinations, because the boot recovery net execs out of `/usr/local/sbin` on purpose — it
+/// The voice installer maintains /opt/robot/voice. The boot recovery net execs out of `/usr/local/sbin` on purpose — it
 /// runs when the release cannot, so reading its program through `current` would route the recovery
 /// through the thing being recovered. That path is checked too, against the `scripts/` entry the
 /// installers copy there, so an `ExecStart` pointing at neither still fails.
@@ -395,6 +395,16 @@ fn every_unit_in_the_artifact_can_exec_what_it_names() {
 
             let expected = match exec.strip_prefix("/opt/robot/daemon/current/bin/") {
                 Some(_) => format!("bin/{name}"),
+                None if exec == "/opt/robot/voice/bin/voiced" => {
+                    assert_eq!(path, "systemd/voiced.service");
+                    assert!(entries.contains_key("scripts/setup-voiced.py"));
+                    assert!(
+                        String::from_utf8_lossy(&entries["hooks/postinstall"].1).contains(
+                            "scripts/setup-voiced.py --voice-only bin/voiced systemd/voiced.service"
+                        )
+                    );
+                    "bin/voiced".to_owned()
+                }
                 None => {
                     assert_eq!(
                         exec,
