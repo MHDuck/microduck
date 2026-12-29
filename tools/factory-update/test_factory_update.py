@@ -112,6 +112,111 @@ class FactoryTests(unittest.TestCase):
             self.write(quick / name, (self.upload / name).read_text())
         return quick
 
+    def voice_upload(self):
+        self.write(self.upload / 'bin/voiced', 'new voiced')
+        self.write(self.upload / 'systemd/voiced.service', 'new voice unit')
+        for name, path in [('VOICE_BIN', 'opt/robot/voice/bin/voiced'),
+                           ('VOICE_CONFIG', 'etc/voiced.json'), ('LEGACY_VOICE', 'home/legacy.json'),
+                           ('VOICE_SOCKET', 'run/voice.sock')]:
+            self.start_patch(patch.object(installer, name, self.root / path))
+        self.start_patch(patch.object(installer, 'missing_voice_packages', return_value=[]))
+        self.start_patch(patch.object(installer, 'device_mac', return_value='02:00:00:00:00:01'))
+        self.start_patch(patch.object(installer.shutil, 'chown'))
+        self.start_patch(patch.object(installer, 'rpc', return_value={'enabled': False, 'state': 'disabled'}))
+
+    def test_fresh_voice_install_and_second_update_preserve_local_identity(self):
+        self.voice_upload()
+        installer.apply(self.upload, {})
+        first = installer.VOICE_CONFIG.read_bytes()
+        cfg = json.loads(first)
+        self.assertEqual(cfg['device_id'], '02:00:00:00:00:01')
+        self.assertEqual(installer.uuid.UUID(cfg['client_id']).version, 4)
+        self.assertNotIn(cfg['client_id'], installer.LOG_FILE.read_text())
+        self.assertEqual(installer.VOICE_CONFIG.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(installer.VOICE_BIN.read_text(), 'new voiced')
+        self.assertEqual(installer.VOICE_BIN.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.unit_dir / installer.VOICE).read_text(), 'new voice unit')
+        self.assertIn(('systemctl', 'enable', installer.VOICE), self.events)
+        self.assertIn(('systemctl', 'start', installer.VOICE), self.events)
+        installer.rpc.assert_called_once_with(installer.VOICE_SOCKET, 'voice.chat', {'op': 'status'})
+        self.states[installer.VOICE] = 'active'
+        self.events.clear()
+        installer.apply(self.upload, {})
+        self.assertEqual(first, installer.VOICE_CONFIG.read_bytes())
+        self.assertEqual(self.events.count(('systemctl', 'start', installer.VOICE)), 1)
+        self.assertIn(('systemctl', 'stop', installer.VOICE), self.events)
+        installer.device_mac.assert_called_once()
+
+    def test_standalone_import_and_older_gateway_config_migration(self):
+        self.voice_upload()
+        old = dict(device_id='previous', client_id='client', ws_token='private-test', microphone=True)
+        self.write(installer.LEGACY_VOICE, json.dumps(old))
+        installer.apply(self.upload, {})
+        result = json.loads(installer.VOICE_CONFIG.read_bytes())
+        self.assertEqual(result['client_id'], old['client_id'])
+        self.assertEqual(result['device_id'], old['device_id'])
+        self.assertEqual(result['ws_token'], old['ws_token'])
+        self.assertNotIn('microphone', result)
+        self.assertNotIn('private-test', installer.LOG_FILE.read_text())
+        result.update(playback_device='hw:0,0', client_id='current')
+        self.write(installer.VOICE_CONFIG, json.dumps(dict(result, listen='old', access_key='old')))
+        installer.apply(self.upload, {})
+        self.assertEqual(json.loads(installer.VOICE_CONFIG.read_bytes()), result)
+        installer.device_mac.assert_not_called()
+
+    def test_voice_incomplete_or_invalid_identity_fails_before_stop(self):
+        self.voice_upload()
+        self.states['mediad.service'] = 'active'
+        self.write(self.upload / 'bin/voiced', '')
+        with self.assertRaisesRegex(RuntimeError, 'Incomplete XiaoZhi package'):
+            installer.apply(self.upload, {})
+        self.write(self.upload / 'bin/voiced', 'ok')
+        self.write(installer.LEGACY_VOICE, '{"device_id":"unknown-device"}')
+        with self.assertRaisesRegex(RuntimeError, 'Invalid device_id'):
+            installer.apply(self.upload, {})
+        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+        self.assertFalse(installer.VOICE_CONFIG.exists())
+
+    def test_voice_check_failure_undoes_fresh_install_and_enable(self):
+        self.voice_upload()
+        self.states['mediad.service'] = 'active'
+        installer.rpc.return_value = {'enabled': True, 'state': 'error'}
+        with self.assertRaisesRegex(RuntimeError, 'Restored the previous files'):
+            installer.apply(self.upload, {})
+        self.assertIn(('systemctl', 'stop', installer.VOICE), self.events)
+        self.assertIn(('systemctl', 'disable', installer.VOICE), self.events)
+        self.assertIn(('systemctl', 'start', '--job-mode=ignore-requirements', 'mediad.service'), self.events)
+        for p in (installer.VOICE_CONFIG, installer.VOICE_BIN, self.unit_dir / installer.VOICE,
+                  self.release / 'bin/voiced'):
+            self.assertFalse(p.exists())
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'old robotd')
+
+    def test_voice_upgrade_failure_restores_enabled_unit_and_config(self):
+        self.voice_upload()
+        self.write(self.unit_dir / installer.VOICE, 'old service')
+        self.write(installer.VOICE_BIN, 'old binary')
+        original = '{"device_id":"existing","client_id":"old","access_key":"obsolete"}'
+        self.write(installer.VOICE_CONFIG, original)
+        self.states[installer.VOICE] = 'active'
+        self.services.side_effect = lambda *a: 'enabled' if 'UnitFileState' in a else self.systemctl(*a)
+        installer.rpc.side_effect = RuntimeError('socket failure')
+        with self.assertRaisesRegex(RuntimeError, 'Restored the previous files'):
+            installer.apply(self.upload, {})
+        self.assertEqual(installer.VOICE_CONFIG.read_text(), original)
+        self.assertEqual(installer.VOICE_BIN.read_text(), 'old binary')
+        self.assertEqual((self.unit_dir / installer.VOICE).read_text(), 'old service')
+        self.assertNotIn(('systemctl', 'disable', installer.VOICE), self.events)
+        self.assertIn(('systemctl', 'start', '--job-mode=ignore-requirements', installer.VOICE), self.events)
+
+    def test_voice_dependency_failure_does_not_stop_robot_services(self):
+        self.voice_upload()
+        self.states['mediad.service'] = 'active'
+        installer.missing_voice_packages.return_value = ['libopus0']
+        with self.assertRaisesRegex(RuntimeError, 'Missing aplay'):
+            installer.apply(self.upload, {})
+        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+        self.assertFalse(installer.VOICE_CONFIG.exists())
+
     def test_success_accepts_edits_and_restores_all_original_locks(self):
         original_locks = set(self.locks)
         installer.apply(self.upload, {})

@@ -1,11 +1,18 @@
 #Requires -Version 5.1
-param([Parameter(Mandatory=$true)][string]$PackageRoot)
+param([string]$PackageRoot)
 $ErrorActionPreference = 'Stop'
-$PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
+$testAppEntry = -not $PackageRoot
 $launcher = Join-Path $PSScriptRoot 'Update-MicroDuck.ps1'
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('microduck-launcher-test-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($scratch)
 try {
+    if ($testAppEntry) {
+        # Simulate a clean branch checkout. The mock compares every byte to an independent extraction.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $PackageRoot = Join-Path $scratch 'app bundle'
+        [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $PSScriptRoot '..\..\app-test\board.zip'), $PackageRoot)
+    }
+    $PackageRoot = (Resolve-Path -LiteralPath $PackageRoot).Path
     # This executable receives the real helper's arguments and stdin; it has no network code.
     $code = @'
 using System;
@@ -48,7 +55,7 @@ public static class FakeSsh {
             Check(!command.Contains("__INSTALLER__") && !command.Contains("-I -c"), "Inline installer remains");
             var receives = Regex.Matches(command, @"(?m)^receive ([A-Za-z0-9+/=]+) ([0-9]+)\r?$");
             Check(receives.Count > 1, "Missing payload receive commands");
-            var root = Path.GetFullPath(Environment.GetEnvironmentVariable("XH_TEST_FIXTURE"));
+            var root = new FileInfo(Path.Combine(Environment.GetEnvironmentVariable("XH_TEST_FIXTURE"), "Install-Board.py")).DirectoryName;
             var uploaded = new HashSet<string>();
             using (var input = Console.OpenStandardInput()) {
                 Check(input.ReadByte() == 10, "Missing framing newline");
@@ -61,7 +68,7 @@ public static class FakeSsh {
                     var entry = receives[i];
                     var name = Encoding.UTF8.GetString(Convert.FromBase64String(entry.Groups[1].Value));
                     Check(uploaded.Add(name), "Duplicate payload file: " + name);
-                    if (i == 0) Check(name == "Install-Board.py", "Installer must be the first payload file");
+                    if (i == 0) Check(name == "Install-Board.py", "Installer must be the first payload file, got " + name);
                     var source = Path.GetFullPath(Path.Combine(root, name.Replace('/', Path.DirectorySeparatorChar)));
                     Check(source.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase), "Unexpected payload path");
                     long remaining = Int64.Parse(entry.Groups[2].Value);
@@ -137,6 +144,13 @@ function Read-Host {
     }
     ConvertTo-SecureString 'factory-test-only' -AsPlainText -Force
 }
+if ($env:XH_TEST_APP_ENTRY -eq '1') {
+    if ((Get-Command ssh.exe -CommandType Application | Select-Object -First 1).Source -ne $env:XH_TEST_FAKE_SSH) {
+        throw 'Unexpected SSH helper in test'
+    }
+    & $env:XH_TEST_LAUNCHER -AppTest -Board 'test@invalid.example'
+    exit $LASTEXITCODE
+}
 $source = [IO.File]::ReadAllText($env:XH_TEST_LAUNCHER)
 $launch = [scriptblock]::Create($source.Replace('$PSScriptRoot', '$env:XH_TEST_FIXTURE'))
 if ($env:XH_TEST_QUICK -eq '1') { & $launch -Board 'test@invalid.example' -Quick }
@@ -154,7 +168,12 @@ else { & $launch -Board 'test@invalid.example' }
     $start.RedirectStandardError = $true
     $start.EnvironmentVariables['PATH'] = $scratch + ';' + $env:PATH
     $start.EnvironmentVariables['XH_TEST_FIXTURE'] = $PackageRoot
-    $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = $launcher
+    $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = Join-Path $PackageRoot 'Update-MicroDuck.ps1'
+    if ($testAppEntry) {
+        $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = $launcher
+        $start.EnvironmentVariables['XH_TEST_APP_ENTRY'] = '1'
+        $start.EnvironmentVariables['XH_TEST_FAKE_SSH'] = Join-Path $scratch 'ssh.exe'
+    }
     $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = 'test@invalid.example'
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -163,6 +182,8 @@ else { & $launch -Board 'test@invalid.example' }
     $output = $stdout.Result + $stderr.Result
     if ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS:') { throw $output }
     Write-Output ($output -split "`r?`n" | Where-Object { $_ -match 'FAKE_SSH_PASS:' })
+    $start.EnvironmentVariables['XH_TEST_LAUNCHER'] = $launcher
+    $start.EnvironmentVariables.Remove('XH_TEST_APP_ENTRY')
     $minimalRoot = Join-Path $scratch 'minimal package'
     [void][IO.Directory]::CreateDirectory((Join-Path $minimalRoot 'bin'))
     Copy-Item -LiteralPath $helperPath -Destination (Join-Path $minimalRoot 'MicroDuck.SshSession.exe')
@@ -205,11 +226,13 @@ else { & $launch -Board 'test@invalid.example' }
     $start.EnvironmentVariables.Remove('XH_TEST_CHANGED_HOST_KEY')
     Write-Output 'HOST_KEY_PASS: new keys accepted by SSH policy; changed key failure reported without update success'
     $start.EnvironmentVariables['XH_TEST_PROMPT_BOARD'] = '1'
-    foreach ($answer in @(' factory@192.0.2.123 ', '', '-invalid')) {
+    $start.EnvironmentVariables['MICRODUCK_BOARD'] = 'radxa@192.0.2.12'
+    foreach ($answer in @(' factory@192.0.2.123 ', '', '192.0.2.16', '-invalid')) {
         [IO.File]::Delete($sshLog)
         $start.EnvironmentVariables['XH_TEST_BOARD_ANSWER'] = $answer
         $expectedBoard = $answer.Trim()
-        if (-not $expectedBoard) { $expectedBoard = 'radxa@192.168.3.182' }
+        if (-not $expectedBoard) { $expectedBoard = 'radxa@192.0.2.12' }
+        if ($expectedBoard -eq '192.0.2.16') { $expectedBoard = 'radxa@192.0.2.16' }
         $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = $expectedBoard
         $process = [Diagnostics.Process]::Start($start)
         $stdout = $process.StandardOutput.ReadToEndAsync()

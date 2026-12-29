@@ -2,7 +2,9 @@
 
 安卓 9（API 28）及以上，中文深色四页界面。应用名 `MicroDuck`，包名 `cn.microduck.controller`。
 
-## 手机语音分流（基于 0.1.31 的源码修订）
+## 手机语音分流（0.1.32）
+
+拉取 `feature/xiaozhi-text` 分支后，在 Windows 双击仓库根目录的 [Update-MicroDuck.cmd](../Update-MicroDuck.cmd)，手机安装 [MicroDuck 0.1.32 联调版](../app-test/MicroDuck-0.1.32.apk)。独立工厂 ZIP 内的 APK 在 `APK/` 下。见[联调步骤](../app-test/README.md)和[工厂包说明](../tools/factory-update/README.txt)。
 
 控制页「手机语音 → 按住说话」是统一入口。松开后只处理一次当前录音的最终文本。先按现有中英文完整口令和参数模板匹配，命中则只执行原逻辑。动作失败、已经处于目标姿态或参数超限都不转发。未匹配时，仅在小智已开启且 ready 或 standby 时自动发一次文字。原有口令不依赖小智。小智忙碌、关闭或未绑定时不排队，不自动开启。说“坐下”走动作，说“你会坐下吗？”走对话。仅在对话框中手动输入“坐下”只会聊天。
 

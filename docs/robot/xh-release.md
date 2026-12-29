@@ -42,19 +42,23 @@ bash xh_push_gitee.sh --publish-only
 bash xh_push_factory.sh
 
 # 重新编译主板全量包，携带已经调试好的 APK。
-bash xh_push_factory.sh --apk APP/dist/MicroDuck-0.1.16.apk
+bash xh_push_factory.sh --apk APP/dist/MicroDuck-0.1.32.apk
 
-# 复用刚生成的全量包和已调试 APK。
-bash xh_push_factory.sh --artifact dist/daemon-0.10.6.tar.zst --apk APP/dist/MicroDuck-0.1.16.apk
+# 已自行保留含 voiced 的工厂 tar.zst 时，可显式指定它。
+bash xh_push_factory.sh --artifact /path/to/factory-daemon.tar.zst --apk APP/dist/MicroDuck-0.1.32.apk
 ```
 
-默认生成仓库内的 `dist/MicroDuck-Factory/` 和 `dist/MicroDuck-Factory.zip`。主板包与客户版本复用同一份完整打包清单，包含程序、全部 `policies/*.onnx`（含 `rollerswalk_v1.18.onnx`）、`deploy/robotd.toml`、服务、脚本、语音/视觉资源，以及 `APK/` 下的手机安装包。默认重新构建主板程序和 APK；指定 `--artifact` 或 `--apk` 时，调用者负责确认所选产物对应已测试版本。
+默认生成仓库内的 `dist/MicroDuck-Factory/` 和 `dist/MicroDuck-Factory.zip`。包含程序、全部 `policies/*.onnx`、`deploy/robotd.toml`、服务、脚本、语音和视觉资源，以及 `APK/` 下的手机安装包。工厂版额外打入 `bin/voiced`、`systemd/voiced.service` 和 App 接口文档。缺少小智服务的旧包不能用作 `--artifact`。客户签名 OTA 流程保持原样。
+
+首次部署或更新小智请用完整版。安装器自动准备音频依赖与账号，保留本机身份或为新机生成独立身份，启动 voiced 并验证初始对话开关关闭。手机首次开启时按提示绑定。Quick 模式不部署 voiced。详见[升级与自测](../../tools/factory-update/README.txt)。
 
 重复运行时，先完成新目录和 ZIP，再把旧目录及 ZIP 移到 `dist/MicroDuck-Factory-backups/<时间戳>/`，最后替换当前工厂包。旧包里的手工修改和日志留在备份中，不自动混入新包；构建失败不会清空原工厂包或客户发布文件。可用 `--output /其他路径/MicroDuck-Factory` 改变输出位置，相关 ZIP 和备份也位于该目录旁。
 
 把整个目录或 ZIP 交给工厂，ZIP 须先解压。Windows 端需要系统自带的 Windows PowerShell 5.1 和 OpenSSH 客户端，无需 WSL、Rust、Python 或编译环境；启动器会检查部署工具。新 Duck 应先刷好项目标准系统镜像，已有 MicroDuck 0.10.x、运行依赖、服务以及 `/opt/robot/daemon/current` 安装。本入口用于更新这套标准安装，不承担空白主板的系统初始化。
 
-工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换，不带更新包签名或哈希清单。也可删掉不需要更新的业务文件或目录：只上传仍保留的内容，板端其它文件保留。安装后所有目标均恢复原有 `+i` 状态，包括模型和配置；原本可写的文件保持可写。Windows 双击 `Update-MicroDuck.cmd`，按提示输入主板地址和一次 SSH/sudo 共用密码，地址留空默认 `radxa@192.168.3.182`。APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。
+工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换。完整更新会覆盖板端配置，请先核对定制参数并让机器人停稳、解除使能。安装后恢复原有 `+i` 状态。Windows 双击 `Update-MicroDuck.cmd`，输入目标 IP 或 `用户名@IP` 和一次 SSH/sudo 共用密码。可在本机通过 `MICRODUCK_BOARD` 环境变量设置默认地址。APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。
+
+给 App 分支更新联调包时，先对完整工厂包验收。然后在仓库根目录用 Python 3.11+ 执行 `python3 tools/factory-update/export_app_test.py`，从验收过的 `dist/MicroDuck-Factory.zip` 导出 `app-test/board.zip`、测试 APK 和校验清单。使用 Windows PowerShell 5.1 运行 `tools\factory-update\test_windows_launcher.ps1` 验证传输。提交前检查版本号，移除过时的测试 APK 引用。根目录入口只部署分支所附的二进制包，修改源码后要重新编译、验收和导出。
 
 首次连接时，Windows OpenSSH 自动记录该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 

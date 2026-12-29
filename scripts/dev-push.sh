@@ -451,6 +451,12 @@ cp "$BIN"/padd staged/
 # The WebRTC gateway. Its unit ships with an `[Install]` section, so postinstall enables and starts
 # it and `on_apply` restarts it, exactly as for every other daemon here.
 cp "$BIN"/mediad staged/
+if [ "$UNSIGNED" = yes ]; then
+    # Factory identity is generated on each board, never on the build machine.
+    cp "$BIN"/voiced staged/
+    set -- "$@" --include "voiced/systemd/voiced.service=systemd/voiced.service" \
+        --include "docs/robot/app-xiaozhi-protocol.md=docs/robot/app-xiaozhi-protocol.md"
+fi
 # The voice generator (postinstall renders the per-robot bank with it) and the
 # mic classifier pair — pet-detect for live listening, pet-features for training.
 cp "$BIN"/sounds staged/

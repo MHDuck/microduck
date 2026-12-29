@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -40,6 +41,8 @@ class FactoryEntrypointTests(unittest.TestCase):
             'version.toml': b'version = "9.8.7"\n',
             'bin/robotd': b'fixture robotd',
             'bin/mediad': b'fixture mediad',
+            'bin/voiced': b'fixture voiced',
+            'systemd/voiced.service': b'[Service]\nExecStart=/opt/robot/voice/bin/voiced\n',
             'bin/configd': b'fixture configd',
             'policies/rollerswalk_v1.0.onnx': b'fixture ONNX',
             'deploy/robotd.toml': b'[policy]\nmode = "walk"\n',
@@ -152,6 +155,15 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('systemd/configd.service', result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_incomplete_voice_or_bundled_identity_blocks_publication(self):
+        for name, content in [('bin/voiced', b''), ('systemd/voiced.service', b''),
+                              ('deploy/voiced.json', b'{}'), ('bin/xiaozhi_config.json', b'{}')]:
+            with self.subTest(name=name), patch.dict(self.payload, {name: content}):
+                self.write_artifact()
+                result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
 
     def test_old_artifact_with_mixed_keyword_files_is_rejected_before_factory_build(self):
         self.payload['speech/keywords_raw.txt'] = b'word @word\n'

@@ -1,8 +1,10 @@
 import argparse
+import ctypes
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 
 
 CURRENT = Path('/opt/robot/daemon/current')
@@ -24,13 +27,18 @@ SBIN_DIR = Path('/usr/local/sbin')
 COMPANION_SCRIPT = Path('/opt/duck-app/duck_app_server.py')
 LOG_FILE = None
 ROBOTD = 'robotd.service'
+VOICE = 'voiced.service'
+VOICE_BIN = Path('/opt/robot/voice/bin/voiced')
+VOICE_CONFIG = Path('/etc/robot/voiced.json')
+VOICE_SOCKET = Path('/run/voiced/voice.sock')
+LEGACY_VOICE = Path('/home/radxa/xiaozhi/xiaozhi_config.json')
 CLIENTS = ('mediad.service', 'padd.service', 'vision-follow.service')
 SERVO_WEB = 'servo-web.service'
 SERVO_WEB_PATH = Path('tools/servo-web')
 SERVO_WEB_LOCAL_DATA = {'directions.json', 'poses', 'calib', 'logs', 'data'}
 PAYLOAD_DIRS = ('bin', 'deploy', 'models', 'policies', 'speech', 'vision_follow',
                 'tools', 'scripts', 'systemd', 'docs')
-BINARIES = ('robotd', 'mediad', 'padd', 'updaterd', 'btd', 'configd', 'robotctl',
+BINARIES = ('robotd', 'mediad', 'voiced', 'padd', 'updaterd', 'btd', 'configd', 'robotctl',
             'tofd', 'sounds', 'pet-detect', 'pet-features')
 
 
@@ -54,17 +62,106 @@ def systemctl(*args):
     return result.stdout.strip()
 
 
-def rpc(path, method):
+def rpc(path, method, params=None):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
         client.connect(str(path))
-        request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': {}}
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
         client.sendall((json.dumps(request) + '\n').encode())
         with client.makefile('rb') as stream:
             reply = stream.readline(65536)
     if not reply:
-        raise ConnectionError('robotd closed the socket')
+        raise ConnectionError(f'{method} socket closed')
     return json.loads(reply)['result']
+
+
+def device_mac():
+    for _, interface in sorted(socket.if_nameindex()):
+        net = Path('/sys/class/net') / interface
+        if (net / 'device').exists() and (net / 'type').read_text().strip() == '1':
+            mac = (net / 'address').read_text().strip().lower()
+            if re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac) and mac != '00:00:00:00:00:00':
+                return mac
+    raise RuntimeError('No physical MAC for XiaoZhi. Check the board network adapter.')
+
+
+def voice_config():
+    # A broken identity must never silently turn a previously bound duck into a new one.
+    for path in (VOICE_CONFIG, LEGACY_VOICE):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError(f'Unexpected XiaoZhi config path: {path}')
+        if not path.exists():
+            continue
+        raw = path.read_bytes()
+        old = json.loads(raw)
+        if not isinstance(old, dict):
+            raise RuntimeError(f'Invalid XiaoZhi configuration: {path}')
+        for field in ('device_id', 'client_id'):
+            value = old.get(field)
+            if not isinstance(value, str) or not value.strip() or value in ('unknown-device', 'unknown-client'):
+                raise RuntimeError(f'Invalid {field} in {path}. Repair the existing device identity first.')
+        if path == VOICE_CONFIG:
+            report('XiaoZhi: keeping existing board identity and playback settings')
+            if 'listen' not in old and 'access_key' not in old and old.get('socket') == str(VOICE_SOCKET):
+                return raw
+            old.pop('listen', None)
+            old.pop('access_key', None)
+            old['socket'] = str(VOICE_SOCKET)
+            return (json.dumps(old, indent=2) + '\n').encode()
+        report('XiaoZhi: importing standalone identity from this board')
+        break
+    else:
+        report('XiaoZhi: creating a new identity on this board')
+        old = {'device_id': device_mac(), 'client_id': str(uuid.uuid4())}
+    cfg = dict(socket=str(VOICE_SOCKET), device_id=old['device_id'], client_id=old['client_id'],
+               ota_url=old.get('ota_url') or 'https://api.tenclass.net/xiaozhi/ota/',
+               ws_url=old.get('ws_url') or 'wss://api.tenclass.net/xiaozhi/v1/',
+               ws_token=old.get('ws_token', 'test-token'), playback_device='default')
+    return (json.dumps(cfg, indent=2) + '\n').encode()
+
+
+def missing_voice_packages():
+    missing = [] if shutil.which('aplay') else ['alsa-utils']
+    try:
+        ctypes.CDLL('libopus.so.0')
+    except OSError:
+        missing.append('libopus0')
+    return missing
+
+
+def prepare_voice_runtime():
+    missing = missing_voice_packages()
+    if missing:
+        report('XiaoZhi: installing missing audio dependencies: ' + ' '.join(missing))
+        env = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
+        apt = ['apt-get', '-o', 'Acquire::Retries=1', '-o', 'Acquire::http::Timeout=20']
+        install = apt + ['-y', '--no-install-recommends', '--no-remove', 'install', *missing]
+        if subprocess.run(install, env=env).returncode:
+            subprocess.run(apt + ['update'], env=env, check=True)
+            subprocess.run(install, env=env, check=True)
+        if missing_voice_packages():
+            raise RuntimeError('Missing aplay or libopus.so.0 after installing dependencies.')
+    subprocess.run(['systemd-sysusers', '-'], input='u voiced - "MicroDuck voice" /var/lib/voiced -\n',
+                   text=True, check=True)
+    subprocess.run(['install', '-d', '-o', 'root', '-g', 'voiced', '-m', '0750', '/var/lib/voiced'], check=True)
+
+
+def wait_voice():
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            status = rpc(VOICE_SOCKET, 'voice.chat', {'op': 'status'})
+        except (ConnectionError, FileNotFoundError, TimeoutError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('voiced did not answer voice.chat status') from error
+            time.sleep(0.2)
+            continue
+        if status.get('state') != 'disabled' or status.get('enabled') is not False:
+            raise RuntimeError('Unexpected voiced startup state')
+        systemctl('is-active', VOICE)
+        systemctl('is-enabled', VOICE)
+        report('XiaoZhi ready: voiced active, enabled at boot, voice.chat status=disabled')
+        return
 
 
 def wait_until_safe_to_stop(robot_socket):
@@ -98,8 +195,11 @@ def copy_atomic(path, source, mode):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.microduck-', delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            with source.open('rb') as incoming:
-                shutil.copyfileobj(incoming, stream)
+            if isinstance(source, bytes):
+                stream.write(source)
+            else:
+                with source.open('rb') as incoming:
+                    shutil.copyfileobj(incoming, stream)
             stream.flush()
             os.fchmod(stream.fileno(), mode)
             if path.exists():
@@ -230,6 +330,16 @@ def apply(upload, updater, *, quick=False):
     upload = upload.resolve(strict=True)
     files = payload_files(upload)
     quick_web = validate_quick_payload(upload, files) if quick else False
+    if any(p.name.lower() in ('voiced.json', 'xiaozhi_config.json') for p in files):
+        raise RuntimeError('Do not distribute a per-board XiaoZhi identity.')
+    voice = not quick and any(p in files for p in (upload / 'bin/voiced', upload / 'systemd' / VOICE))
+    if voice:
+        for name in ('bin/voiced', 'bin/mediad', 'systemd/voiced.service'):
+            if upload / name not in files or not (upload / name).stat().st_size:
+                raise RuntimeError(f'Incomplete XiaoZhi package: {name}')
+        config_bytes = voice_config()
+        was_enabled = (UNIT_DIR / VOICE).exists() and systemctl(
+            'show', '-p', 'UnitFileState', '--value', VOICE) == 'enabled'
     targets = {}
     for source in files:
         name = source.relative_to(upload)
@@ -260,6 +370,11 @@ def apply(upload, updater, *, quick=False):
         units += ('duck-app.service',)
     if quick_web and systemctl('show', SERVO_WEB, '-p', 'LoadState', '--value') != 'not-found':
         units += (SERVO_WEB,)
+    if voice:
+        targets[VOICE_BIN] = (upload / 'bin/voiced', 0o755)
+        targets[VOICE_CONFIG] = (config_bytes, 0o640)
+        if (UNIT_DIR / VOICE).exists():
+            units += (VOICE,)
     states = {unit: systemctl('show', '-p', 'ActiveState', '--value', unit) for unit in units}
     services = [unit for unit, state in states.items()
                 if state in ('active', 'activating', 'reloading', 'refreshing')]
@@ -274,6 +389,9 @@ def apply(upload, updater, *, quick=False):
     previously_immutable = []
 
     replacing = False
+    voice_enabled = voice_started = False
+    if voice:
+        prepare_voice_runtime()
     created_speech_link = None
     try:
         report('[2/7] Stopping robot services')
@@ -297,6 +415,7 @@ def apply(upload, updater, *, quick=False):
                 saved[target] = copy
         (backup / 'restore-info.json').write_text(json.dumps({
             'release': str(release), 'services': services,
+            'voiced_was_enabled': was_enabled if voice else None,
             'targets': [str(path) for path in targets],
             'previously_immutable': [str(path) for path in previously_immutable],
             'created_files': [str(path) for path in targets if path not in saved],
@@ -308,8 +427,11 @@ def apply(upload, updater, *, quick=False):
         replacing = True
         report(f'[4/7] Installing {len(targets)} target files')
         for index, (target, (source, mode)) in enumerate(targets.items(), 1):
-            report(f'[{index}/{len(targets)}] {source.relative_to(upload)} -> {target}')
+            label = 'board-local identity' if target == VOICE_CONFIG else source.relative_to(upload)
+            report(f'[{index}/{len(targets)}] {label} -> {target}')
             copy_atomic(target, source, mode)
+            if target == VOICE_CONFIG:
+                shutil.chown(target, user='root', group='voiced')
         speech_runtime = Path('/home/radxa/microduck-speech/current/.venv').resolve()
         if (upload / 'speech').is_dir() and not (release / 'speech/.venv').exists() and speech_runtime.is_dir():
             (release / 'speech/.venv').symlink_to(speech_runtime, target_is_directory=True)
@@ -321,9 +443,19 @@ def apply(upload, updater, *, quick=False):
         for target in previously_immutable:
             report(f'chattr +i {target}')
             set_immutable(target, True)
-        report('[6/7] Restarting services that were running before the update')
-        restart_failures = resume_services(services)
+        report('[6/7] Starting packaged voice service and restoring previously running services')
+        if voice:
+            if not was_enabled:
+                systemctl('enable', VOICE)
+                voice_enabled = True
+            voice_started = True
+            systemctl('start', VOICE)
+            wait_voice()
+        restart_failures = resume_services([unit for unit in services if unit != VOICE])
+        if voice and restart_failures:
+            raise RuntimeError('\n'.join(restart_failures))
     except Exception as error:
+        cleanup_errors = []
         try:
             try:
                 try:
@@ -331,6 +463,15 @@ def apply(upload, updater, *, quick=False):
                 except OSError:
                     pass  # A full log filesystem must still allow recovery.
                 if replacing:
+                    # Cleaning up a failed first start must not prevent restoration
+                    # of the previous control binaries, configuration and units.
+                    for action, needed in [('stop', voice_started and VOICE not in services),
+                                           ('disable', voice_enabled)]:
+                        if needed:
+                            try:
+                                systemctl(action, VOICE)
+                            except RuntimeError as cleanup_error:
+                                cleanup_errors.append(str(cleanup_error))
                     if services:
                         systemctl('stop', *reversed(services))
                     restore_files(targets, saved)
@@ -341,7 +482,7 @@ def apply(upload, updater, *, quick=False):
             if created_speech_link is not None:
                 created_speech_link.unlink(missing_ok=True)
             systemctl('daemon-reload')
-            failures = resume_services(services)
+            failures = cleanup_errors + resume_services(services)
             if failures:
                 raise RuntimeError('\n'.join(failures))
         except Exception as rollback_error:
@@ -351,7 +492,7 @@ def apply(upload, updater, *, quick=False):
     if restart_failures:
         raise RuntimeError('Files installed, but services could not restart. Backup: '
                            + str(backup) + '\n' + '\n'.join(restart_failures))
-    report(f'[7/7] Update complete: {len(targets)} files installed; original write protection and service state restored.')
+    report(f'[7/7] Update complete: {len(targets)} files installed; original write protection restored.')
 
 
 def interrupted(signum, _frame):

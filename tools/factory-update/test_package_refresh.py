@@ -39,7 +39,8 @@ class PackageRefreshTests(unittest.TestCase):
         version = artifact.read_text(encoding='utf-8')
         (output / 'version.toml').write_text(f'version = "{version}"\n', encoding='utf-8')
         (output / 'speech').mkdir()
-        for name in ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service'):
+        for name in ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
+                     'bin/voiced', 'systemd/voiced.service'):
             path = output / name
             path.parent.mkdir(exist_ok=True)
             path.write_text(version, encoding='utf-8')

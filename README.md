@@ -1,5 +1,11 @@
 # Microduck · HD1910 + BNO085
 
+## 小智对话 · App 联调
+
+本分支 `feature/xiaozhi-text` 随附已编译的 ARM64 板端包和 Android 测试 APK。Windows 拉取分支后，在仓库根目录双击 [Update-MicroDuck.cmd](Update-MicroDuck.cmd)，输入测试板 IP 和主板密码。请先确认鸭子使用标准 MicroDuck 0.10.x 系统、已停稳并解除使能。完整更新会覆盖板端配置、模型并短暂断开控制和视频。
+
+手机安装 [MicroDuck 0.1.32 测试包](app-test/MicroDuck-0.1.32.apk)，按原方式连接鸭子，在「功能 → 小智对话」开启。详见[联调步骤](app-test/README.md)和[App 接口文档](docs/robot/app-xiaozhi-protocol.md)。
+
 master 已集成独立视觉功能，支持 ArUco 注视与停走跟随；部署与操作见[视觉模块部署与操作测试](docs/视觉功能_全新WSL与板端部署.md)。
 
 **基于强化学习的小型双足机器人运行时，适配飞特 HD1910 舵机与 I²C BNO085 IMU。**

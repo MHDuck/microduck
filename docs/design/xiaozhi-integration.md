@@ -40,7 +40,13 @@ App 的连接方式保持不变。只在原控制协议中增加 `voice.chat`，
 
 服务接受单轮并发，90 秒上限。会话空闲断开后转 standby，下次主动提交再建连。已发出但结果未知的请求不重播。打断、关闭或重启会丢弃旧连接并终止该轮播放器，取消后重新检查绑定。云端能否保留上下文由服务决定。聊天与运动无调用关系，但与原音效共用物理声卡。独占设备冲突时返回播放失败，绝不抢占原服务。
 
-## 3. 直接安装 ARM64 包
+## 3. 安装方式
+
+**给工厂和 App 联调优先使用完整包。** 运行 `bash xh_push_factory.sh` 后，将 `dist/MicroDuck-Factory.zip` 解压到 Windows。在已刷标准 MicroDuck 0.10.x 的新板上，双击 `Update-MicroDuck.cmd` 即可同时更新 mediad 和部署 voiced。Quick 模式不包含 voiced。升级会中断控制并替换板端 robotd.toml。详见[工厂包操作与自测](../../tools/factory-update/README.txt)。
+
+完整安装会检查音频依赖、创建账号、保留本机身份或在本机生成新身份，随后设置服务开机自启并检查 `voice.chat status`。服务启动后由 App 开启对话并完成首次绑定。无需另装独立小智或重复执行下方手动安装流程。
+
+### 可选的分组件手动安装
 
 以下为已经运行 MicroDuck 的 ARM64 Linux 板，使用原有 mediad 用户组、systemd 和 ALSA。先检查声卡、系统时间和网络。仅在已确认音频硬件正常的板卡低音量测试。已有异常发热、焦味的板卡不要上电复测。
 
@@ -199,7 +205,7 @@ Windows 按仓库 APP/README.md 配置 JDK 21、Android API 36 和 Build Tools 3
 # 机器已安装 Edge 时运行页面回归测试
 node APP/android/app/src/main/assets/tests/ui-smoke.cjs
 python -m unittest discover -s APP/tests
-python APP/tests/verify-apk.py APP/dist/MicroDuck-0.1.31.apk
+python APP/tests/verify-apk.py APP/dist/MicroDuck-0.1.32.apk
 ```
 
 ## 7. 本次验证边界
