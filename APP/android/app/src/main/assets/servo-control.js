@@ -167,7 +167,9 @@
         const result = await this.rpc('robot.calibrateServos', null, 12000);
         if (epoch !== this.epoch) return;
         if (result?.accepted !== true) throw new Error(result?.reason || '板端未确认校零结果');
-        this.calibrationMessage = '15 颗舵机校零完成，保持卸力。';
+        const count = Number.isInteger(result.count) ? result.count : IDS.length;
+        const skipped = result.skipped_ids?.length ? ' 跳过 ID ' + result.skipped_ids.join('、') : '';
+        this.calibrationMessage = count + ' 颗舵机校零完成，保持卸力。' + skipped;
       } catch (error) {
         if (epoch !== this.epoch) return;
         this.calibrationMessage = error.code === -32601 ? '请先更新板端 robotd 和 mediad，再使用一键校零。' : `校零未确认完成：${error.message}。请保持卸力并核对实时角度。`;
@@ -190,16 +192,21 @@
     }
   }
 
-  function mount({ container, status, exit, refresh, calibrate, calibrationStatus, rpc, guard, changed, error }) {
+  function mount({ container, status, exit, refresh, calibrate, calibrationStatus, rpc, guard, changed, error, isSe9 = () => false }) {
     const rows = new Map();
     const controller = new ServoController({ rpc, guard, changed: () => { render(); changed(); } });
     const invoke = task => Promise.resolve().then(task).catch(value => error(value.message)).finally(render);
     for (const group of GROUPS) {
       const section = document.createElement('section'); section.className = 'servo-group';
       const heading = document.createElement('h3'); heading.textContent = `${group.name} · ${group.ids[0]}–${group.ids.at(-1)}`; section.append(heading);
+      heading.className = 'standard-only';
+      const compact = document.createElement('h3'); compact.className = 'se9-only';
+      compact.textContent = ({20:'左髋 · 20–22',30:'头部与嘴巴 · 31、32、34',10:'右髋 · 10–12'})[group.ids[0]];
+      section.append(compact);
       for (const id of group.ids) {
         const label = LABELS[IDS.indexOf(id)];
         const row = document.createElement('div'); row.className = 'servo-row'; row.dataset.servoId = id;
+        if (![20,21,22,31,32,34,10,11,12].includes(id)) row.classList.add('standard-only');
         row.innerHTML = `<div class="servo-heading"><strong>${label} <small>ID ${id}</small></strong><label class="servo-unlock"><input id="servo-check-${id}" type="checkbox" aria-label="解锁${label}"> 解锁调节</label></div><div class="servo-reading">实时角度 <output id="servo-live-${id}">—</output><span id="servo-power-${id}"></span></div><input id="servo-range-${id}" type="range" min="-180" max="180" step="0.1" value="0" disabled aria-label="${label}目标角度"><div class="servo-scale"><span>−180°</span><span>0°</span><span>180°</span></div><div class="servo-target"><label for="servo-number-${id}">目标角度</label><input id="servo-number-${id}" type="number" min="-180" max="180" step="0.1" inputmode="decimal" placeholder="°" disabled aria-label="${label}目标角度输入"><span>°</span><button id="servo-apply-${id}" class="secondary" disabled>应用</button></div><p class="servo-limit" id="servo-limit-${id}">机械范围：等待板端读取</p>`;
         const find = name => row.querySelector(`#servo-${name}-${id}`);
         const elements = Object.fromEntries(['check', 'live', 'power', 'range', 'number', 'apply', 'limit'].map(name => [name, find(name)]));
@@ -222,7 +229,7 @@
       for (const [id, row] of rows) {
         const joint = controller.joint(id), selected = controller.selected.has(id);
         row.check.checked = selected;
-        row.check.disabled = !controller.connected || controller.available !== true || controller.busy || (!controller.token && (controller.active || Boolean(controller.blockedReason)));
+        row.check.disabled = isSe9() || !controller.connected || controller.available !== true || controller.busy || (!controller.token && (controller.active || Boolean(controller.blockedReason)));
         const observed = controller.connected && controller.now() - controller.observedAt < 1800;
         row.live.textContent = controller.live ? angle(joint?.position) : observed && controller.available !== true ? angle(controller.observed[IDS.indexOf(id)]) : '—';
         row.power.textContent = !controller.live ? '' : joint?.enabled ? '已上力' : '未调节';
@@ -240,7 +247,8 @@
       controller.lastPoll = 0; controller.tick();
     };
     calibrate.onclick = () => invoke(() => controller.calibrate(() => window.confirm(
-      '确认已卸力并摆到官方零位？腿伸直、脚板垂直、脖子竖直、头平视、嘴闭上。请托稳并保持不动，直到 APP 提示完成。确认后会保存 15 颗舵机的新零位。'
+      isSe9() ? '确认已卸力并托稳 SE 九轴？左 22、右 12 号髋俯仰要放在低蹲工装零位。其余活动关节摆正，嘴闭合。确认后会写入在线舵机零位，请保持不动。'
+        : '确认已卸力并摆到官方零位？腿伸直、脚板垂直、脖子竖直、头平视、嘴闭上。请托稳并保持不动，直到 APP 提示完成。确认后会保存 15 颗舵机的新零位。'
     )));
     render();
     return controller;

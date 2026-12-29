@@ -233,6 +233,12 @@
       this.capabilities.voice = this.voice.available;
     }
 
+    static isSe9(info) {
+      return info?.platform === 'esp32s3' && info.variant === 'se9' && info.axes === 9;
+    }
+
+    get se9() { return DuckWebBackend.isSe9(this.info); }
+
     get directJoystick() {
       // The ESP32 firmware identifies itself by MAC serial and a dedicated roller slot.
       return this.noBoardSpeech === true && /^[0-9a-f]{12}$/i.test(this.info.serial || '')
@@ -296,7 +302,9 @@
       if (quiet || this.steeringEsp32) {
         this.health = await this.call('robot.health');
         this.healthAt = Date.now();
-        return { ...this.status(), network: null };
+        // SE9 sends a fresh STA snapshot with health, including while steering.
+        this.network = this.health.network || null;
+        return this.status();
       }
       // Read completion first so health cannot retain the error from the preceding load.
       const [health, network, speech, vision] = await Promise.all([
@@ -371,7 +379,7 @@
     }
 
     async refreshAudioLibrary() {
-      if (!this.audioLibraryRequest) return;
+      if (this.se9 || !this.audioLibraryRequest) return;
       const version = ++this.libraryVersion;
       try {
         const library = await this.audioLibraryRequest('GET', '/api/audio');
@@ -692,6 +700,10 @@
         const head = {};
         for (const key of HEAD) head[key] = finite(body.head[key] === undefined ? 0 : body.head[key], -.6, .6, key);
         await this.call('robot.head', head);
+      } else if (kind === 'gesture') {
+        requireValue(this.se9 && ['nod', 'shake'].includes(body.action), '当前设备不支持此头部动作');
+        const reply = await this.call('robot.do', { skill: body.action });
+        requireValue(reply.accepted === true, '鸭子未确认头部动作');
       } else if (kind === 'mouth') {
         const open = finite(body.open, 0, 1, '嘴部开度'), version = ++this.mouthVersion;
         if (this.audioState) {

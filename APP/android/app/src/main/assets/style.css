@@ -54,3 +54,19 @@
 #wifiResult{overflow-wrap:anywhere}
 #wifiHistory:not([hidden]) ~ form .dialog-actions{position:static;padding-bottom:0}
 #wifiDialogReason:empty{display:none}
+.duck-wifi-signal{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:5px;color:var(--muted);font-size:12px}
+.duck-wifi-signal strong{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--mint)}
+body:not(.se9) .se9-only,.se9 #quickShutdown,.se9 .drive-mode,.se9 .action-layout,
+.se9 #postureActions>.card-heading,.se9 #postureActions>.three-buttons,.se9 #actionGrid,.se9 #actionPagination,
+.se9 #uploadAudio,.se9 #audioList,.se9 .audio-manage,.se9 #audioImportHint{display:none}
+.se9 #duckEdition{letter-spacing:.04em;color:var(--mint);white-space:nowrap}
+.se9 #page-control.active{display:flex;flex-direction:column}
+.se9 .phone-voice-card,.se9 #servoCard{order:1}
+.se9 .expression-buttons{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.se9 .expression-buttons button{padding:12px 0;min-height:46px}
+.se9 .mouth-actions{margin:0;padding:0;border:0}
+.se9 .mouth-actions h3{font-size:16px}
+.se9 #standUpStatus:not(.reported){display:none}
+.se9 #standUpStatus.reported{margin:0 0 12px}
+.se9 .standard-only,.se9 #exitServos,.se9 .servo-unlock,.se9 .servo-row input,.se9 .servo-target,
+.se9 .servo-scale,.se9 .servo-reading span{display:none}

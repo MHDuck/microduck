@@ -200,6 +200,25 @@ test('an expired old voice timer cannot clear a newer movement or the joystick o
   }
 });
 
+test('Wi-Fi readings expire and an old session or failed service cannot replay a cached signal', () => {
+  const nodes = { duckWifiSignal: {}, dialogDuckWifiSignal: {}, systemWifiSignal: {} };
+  const network = { state: 'connected', rssi_dbm: -57, signal: 75 };
+  const state = { network, online: true, mode: 'service', networkSource: '扩展服务',
+    networkEpoch: 1, duckNetworkAt: 5000, status: { network } };
+  const context = { state, C: require('../duck-core.js'), sessionEpoch: 1, $: id => nodes[id], Date: { now: () => 6000 } };
+  vm.runInNewContext(fragment('  function renderWifiSignal()', '  function renderNetwork()'), context);
+  function expectReading(reading) {
+    context.renderWifiSignal();
+    for (const node of Object.values(nodes)) assert.equal(node.textContent, reading);
+  }
+  expectReading('-57 dBm · 75%');
+  state.status.error = 'configd timeout'; expectReading('—');
+  state.status.error = null; state.status.telemetry_stale = true; expectReading('—');
+  state.status.telemetry_stale = false; context.sessionEpoch++; expectReading('—');
+  state.networkEpoch++; expectReading('-57 dBm · 75%');
+  context.Date.now = () => 12000; expectReading('—');
+});
+
 test('an old status poll cannot interrupt restart or a new login; current stale failures still reconnect', async () => {
   const end = source.indexOf('  async function start() {');
   const start = source.lastIndexOf('  setInterval(() => {', end);
@@ -212,7 +231,7 @@ test('an old status poll cannot interrupt restart or a new login; current stale 
       state: { online: true, powerBusy: false, loginEpoch: null, mode, lastStatusAt: 0 },
       sessionEpoch: 1, webReconnect: null, document: { hidden: false }, Date: { now: () => 10000 },
       setInterval: (callback, delay) => { assert.equal(delay, 2000); poll = callback; },
-      refreshStatus: () => status.promise,
+      renderWifiSignal() {}, refreshStatus: () => status.promise,
       beginWebReconnect: error => reconnects.push(error.message),
       disconnectLan: (...args) => disconnects.push(args), networkFailure() {},
       cameraState: text => notices.push(text), toast: text => notices.push(text), explain: error => error.message

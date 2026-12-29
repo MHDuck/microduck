@@ -33,6 +33,15 @@
     return { source: source || '来源未知', status };
   }
 
+  function wifiSignal(network) {
+    if (network?.state !== 'connected') return '—';
+    const { rssi_dbm, signal } = network;
+    const readings = [];
+    if (Number.isInteger(rssi_dbm) && rssi_dbm >= -126 && rssi_dbm < 0) readings.push(`${rssi_dbm} dBm`);
+    if (Number.isInteger(signal) && signal >= 0 && signal <= 100) readings.push(`${signal}%`);
+    return readings.join(' · ') || '—';
+  }
+
   function rankDevices(devices, connected) {
     const unique = new Map();
     for (const item of devices || []) {
@@ -331,5 +340,5 @@
       this.dropPeer(new Error('控制连接已关闭'));
     }
   }
-  return { ACTIONS, SLOTS, clamp, policyLabel, powerLabels, rankDevices, settings, padPoint, velocity, coordinatedControl, ManualSender, DuckRTC };
+  return { ACTIONS, SLOTS, clamp, policyLabel, powerLabels, wifiSignal, rankDevices, settings, padPoint, velocity, coordinatedControl, ManualSender, DuckRTC };
 });

@@ -4,8 +4,8 @@
   const C = window.DuckCore;
   const state = {
     online: false, ble: false, connecting: false, scanning: false, scanAt: 0, devices: [], mode: 'web', signallingPort: 8443, foreground: true,
-    settings: C.settings(), host: '', name: '', serial: '', bleSerial: '', bleAddress: '', network: {},
-    phoneNetwork: null, phoneReason: '', duckNetworkAt: 0, networkSource: '', networkError: null,
+    settings: C.settings(), host: '', name: '', serial: '', bleSerial: '', bleAddress: '', bleSe9: false, network: {},
+    phoneNetwork: null, phoneReason: '', duckNetworkAt: 0, networkSource: '', networkEpoch: 0, networkError: null,
     connectionPhase: '', discoveryWarning: '', connectionRoute: null, loginEpoch: null,
     networkBinding: null, connectionPin: '',
     wifiBusy: false, wifiTarget: '', wifiMessage: '', wifiMessageError: false, wifiSsidEdited: false,
@@ -213,6 +213,8 @@
     document.querySelectorAll('.device-button').forEach(item => { item.disabled = state.connecting || item.classList.contains('selected'); });
     const limited = state.mode === 'web';
     const capabilities = webBackend && webBackend.capabilities || {};
+    const se9 = state.online && webBackend?.se9;
+    const upright = ['stand', 'walk'].includes(webBackend?.state?.policy) && Date.now() - webBackend.stateAt < 2500;
     const modelWrites = state.online && (!limited || capabilities.modelsManage)
       && !state.modelTask && !state.driveModeTask && !state.powerBusy && !updating && !servos.calibrating;
     $('uploadModel').disabled = !modelWrites;
@@ -223,11 +225,13 @@
       for (const [id, capability] of [['voiceToggle', 'voice'], ['detectionToggle', 'detection'], ['stopAudio', 'audioStop'], ['audioMouth', 'mouthAudio']]) {
         $(id).disabled = !state.online || !capabilities[capability];
       }
-      if (!capabilities.mouthAudio) $('audioMouth').checked = false;
+      if (se9 && !upright) $('audioMouth').disabled = true;
+      if (!capabilities.mouthAudio || (se9 && !upright)) $('audioMouth').checked = false;
     }
     $('uploadAudio').disabled = !state.online || Boolean(audioUploadTask) || state.audio.uploads !== true;
     $('refreshAudioLibrary').disabled = !state.online || Boolean(audioUploadTask);
-    $('audioLibraryHint').textContent = audioUploadTask ? '正在选择、转换并上传音频，请等待完成…'
+    $('audioLibraryHint').textContent = se9 ? 'SE 九轴可直接播放下方八种内置声音，卸力时也能播放。'
+      : audioUploadTask ? '正在选择、转换并上传音频，请等待完成…'
       : !state.online ? '连接后可导入和替换音频。' : state.audio.library_reason
       || (state.audio.uploads === true ? '点「替换」选择手机音频；固定声音可随时恢复内置版本。' : '当前板端尚不支持音频替换，请更新板端后刷新。');
     document.querySelectorAll('.audio-manage').forEach(item => {
@@ -244,9 +248,11 @@
     for (const id of ['linearSpeed', 'turnSpeed', 'saveJoystickSpeed']) $(id).disabled = !state.online || state.loginEpoch !== null;
     const audio = state.status?.audio || state.audio;
     const mouthPlaying = Boolean(audio.playing && audio.mouth);
-    for (const id of ['openMouth', 'closeMouth']) $(id).disabled = !state.online || servos.locked;
-    $('mouthHint').textContent = mouthPlaying ? '点击张嘴或闭嘴会结束本次联动播放，再应用嘴部指令。' : '单独控制嘴巴，不会使身体起身。';
-    $('audioMouthHint').textContent = limited && state.online && !capabilities.mouthAudio
+    for (const id of ['openMouth', 'closeMouth', 'shakeHead', 'nodHead'])
+      $(id).disabled = !state.online || servos.locked || (se9 && (!upright || Boolean(standUpTask))) || (!se9 && id.endsWith('Head'));
+    $('mouthHint').textContent = se9 ? (upright ? '张嘴后保持，点闭嘴或停止可合上。摇头、点头各两次后回中。' : '请先扶稳鸭子，起身站稳后再操作。')
+      : mouthPlaying ? '点击张嘴或闭嘴会结束本次联动播放，再应用嘴部指令。' : '单独控制嘴巴，不会使身体起身。';
+    $('audioMouthHint').textContent = se9 && !upright ? '起身站稳后可勾选嘴巴联动。' : limited && state.online && !capabilities.mouthAudio
       ? '当前板端尚未提供嘴巴联动，请安装新版板端运行时。'
       : '勾选后，下次播放按声音强弱开合嘴巴；不勾选只播放声音。';
     $('powerStatus').hidden = !state.powerMessage; $('powerStatus').textContent = state.powerMessage;
@@ -292,6 +298,10 @@
     renderPhoneSpeech();
   }
   function renderConnection() {
+    const se9 = state.online ? webBackend?.se9 : state.ble && state.bleSe9;
+    document.body.classList.toggle('se9', Boolean(se9));
+    $('duckEdition').textContent = se9 ? 'SE · ESP32-S3 · 9轴' : 'MICRODUCK';
+    $('expressionTitle').textContent = se9 ? '头部与嘴巴' : '嘴巴';
     $('duckName').textContent = state.name || '口袋遥控器';
     $('connectionLabel').textContent = state.online ? '已连接' : webReconnect?.waiting ? '等待 Wi-Fi' : webReconnect ? `自动重连 ${webReconnect.attempts}/10` : state.ble ? '蓝牙已连接' : '连接鸭子';
     $('connectionDot').className = 'dot' + (state.online ? ' online' : state.ble ? ' busy' : '');
@@ -463,6 +473,7 @@
           state.devices = state.devices.filter(d => d.address !== state.bleAddress);
           state.mode = state.settings.connectionMode; state.ble = true; state.name = result.name || result.system && result.system.name || device.name;
           state.bleSerial = state.serial = result.serial || result.system && result.system.serial || '';
+          state.bleSe9 = window.DuckWebBackend.isSe9(result.system);
           setDuckNetwork(result.network || result.net || {}, '蓝牙');
           state.host = result.host || firstIp(state.network);
           $('deviceDialog').close(); renderConnection();
@@ -535,13 +546,22 @@
   }
   function setDuckNetwork(value, source) {
     if (!value || typeof value !== 'object') return;
-    // net.status is a snapshot. An ESP32 waiting for DHCP omits both ssid and ip4.
-    state.network = source === '蓝牙' ? { ...value } : { ...state.network, ...value };
-    state.duckNetworkAt = Date.now(); state.networkSource = source;
+    // net.status is a snapshot. Missing signal, SSID or IP must not inherit a previous value.
+    state.network = { ...value };
+    state.duckNetworkAt = Date.now(); state.networkSource = source; state.networkEpoch = sessionEpoch;
     const ip = firstIp(state.network);
     // A network report must not retarget an active control session, including an empty IP.
     if (ip && !state.online && !state.networkBinding && state.loginEpoch === null) { state.host = ip; $('hostInput').value = ip; }
     renderNetwork();
+  }
+  function renderWifiSignal() {
+    // BLE-only reports are manual snapshots. The 8081 bridge can return cached data on error.
+    const current = state.networkSource === '蓝牙'
+      ? state.ble && (!state.online || state.bleSerial === state.serial)
+      : state.online && state.networkEpoch === sessionEpoch && state.status?.network
+        && !(state.mode === 'service' && (state.status.error || state.status.telemetry_stale));
+    const reading = current && Date.now() - state.duckNetworkAt < 6500 ? C.wifiSignal(state.network) : '—';
+    for (const id of ['duckWifiSignal', 'systemWifiSignal', 'dialogDuckWifiSignal']) $(id).textContent = reading;
   }
   function renderNetwork() {
     const known = state.ble || Boolean(state.host) || state.duckNetworkAt > 0;
@@ -556,6 +576,7 @@
     for (const id of ['phoneWifiName', 'dialogPhoneSsid']) $(id).textContent = phone;
     for (const id of ['phoneWifiAddress', 'dialogPhoneNetwork']) $(id).textContent = phoneAddress;
     $('systemWifi').textContent = duck;
+    renderWifiSignal();
     $('systemIp').textContent = firstIp(state.network) || (state.ble && !state.online ? '' : state.host) || '—';
     $('duckNetworkUpdated').textContent = state.duckNetworkAt ? `鸭子信息最近由${state.networkSource}读取：${new Date(state.duckNetworkAt).toLocaleTimeString()}` : '鸭子网络信息尚未读取';
     $('networkComparison').textContent = networkComparison() + (state.loginEpoch !== null ? ` 正在验证：${state.connectionPhase}。` : '');
@@ -1320,6 +1341,7 @@
   $('stopTimedMotion').onclick = () => $('stopMotion').click();
   function standUpMessage(message, failed = false) {
     $('standUpStatus').textContent = message;
+    $('standUpStatus').classList.add('reported');
     $('standUpStatus').style.color = failed ? 'var(--red)' : '';
   }
   function cancelStandUp(message) {
@@ -1500,6 +1522,11 @@
     if (state.mode === 'service' || webBackend?.capabilities.audioStop) await refreshAudio().catch(() => {});
     toast(`${open ? '张嘴' : '闭嘴'}指令已发送；角度以实时回报为准`);
   });
+  for (const [id, action] of [['shakeHead', 'shake'], ['nodHead', 'nod']]) $(id).onclick = () => busy($(id), async () => {
+    if (!webBackend?.se9) return;
+    await post('/api/control', { kind: 'gesture', action });
+    toast(action === 'shake' ? '已请求摇头' : '已请求点头');
+  });
   let powerIntent = null;
   function openPowerDialog(action) {
     if (state.modelTask || servos.calibrating) return;
@@ -1549,6 +1576,7 @@
   const servos = window.DuckServos.mount({
     container: $('servoGroups'), status: $('servoStatus'), exit: $('exitServos'), refresh: $('refreshServos'),
     calibrate: $('calibrateServos'), calibrationStatus: $('servoCalibrationStatus'),
+    isSe9: () => Boolean(state.online && webBackend?.se9),
     rpc: (method, params, timeout) => rtc.rpc(method, params, timeout),
     guard: () => {
       if (state.modelTask) throw new Error('模型配置正在更新，请等待板端确认。');
@@ -1682,6 +1710,10 @@
     $('stopTimedMotion').hidden = !message && !C.ACTIONS.some(action => action.webMotion && hasTimedMotion(action));
   }
   function renderActions() {
+    if (state.online && webBackend?.se9) {
+      $('actionGrid').replaceChildren(); $('actionPagination').replaceChildren();
+      return;
+    }
     const actions = state.settings.actionOrder
       .filter(id => !state.settings.hiddenActions.includes(id))
       .map(id => C.ACTIONS.find(a => a.id === id))
@@ -2014,7 +2046,7 @@
   function number(value, digits = 0, unit = '') { return Number.isFinite(value) ? `${value.toFixed(digits)}${unit}` : '—'; }
   function observeMouth(robot) {
     if (robot && Number.isFinite(robot.t) && robot.t !== state.mouthTime) {
-      state.mouthTime = robot.t; state.mouthAngle = robot.joints && robot.joints[9]; state.mouthAt = Date.now();
+      state.mouthTime = robot.t; state.mouthAngle = webBackend?.se9 ? robot.mouth_rad : robot.joints && robot.joints[9]; state.mouthAt = Date.now();
     }
     renderMouth();
   }
@@ -2055,7 +2087,7 @@
     $('healthReason').textContent = status && status.error || health.reason || (stale ? '鸭子实时遥测已中断，电量和温度暂不显示。' : '电量和温度来自鸭子实时回报；未知时显示 —。');
     const voice = status && status.voice || {};
     const control = status && status.control || {};
-    $('motionHint').textContent = state.mode === 'service'
+    $('motionHint').textContent = webBackend?.se9 ? 'SE 九轴仅支持轮滑。先起身站稳，再推杆。松杆停滑，停止会让头嘴回位。' : state.mode === 'service'
       ? '摇杆优先，松开立即归零。语音保持监听；停止指令优先，回中后再推可恢复控制。'
       : '松开摇杆立即归零。当前网页协议不支持语音与摇杆同时仲裁；手动遥控前请关闭语音控制。';
     if (voiceBlocksManual()) { if (manual.sent || !centered()) resetPads(); manual.suspend(); }
@@ -2110,6 +2142,7 @@
     diagnostics.poll();
   }, 2000);
   setInterval(() => {
+    renderWifiSignal();
     if (!state.online || state.powerBusy || state.modelTask || document.hidden) return;
     const epoch = sessionEpoch;
     refreshStatus(true).catch(error => {

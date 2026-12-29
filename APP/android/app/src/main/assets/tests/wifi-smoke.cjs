@@ -117,16 +117,21 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     await cdp('Page.enable'); await cdp('Runtime.enable');
     await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
 
-    await load({ duck: duck(), phone: phone() });
+    await load({ duck: { ...duck(), rssi_dbm: -64, signal: 68 }, phone: { ...phone(), rssi_dbm: -42, signal: 99 } });
     await until(`document.getElementById('wifiDialog').open`);
     assert.equal(await evaluate(`__calls.filter(r=>r.op==='login').length`), 0, 'Different known SSIDs must open provisioning before HTTP');
     assert.equal(await evaluate(`document.getElementById('duckWifiName').textContent`), 'Duck Office');
+    assert.equal(await evaluate('dialogDuckWifiSignal.textContent'), '-64 dBm · 68%');
     assert.match(await evaluate(`document.getElementById('dialogDuckNetwork').textContent`), /已连接.*192.168.3.130/);
     assert.equal(await evaluate(`document.getElementById('dialogPhoneSsid').textContent`), 'Phone Home');
     assert.equal(await evaluate(`document.getElementById('wifiSsid').value`), 'Phone Home');
     assert.equal(await evaluate(`__calls.find(r=>r.op==='wifiInfo').requestPermission`), undefined, 'Automatic BLE comparison must not prompt for phone permissions');
     assert.equal(await evaluate(`document.querySelectorAll('.bottom-nav button').length`), 4);
     await screenshot('01-different-ssid');
+    await evaluate('__scenario.duck.signal=56;delete __scenario.duck.rssi_dbm;refreshDuckWifi.click()');
+    await until("dialogDuckWifiSignal.textContent==='56%' && duckWifiSignal.textContent==='56%'");
+    await evaluate("duckNativeEvent({type:'disconnected'})");
+    assert.equal(await evaluate('dialogDuckWifiSignal.textContent'), '—');
     await evaluate(`document.getElementById('wifiPassword').value='mock-only-password';document.getElementById('skipWifi').click()`);
     assert.equal(await evaluate(`document.getElementById('wifiPassword').value`), '');
 
@@ -153,6 +158,17 @@ const phone = (ssid = 'Phone Home') => ({ ssid, ip4: '192.168.5.10', connected: 
     await until(`document.getElementById('connectionLabel').textContent==='已连接'`);
     assert.equal(await evaluate(`document.getElementById('networkError').hidden`), true, 'A successful explicit retry clears the persistent error');
     assert.equal(await evaluate(`document.getElementById('duckWifiName').textContent`), 'Same Wi-Fi');
+    await evaluate('Object.assign(__scenario.duck,{rssi_dbm:-52,signal:84})');
+    await until("duckWifiSignal.textContent==='-52 dBm · 84%' && systemWifiSignal.textContent==='-52 dBm · 84%'", 3500);
+    await screenshot('07-duck-wifi-signal');
+    await evaluate('delete __scenario.duck.rssi_dbm;refreshSystem.click()');
+    await until("duckWifiSignal.textContent==='84%'");
+    await evaluate('delete __scenario.duck.signal;refreshSystem.click()');
+    await until("duckWifiSignal.textContent==='—' && systemWifiSignal.textContent==='—'");
+    await evaluate('__scenario.duck.rssi_dbm=-78;refreshSystem.click()');
+    await until("duckWifiSignal.textContent==='-78 dBm'");
+    await evaluate("duckNativeEvent({type:'networkLost',reason:'test'})");
+    assert.equal(await evaluate('duckWifiSignal.textContent'), '—', 'Do not reuse the LAN sample after a disconnect with BLE still connected');
 
     await load({ duck: duck('Same Wi-Fi'), phone: phone('Same Wi-Fi'), wsFailure: true, discoveryWarning: '192.168.3.130:8080 网页入口超时；尝试8443信令' });
     await until(`document.getElementById('wifiDialog').open`);

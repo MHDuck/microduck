@@ -21,6 +21,21 @@ test('system status labels require confirmed torque-off and translate known poli
   assert.equal(C.policyLabel(null, null), '状态未知');
 });
 
+test('duck Wi-Fi keeps measured dBm and NetworkManager percent independent of BLE RSSI', () => {
+  const connected = { state: 'connected' };
+  assert.equal(C.wifiSignal({ ...connected, rssi_dbm: -61, signal: 73 }), '-61 dBm · 73%');
+  assert.equal(C.wifiSignal({ ...connected, signal: 0 }), '0%');
+  assert.equal(C.wifiSignal({ ...connected, signal: 100, rssi_dbm: null }), '100%');
+  assert.equal(C.wifiSignal({ ...connected, rssi_dbm: -85, signal: null }), '-85 dBm');
+  assert.equal(C.wifiSignal({ ...connected, rssi: -43 }), '—');
+  for (const state of ['connecting', 'disconnected', 'unavailable', undefined]) {
+    assert.equal(C.wifiSignal({ state, rssi_dbm: -44, signal: 90 }), '—');
+  }
+  for (const [signal, rssi_dbm] of [[null, null], [-1, -127], [101, 0], ['90', '-43'], [NaN, Infinity]]) {
+    assert.equal(C.wifiSignal({ ...connected, rssi_dbm, signal }), '—');
+  }
+});
+
 test('BLE results deduplicate by address and freeze in descending RSSI order', () => {
   const source = [
     { address: 'b', name: '鸭乙', rssi: -70 },
