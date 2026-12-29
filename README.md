@@ -92,7 +92,7 @@ obs [1, 61] → ONNX policy → actions [1, 14]
 | `sitstand` | `sitstand_v3.1.onnx` | 坐下 / 站起 |
 | `stand` | `standup_v2.11.onnx` | 倒地起身和站姿保持 |
 | `ground_pick` | `ground_pick_v3.1.onnx` | 拾取 |
-| `kick_left` / `kick_right` | `"none"` / `kick_right_v2.1.onnx` | 仅启用右踢 |
+| `kick_left` / `kick_right` | `kick_left_v2.9.onnx` / `kick_right_v2.9.onnx` | 左右踢腿均启用 |
 | `roulade` | `roulade_v3.12.onnx` | 前翻滚 |
 
 模型放在 [policies/](policies/)，板端路径通过 `/etc/robot/robotd.toml` 的 `[policy]` 配置。修改策略路径后需重启 `robotd`。

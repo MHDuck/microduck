@@ -84,7 +84,7 @@ The current [policy configuration](deploy/robotd.toml) references:
 | `sitstand` | `sitstand_v3.1.onnx` | Sitting down and rising from a seated position |
 | `stand` | `standup_v2.11.onnx` | Getting up after a fall and holding a standing pose |
 | `ground_pick` | `ground_pick_v3.1.onnx` | Ground pickup |
-| `kick_left` / `kick_right` | `"none"` / `kick_right_v2.1.onnx` | Right kick enabled |
+| `kick_left` / `kick_right` | `kick_left_v2.9.onnx` / `kick_right_v2.9.onnx` | Both kicks enabled |
 | `roulade` | `roulade_v3.12.onnx` | Forward roll |
 
 Models live in [policies/](policies/). Configure their board-side paths in the `[policy]` section of `/etc/robot/robotd.toml`. Restart `robotd` after changing policy paths.

@@ -1,4 +1,5 @@
 *.sh text eol=lf
+*.onnx binary
 Get-Walk-TestLog.bat text eol=crlf
 hooks/* text eol=lf
 scripts/robot-rescue text eol=lf
