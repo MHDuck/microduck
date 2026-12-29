@@ -2,6 +2,7 @@
 param([string]$Board = '', [switch]$Quick)
 $ErrorActionPreference = 'Stop'
 $defaultBoard = ([string]$env:MICRODUCK_BOARD).Trim()
+if (-not $defaultBoard) { $defaultBoard = 'radxa@radxa.local' }
 $transcriptStarted = $false
 
 try {
@@ -78,8 +79,7 @@ try {
     }
     Write-Host '请确认机器人已停稳、解除使能并保持供电。更新会断开控制连接，包内的 robotd.toml 会覆盖板端同名配置。'
     if ([string]::IsNullOrWhiteSpace($Board)) {
-        $hint = if ($defaultBoard) { "，回车使用 $defaultBoard" } else { '' }
-        $Board = Read-Host "主板地址（IP 或 用户名@IP$hint）"
+        $Board = Read-Host "主板地址（IP 或 用户名@主机名，回车使用 $defaultBoard）"
         if ([string]::IsNullOrWhiteSpace($Board)) { $Board = $defaultBoard }
     }
     $Board = $Board.Trim()

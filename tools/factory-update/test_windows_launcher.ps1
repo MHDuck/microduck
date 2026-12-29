@@ -206,24 +206,28 @@ else { & $launch -Board 'test@invalid.example' }
     $start.EnvironmentVariables.Remove('XH_TEST_CHANGED_HOST_KEY')
     Write-Output 'HOST_KEY_PASS: new keys accepted by SSH policy; changed key failure reported without update success'
     $start.EnvironmentVariables['XH_TEST_PROMPT_BOARD'] = '1'
-    $start.EnvironmentVariables['MICRODUCK_BOARD'] = 'radxa@192.0.2.12'
-    foreach ($answer in @(' factory@192.0.2.123 ', '', '192.0.2.16', '-invalid')) {
+    foreach ($case in @(
+        @{ Answer = ''; Expected = 'radxa@radxa.local' }
+        @{ Answer = ''; Default = 'radxa@192.0.2.12'; Expected = 'radxa@192.0.2.12' }
+        @{ Answer = ' factory@192.0.2.123 '; Default = 'radxa@192.0.2.12'; Expected = 'factory@192.0.2.123' }
+        @{ Answer = '192.0.2.16'; Expected = 'radxa@192.0.2.16' }
+        @{ Answer = '-invalid'; Expected = '-invalid' }
+    )) {
         [IO.File]::Delete($sshLog)
-        $start.EnvironmentVariables['XH_TEST_BOARD_ANSWER'] = $answer
-        $expectedBoard = $answer.Trim()
-        if (-not $expectedBoard) { $expectedBoard = 'radxa@192.0.2.12' }
-        if ($expectedBoard -eq '192.0.2.16') { $expectedBoard = 'radxa@192.0.2.16' }
-        $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = $expectedBoard
+        $start.EnvironmentVariables.Remove('MICRODUCK_BOARD')
+        if ($case.Default) { $start.EnvironmentVariables['MICRODUCK_BOARD'] = $case.Default }
+        $start.EnvironmentVariables['XH_TEST_BOARD_ANSWER'] = $case.Answer
+        $start.EnvironmentVariables['XH_TEST_EXPECTED_BOARD'] = $case.Expected
         $process = [Diagnostics.Process]::Start($start)
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'Board prompt regression test timed out' }
         $output = $stdout.Result + $stderr.Result
-        if ($answer -eq '-invalid') {
+        if ($case.Answer -eq '-invalid') {
             if ($process.ExitCode -eq 0 -or (Test-Path -LiteralPath $sshLog)) { throw "Invalid board was not rejected before SSH: $output" }
         } elseif ($process.ExitCode -ne 0 -or $output -notmatch 'FAKE_SSH_PASS: 2 payload files') { throw $output }
     }
-    Write-Output 'BOARD_PROMPT_PASS: custom and default targets received by SSH; invalid option rejected before SSH'
+    Write-Output 'BOARD_PROMPT_PASS: radxa@radxa.local, environment and custom targets received by SSH; invalid option rejected before SSH'
 
     $quickRoot = Join-Path $scratch ('quick package ' + [char]0x9E2D)
     foreach ($directory in @('bin', 'deploy', 'models', 'systemd', 'scripts', 'policies/subfolder', 'tools/other')) {

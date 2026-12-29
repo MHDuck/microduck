@@ -56,7 +56,7 @@ bash xh_push_factory.sh --artifact /path/to/factory-daemon.tar.zst --apk APP/dis
 
 把整个目录或 ZIP 交给工厂，ZIP 须先解压。Windows 端需要系统自带的 Windows PowerShell 5.1 和 OpenSSH 客户端，无需 WSL、Rust、Python 或编译环境；启动器会检查部署工具。新 Duck 应先刷好项目标准系统镜像，已有 MicroDuck 0.10.x、运行依赖、服务以及 `/opt/robot/daemon/current` 安装。本入口用于更新这套标准安装，不承担空白主板的系统初始化。
 
-工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换。完整更新会覆盖板端配置，请先核对定制参数并让机器人停稳、解除使能。安装后恢复原有 `+i` 状态。Windows 双击 `Update-MicroDuck.cmd`，输入目标 IP 或 `用户名@IP` 和一次 SSH/sudo 共用密码。可在本机通过 `MICRODUCK_BOARD` 环境变量设置默认地址。APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。
+工厂包中的 `deploy/robotd.toml`、`policies/*.onnx` 和其它模型可直接编辑或替换。完整更新会覆盖板端配置，请先核对定制参数并让机器人停稳、解除使能。安装后恢复原有 `+i` 状态。Windows 双击 `Update-MicroDuck.cmd`，核对地址后回车默认连接 `radxa@radxa.local`，再输入一次 SSH/sudo 共用密码。若主机名无法解析，可输入目标 IP 或 `用户名@IP`。本机设置的 `MICRODUCK_BOARD` 环境变量优先于内置默认值。APK 单独安装到手机。本地日志在 `logs/`，详细安装日志和备份在主板 `/var/backups/microduck-direct-*/`。
 
 首次连接时，Windows OpenSSH 自动记录该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 

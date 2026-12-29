@@ -9,7 +9,7 @@ MicroDuck 工厂全量升级与小智对话自测
 
 1. 完整解压 ZIP。确认目标板 IP、供电和网络。让鸭子停稳并解除使能，退出遥控。如果旧版独立小智仍在运行，请先正常退出它。
 2. 完整包会替换服务、模型和 /etc/robot/robotd.toml。已有定制参数时先核对 deploy/robotd.toml，另存原配置。升级中控制和视频会断开。
-3. 双击 Update-MicroDuck.cmd，输入鸭子的 IP（默认用户 radxa）或 用户名@IP，再输入板端密码。可在本机通过环境变量 MICRODUCK_BOARD 设定默认地址。不要在脚本中保存密码。
+3. 双击 Update-MicroDuck.cmd，核对提示的主板地址。直接回车默认连接 radxa@radxa.local。若无法解析主机名或同一网络有多台鸭子，请输入目标 IP（默认用户 radxa）或 用户名@IP。也可用环境变量 MICRODUCK_BOARD 更改默认地址。确认目标后输入板端密码。不要在脚本中保存密码。
 4. 新机自动准备 voiced 账号和配置。缺少 aplay 或 libopus.so.0 时，板端会用 apt 补装缺失的 alsa-utils 或 libopus0，需软件源可达。补装失败会在停服前中止。
 5. 同时看到 “XiaoZhi ready: voiced active, enabled at boot, voice.chat status=disabled” 和 “[3/3] 更新完成” 才算本地安装通过。服务已开机自启，对话开关每次启动默认关闭。安装检查不调用云端、不录音也不播放。
 
@@ -37,7 +37,7 @@ MicroDuck 工厂全量升级与小智对话自测
 
 在 Windows 双击 Update-MicroDuck.cmd 更新包内保留的全部业务文件，或双击 Update-MicroDuck-Quick.cmd 精简更新。
 主板地址格式为 用户名@IP 或 用户名@主机名。
-命令行也可通过 -Board 指定地址，例如 .\Update-MicroDuck.ps1 -Board radxa@192.168.3.183。
+命令行也可通过 -Board 指定地址，例如 .\Update-MicroDuck.ps1 -Board radxa@radxa.local。
 仅输入一次主板密码，SSH 和 sudo 共用。需要 Windows PowerShell 5.1、OpenSSH 客户端。
 首次连接时会自动保存该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 
