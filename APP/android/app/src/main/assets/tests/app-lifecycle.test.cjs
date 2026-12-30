@@ -19,6 +19,28 @@ function fragment(from, to) {
   return source.slice(start, end);
 }
 
+test('model refresh cannot overlap a file operation or release a newer session', async () => {
+  const state = { online: true }, calls = [];
+  const context = { state, sessionEpoch: 1, renderEnabled() {}, renderModels() {}, renderActions() {}, renderStatus() {},
+    request: async () => { calls.push('list'); return { items: [] }; } };
+  vm.runInNewContext(fragment('  function modelLibraryBusy()', '  async function applyModel(model) {'), context);
+  const first = deferred(), second = deferred();
+  const upload = context.libraryOperation(() => first.promise);
+  await context.refreshModels();
+  await context.libraryOperation(async () => calls.push('delete'));
+  assert.deepEqual(calls, []);
+  context.sessionEpoch++;
+  const next = context.libraryOperation(() => second.promise);
+  first.resolve();
+  await upload;
+  assert.equal(context.modelLibraryBusy(), true);
+  second.resolve();
+  await next;
+  await context.refreshModels();
+  assert.deepEqual(calls, ['list']);
+  assert.equal(context.modelLibraryBusy(), false);
+});
+
 function modeFixture() {
   const elements = new Map(), calls = [], gate = deferred();
   const context = {

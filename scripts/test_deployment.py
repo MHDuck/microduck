@@ -70,6 +70,35 @@ Path('voice-installed').touch()
         self.assertTrue((release / "voice-installed").exists())
         self.assertFalse((self.root / "units/voiced.service").exists())
 
+    def test_ota_updates_protected_sync_helper_and_legacy_runtime(self):
+        release = self.root / "release"
+        units = self.root / "units"
+        self.write(units / "robotd.service.d/90-duck-app-runtime.conf", "old runtime")
+        self.write(release / "scripts/setup-voiced.py", """
+from pathlib import Path
+import sys
+assert sys.argv[1] == '--migrate-app-runtime'
+(Path(sys.argv[2]) / 'migration-called').touch()
+""")
+        self.write(release / "scripts/robot-sync-config", "#!/bin/sh\ntouch ran-sync\n")
+        self.write(release / "deploy/robotd.toml", "[policy]\n")
+        self.write(release / "systemd/placeholder", "fixture")
+        helper = self.write(self.root / "sbin/robot-sync-config", "old")
+        hook = self.write(release / "postinstall", (ROOT / "hooks/postinstall").read_text()
+                          .replace("UNIT_DIR=/etc/systemd/system", 'UNIT_DIR="$REMOTE/../units"')
+                          .replace("SBIN_DIR=/usr/local/sbin", 'SBIN_DIR="$REMOTE/../sbin"'))
+        self.fake("lsattr", "print('----i-------- ' + sys.argv[-1])")
+        self.fake("chattr", "")
+        self.fake("systemctl", "")
+        subprocess.run(["sh", str(hook)], cwd=release, env=self.env, check=True)
+        self.assertTrue((release / "ran-sync").is_file())
+        self.assertTrue((units / "migration-called").is_file())
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+        self.assertEqual([c[1] for c in self.calls() if c[0] == "chattr"], ["-i", "+i"])
+        for service in ("robotd", "mediad"):
+            drop = units / f"{service}.service.d/50-ota-robotd-config.conf"
+            self.assertIn("ExecStartPre=+/usr/local/sbin/robot-sync-config", drop.read_text())
+
     def test_ota_unit_recovers_immutable_protection_if_replacement_fails(self):
         release = self.root / "release"
         source = self.write(release / "systemd/configd.service", "[Install]\n# new unit\n")
@@ -155,7 +184,7 @@ else:
         self.assertNotIn("--features=robotd/testlog", build)
         self.assertEqual(package_call[package_call.index("--out") + 1], str(package_output))
         for source, destination in (
-            ("voiced/systemd/voiced.service", "systemd/voiced.service"),
+            ("voiced/systemd/voiced.service", "systemd/auxiliary/voiced.service"),
             ("tools/factory-update/Install-Board.py", "scripts/setup-voiced.py"),
             ("docs/robot/app-xiaozhi-protocol.md", "docs/robot/app-xiaozhi-protocol.md"),
             ("docs/robot/walk-testlog.md", "docs/walk-testlog.md"),
@@ -473,26 +502,35 @@ if '-O' in sys.argv:
     def push_fixture(self):
         script = self.write(self.root / "xh_push.sh", (ROOT / "xh_push.sh").read_text())
         binaries = self.root / "target/native/aarch64-unknown-linux-gnu/release"
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.write(binaries / name, f"new {name}")
         self.env["XH_BIN_DIR"] = str(binaries)
-        self.write(self.root / "deploy/robotd.toml", "new config")
+        self.write(self.root / "deploy/robotd.toml", 'fixture = "new config"')
         self.write(self.root / "mediad/systemd/60-duck-audio.conf", (ROOT / "mediad/systemd/60-duck-audio.conf").read_text())
         self.write(self.root / "configd/systemd/configd.service", (ROOT / "configd/systemd/configd.service").read_text())
         self.write(self.root / "policies/walk.onnx", "model")
         self.write(self.root / "APP/board/duck_app_server.py", "new model worker")
         self.write(self.root / "voiced/systemd/voiced.service", "new voiced service")
-        # The actual voice install transaction is exercised in test_factory_update.py.
-        self.write(self.root / "tools/factory-update/Install-Board.py", """
-import os, sys, shutil
-from pathlib import Path
-assert sys.argv[1] == '--voice-only'
+        self.write(self.root / "scripts/robot-sync-config",
+                   "def merge_policy_bindings(before, after): return after\n")
+        # Run the real transaction with file destinations inside the fake board.
+        installer = (ROOT / "tools/factory-update/Install-Board.py").read_text()
+        installer = installer.replace("'/usr/bin/systemctl'", "'systemctl'")
+        inject = """
 root = Path(os.environ['BOARD_ROOT'])
-for arg, name in zip(sys.argv[2:], ['opt/robot/voice/bin/voiced', 'etc/systemd/system/voiced.service'], strict=True):
-    path = root / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(arg, path)
-""")
+for name in ('CURRENT', 'CONFIG', 'UPDATER', 'BACKUPS', 'UNIT_DIR', 'SYSUSERS_DIR',
+             'SBIN_DIR', 'COMPANION_SCRIPT', 'VOICE_BIN', 'VOICE_CONFIG', 'VOICE_SOCKET',
+             'LEGACY_VOICE', 'AUDIO_DIR'):
+    globals()[name] = root / globals()[name].relative_to('/')
+device_mac = lambda: '02:00:00:00:00:01'
+prepare_voice_runtime = wait_voice = lambda: None
+shutil.chown = check_voice_access = lambda *a, **k: None
+rpc = lambda *a, **k: dict(healthy=True, safe=True)
+os.environ['INSTALLER_PID'] = str(os.getpid())
+"""
+        entry = "if __name__ == '__main__':"
+        self.assertIn(entry, installer)
+        self.write(self.root / "tools/factory-update/Install-Board.py", installer.replace(entry, inject + entry))
         for name in ("keyboard-control.py", "duck-voice.py", "camera-detect-test.py", "standup-test.py", "capture-stand-calibration.py"):
             self.write(self.root / "scripts" / name, f"new {name}")
         board_temp = tempfile.TemporaryDirectory(prefix="duck-push-")
@@ -500,11 +538,16 @@ for arg, name in zip(sys.argv[2:], ['opt/robot/voice/bin/voiced', 'etc/systemd/s
         board_root = Path(board_temp.name)
         self.env["BOARD_ROOT"] = str(board_root)
         release = board_root / "opt/robot/daemon/releases/old"
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.write(release / "bin" / name, f"old {name}")
         self.write(release / "policies/walk.onnx", "old model")
-        self.write(board_root / "etc/robot/robotd.toml", "old config")
+        self.write(board_root / "etc/robot/robotd.toml", 'fixture = "old config"')
         self.write(board_root / "etc/systemd/system/configd.service", "[Service]\nExecStart=/old/configd --allow-user btd\n")
+        (board_root / "var/backups").mkdir(parents=True)
+        (board_root / "var/lib/robot/updater").mkdir(parents=True)
+        self.write(board_root / "etc/robot/updater.toml",
+                   f'state_dir = "{board_root}/var/lib/robot/updater"\n'
+                   f'[component.daemon]\ninstall_dir = "{board_root}/opt/robot/daemon"\n')
         self.write(board_root / "boot/armbianEnv.txt", "overlays=fixture\n")
         self.write(release / "deploy/robotd.toml", "protected template outside this upload")
         self.write(release / "speech/models/voice.onnx", "protected speech outside this upload")
@@ -581,26 +624,37 @@ sys.exit(subprocess.run(['/usr/bin/mv', *sys.argv[1:]]).returncode)
 path = pathlib.Path(os.environ['SERVICE_STATES'])
 states = json.loads(path.read_text())
 action = sys.argv[1]
-if action == 'is-active': sys.exit(0 if states.get(sys.argv[-1], False) else 3)
+def normalize(unit):
+    return unit if unit == 'duck-app.service' else unit.removesuffix('.service')
+if action == 'is-active': sys.exit(0 if states.get(normalize(sys.argv[-1]), False) else 3)
 if action == 'show':
-    assert sys.argv[2:] == ['-p', 'MainPID', '--value', 'robotd']
-    print(1234)
+    if sys.argv[3] == 'MainPID':
+        print(1234)
+    elif sys.argv[3] == 'ActiveState':
+        print('active' if states.get(normalize(sys.argv[-1])) else 'inactive')
+    elif sys.argv[3] == 'UnitFileState':
+        print('enabled')
+    else:
+        sys.exit('unexpected property')
     sys.exit(0)
+if action in ('enable', 'disable'): sys.exit(0)
 if action == 'daemon-reload':
     root = pathlib.Path(os.environ['BOARD_ROOT'])
-    dropin = root / 'etc/systemd/system/mediad.service.d/60-duck-audio.conf'
-    assert dropin.read_text() == '[Service]\\nStateDirectory=duck-audio\\nStateDirectoryMode=0750\\n'
-    unit = root / 'etc/systemd/system/configd.service'
-    assert 'ExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd,mediad' in unit.read_text()
     (root / 'systemd-reloaded').write_text('yes')
     sys.exit(0)
 if action not in ('stop', 'start', 'restart'): sys.exit('unexpected systemctl operation')
-if action == 'start' and os.environ.get('INTERRUPT_PUSH'):
+once = path.with_name('fault-injected')
+if action == 'start' and os.environ.get('INTERRUPT_PUSH') and not once.exists():
     import signal
-    os.kill(int(os.environ['PUSH_SHELL_PID']), signal.SIGTERM)
+    once.touch()
+    os.kill(int(os.environ['INSTALLER_PID']), signal.SIGTERM)
     sys.exit(0)
 for service in sys.argv[2:]:
-    if action in ('start', 'restart') and service == os.environ.get('FAIL_SERVICE'): sys.exit(1)
+    if service.startswith('--'): continue
+    service = normalize(service)
+    if action in ('start', 'restart') and service == os.environ.get('FAIL_SERVICE') and not once.exists():
+        once.touch()
+        sys.exit(1)
     if action == 'start' and service == 'robotd':
         daemon = pathlib.Path(os.environ['BOARD_ROOT']) / 'opt/robot/daemon/current/bin/robotd'
         if daemon.read_text() == 'recording robotd':
@@ -620,31 +674,31 @@ path.write_text(json.dumps(states))
 """)
         return script, binaries, release, states
 
-    def test_push_updates_five_binaries_and_restarts_in_order(self):
+    def test_push_updates_seven_binaries_and_restarts_in_order(self):
         script, binaries, release, states = self.push_fixture()
         self.run_script(script, "radxa@board")
         self.assertTrue((release / "scripts/capture-stand-calibration.py").is_file())
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.assertEqual((release / "bin" / name).read_bytes(), (binaries / name).read_bytes())
-            if name != "voiced":
+            if name != "robotctl":
                 self.assertTrue(json.loads(states.read_text())[name])
         calls = self.calls()
         scp = next(call for call in calls if call[0] == "scp")
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.assertIn(str(binaries / name), scp)
         self.assertIn("configd/systemd/configd.service", scp)
         self.assertIn("voiced/systemd/voiced.service", scp)
         self.assertEqual((Path(self.env["BOARD_ROOT"]) / "opt/robot/voice/bin/voiced").read_bytes(),
                          (binaries / "voiced").read_bytes())
         transitions = [call[1:] for call in calls if call[0] == "systemctl" and call[1] in ("start", "stop", "restart")]
-        self.assertEqual(transitions, [["stop", "padd", "mediad", "robotd"], ["restart", "configd"], ["start", "robotd"], ["start", "mediad"], ["start", "padd"]])
+        self.assertEqual(transitions, [["stop", "padd.service", "mediad.service", "configd.service"],
+                                       ["stop", "robotd.service"], ["start", "voiced.service"],
+                                       *[["start", "--job-mode=ignore-requirements", unit + ".service"]
+                                         for unit in ("configd", "robotd", "updaterd", "mediad", "padd")]])
         self.assertEqual([call[1:] for call in calls if call[0] == "chattr"],
                          [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
-        unlock = next(i for i, call in enumerate(calls) if call[:2] == ["chattr", "-i"])
-        install = next(i for i, call in enumerate(calls) if call[:2] == ["sudo", "install"])
         relock = next(i for i, call in enumerate(calls) if call[:2] == ["chattr", "+i"])
-        self.assertLess(unlock, install)
-        self.assertGreater(relock, max(i for i, call in enumerate(calls) if call[:2] == ["systemctl", "start"]))
+        self.assertLess(relock, next(i for i, call in enumerate(calls) if call[:2] == ["systemctl", "start"]))
         root = Path(self.env["BOARD_ROOT"])
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
         self.assertEqual((root / "boot/armbianEnv.txt").read_text(), "overlays=fixture\n")
@@ -654,16 +708,19 @@ path.write_text(json.dumps(states))
         self.assertEqual(dropin.read_bytes(), (self.root / "mediad/systemd/60-duck-audio.conf").read_bytes())
         unit = root / "etc/systemd/system/configd.service"
         self.assertEqual(unit.read_bytes(), (self.root / "configd/systemd/configd.service").read_bytes())
-        self.assertEqual(unit.with_name("configd.service.xh-backup").read_text(),
+        backup, = (root / "var/backups").glob("microduck-direct-*")
+        self.assertEqual((root / "usr/local/sbin/robot-sync-config").read_bytes(),
+                         (self.root / "scripts/robot-sync-config").read_bytes())
+        self.assertEqual((backup / unit.relative_to("/")).read_text(),
                          "[Service]\nExecStart=/old/configd --allow-user btd\n")
         reload_at = calls.index(["systemctl", "daemon-reload"])
-        self.assertLess(reload_at, calls.index(["systemctl", "restart", "configd"]))
+        self.assertLess(reload_at, calls.index(["systemctl", "start", "--job-mode=ignore-requirements", "configd.service"]))
 
     def test_push_keeps_stopped_clients_stopped(self):
         script, _, release, states = self.push_fixture()
         states.write_text(json.dumps({"robotd": True, "mediad": False, "padd": False, "configd": False}))
         self.run_script(script, "radxa@board")
-        self.assertEqual(json.loads(states.read_text()), {"robotd": True, "mediad": False, "padd": False, "configd": True})
+        self.assertEqual(json.loads(states.read_text()), {"robotd": True, "mediad": False, "padd": False, "configd": True, "updaterd": True, "voiced": True})
         for name in ("mediad", "padd"):
             self.assertEqual((release / "bin" / name).read_text(), f"new {name}")
 
@@ -692,7 +749,7 @@ path.write_text(json.dumps(states))
 
     def test_push_missing_binary_stops_before_ssh(self):
         script, binaries, _, _ = self.push_fixture()
-        for name in ("padd", "configd", "voiced"):
+        for name in ("padd", "configd", "voiced", "updaterd", "robotctl"):
             with self.subTest(binary=name):
                 (binaries / name).unlink()
                 result = self.run_script(script, "radxa@board", success=False)
@@ -702,7 +759,7 @@ path.write_text(json.dumps(states))
 
     def test_push_checks_new_binary_hashes(self):
         script, _, _, _ = self.push_fixture()
-        for name in ("mediad", "padd", "configd", "voiced"):
+        for name in ("mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             with self.subTest(binary=name):
                 self.env["CORRUPT_BINARY"] = name
                 result = self.run_script(script, "radxa@board", success=False)
@@ -716,7 +773,7 @@ path.write_text(json.dumps(states))
         self.assertIn("verification failed", result.stderr)
         self.assertNotIn("==> verified:", result.stdout)
 
-    def test_push_configd_failure_blocks_clients_and_restores_locks(self):
+    def test_push_configd_failure_rolls_back_before_restoring_clients(self):
         script, _, release, _ = self.push_fixture()
         unit = Path(self.env["BOARD_ROOT"]) / "etc/systemd/system/configd.service"
         attrs = {**self.push_initial_attrs, str(unit): True, str(release / "bin/configd"): True}
@@ -724,7 +781,12 @@ path.write_text(json.dumps(states))
         self.env["FAIL_SERVICE"] = "configd"
         result = self.run_script(script, "radxa@board", success=False)
         self.assertNotIn("==> verified:", result.stdout)
-        self.assertFalse(any(call[:2] == ["systemctl", "start"] for call in self.calls()))
+        self.assertIn("Restored the previous files", result.stdout)
+        self.assertEqual((release / "bin/robotd").read_text(), "old robotd")
+        self.assertEqual((release / "bin/updaterd").read_text(), "old updaterd")
+        self.assertFalse((Path(self.env["BOARD_ROOT"]) / "usr/local/sbin/robot-sync-config").exists())
+        self.assertTrue(json.loads(Path(self.env["SERVICE_STATES"]).read_text())["mediad"])
+        self.assertEqual(list((self.remote / ".cache/xh-push").iterdir()), [])
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
 
     def test_push_restart_failure_does_not_report_success(self):
@@ -732,18 +794,20 @@ path.write_text(json.dumps(states))
         self.env["FAIL_SERVICE"] = "mediad"
         result = self.run_script(script, "radxa@board", success=False)
         self.assertNotIn("==> verified:", result.stdout)
-        self.assertNotIn(["systemctl", "start", "padd"], self.calls())
-        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
-                         [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
+        self.assertTrue(json.loads(Path(self.env["SERVICE_STATES"]).read_text())["padd"])
+        self.assertTrue(json.loads(Path(self.env["SERVICE_STATES"]).read_text())["mediad"])
+        self.assertIn("Restored the previous files", result.stdout)
+        self.run_script(script, "radxa@board")
+        self.assertTrue(json.loads(Path(self.env["SERVICE_STATES"]).read_text())["mediad"])
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
 
-    def test_push_unlock_failure_stops_before_install_or_service_changes(self):
+    def test_push_unlock_failure_restores_services_before_replacement(self):
         script, _, _, _ = self.push_fixture()
         self.env["FAIL_CHATTR"] = "-i"
         self.env["FAIL_CHATTR_TARGET"] = "/bin/robotd"
         result = self.run_script(script, "radxa@board", success=False)
-        self.assertEqual(result.returncode, 7)
-        self.assertFalse(any(call[:2] == ["sudo", "install"] or call[0] == "systemctl" for call in self.calls()))
+        self.assertIn("Restored the previous files", result.stdout)
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "opt/robot/daemon/current/bin/robotd").read_text(), "old robotd")
         self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
                          [["-i", target] for target in self.protected_push_targets[:2]]
                          + [["+i", target] for target in self.protected_push_targets])
@@ -754,7 +818,7 @@ path.write_text(json.dumps(states))
         self.env["FAIL_CHATTR"] = "+i"
         self.env["FAIL_CHATTR_TARGET"] = "/etc/robot/robotd.toml"
         result = self.run_script(script, "radxa@board", success=False)
-        self.assertIn("Failed to restore +i", result.stderr)
+        self.assertIn("Could not restore +i", result.stdout)
         self.assertNotIn("==> verified:", result.stdout)
         attrs = json.loads(Path(self.env["FILE_ATTRS"]).read_text())
         self.assertFalse(attrs[self.protected_push_targets[0]])
@@ -764,9 +828,8 @@ path.write_text(json.dumps(states))
         script, _, _, _ = self.push_fixture()
         self.env["INTERRUPT_PUSH"] = "1"
         result = self.run_script(script, "radxa@board", success=False)
-        self.assertEqual(result.returncode, 143)
-        self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
-                         [[flag, target] for flag in ("-i", "+i") for target in self.protected_push_targets])
+        self.assertIn("Interrupted by signal", result.stdout)
+        self.assertIn("Restored the previous files", result.stdout)
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
 
     def test_push_unprotected_and_new_files_stay_writable(self):
@@ -798,7 +861,7 @@ path.write_text(json.dumps(states))
         script, _, _, _ = self.push_fixture()
         self.env["FAIL_LSATTR"] = "1"
         self.run_script(script, "radxa@board", success=False)
-        self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") or call[:2] == ["sudo", "install"] for call in self.calls()))
+        self.assertFalse(any(call[0] in ("chattr", "mv") for call in self.calls()))
 
     def test_push_refuses_symlink_target_without_unlocking_its_destination(self):
         script, _, release, _ = self.push_fixture()
@@ -806,17 +869,17 @@ path.write_text(json.dumps(states))
         path.unlink()
         path.symlink_to(release / "bin/padd")
         result = self.run_script(script, "radxa@board", success=False)
-        self.assertIn("Refusing non-regular upload target", result.stderr)
+        self.assertIn("Unexpected destination", result.stdout)
         self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") for call in self.calls()))
 
     def test_push_refuses_symlinked_audio_directory_before_installing(self):
         script, _, _, _ = self.push_fixture()
         root = Path(self.env["BOARD_ROOT"])
         directory = root / "var/lib/duck-audio"
-        directory.parent.mkdir(parents=True)
+        directory.parent.mkdir(parents=True, exist_ok=True)
         directory.symlink_to(root / "etc/robot", target_is_directory=True)
         result = self.run_script(script, "radxa@board", success=False)
-        self.assertIn("invalid audio-library deployment directory", result.stderr)
+        self.assertIn("invalid audio-library deployment directory", result.stdout)
         self.assertFalse(any(call[0] in ("chattr", "systemctl", "mv") for call in self.calls()))
 
     def test_push_updates_and_relocks_protected_audio_dropin(self):
@@ -840,8 +903,9 @@ path.write_text(json.dumps(states))
         self.assertEqual(unit.read_bytes(), (self.root / "configd/systemd/configd.service").read_bytes())
         self.assertEqual((release / "bin/configd").read_bytes(), (binaries / "configd").read_bytes())
         self.assertEqual(companion.read_text(), "new model worker")
-        self.assertEqual(companion.with_suffix(".py.xh-backup").read_text(), "old worker")
-        self.assertIn(["systemctl", "restart", "duck-app.service"], self.calls())
+        backup, = (Path(self.env["BOARD_ROOT"]) / "var/backups").glob("microduck-direct-*")
+        self.assertEqual((backup / companion.relative_to("/")).read_text(), "old worker")
+        self.assertIn(["systemctl", "start", "--job-mode=ignore-requirements", "duck-app.service"], self.calls())
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
 
     def test_push_build_includes_configd(self):
@@ -855,10 +919,13 @@ assert sys.argv[1:4] == ['board', '--locked', '--bins']
 assert '--offline' in sys.argv
 target = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-unknown-linux-gnu/release'
 for i, arg in enumerate(sys.argv):
-    if arg == '-p': (target / sys.argv[i + 1]).write_text('built ' + sys.argv[i + 1])
+    if arg == '-p':
+        name = sys.argv[i + 1]
+        if name == 'updater': name = 'updaterd'
+        (target / name).write_text('built ' + name)
 """)
         self.run_script(script, "--build", "radxa@board")
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.assertEqual((release / "bin" / name).read_text(), f"built {name}")
 
     def recording_push_fixture(self):
@@ -880,6 +947,7 @@ out.mkdir(parents=True, exist_ok=True)
 for i, arg in enumerate(sys.argv):
     if arg == '-p':
         name = sys.argv[i + 1]
+        if name == 'updater': name = 'updaterd'
         (out / name).write_text(('recording ' if recording else 'plain ') + name)
 """)
         return script, release, services
@@ -892,20 +960,20 @@ for i, arg in enumerate(sys.argv):
         result = self.run_script(script, "--build", "--testlog", "tester@board")
         self.assertIn("verified automatic testlog for robotd 1234", result.stdout)
         self.assertIn("Get-Walk-TestLog.sh tester@board", result.stdout)
-        self.assertIn(["systemctl", "restart", "duck-app.service"], self.calls())
+        self.assertIn(["systemctl", "start", "--job-mode=ignore-requirements", "duck-app.service"], self.calls())
         self.assertFalse(json.loads(services.read_text())["padd"])
         self.assertEqual((release / "policies/new roller.onnx").read_text(), "trained model")
-        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), "new config")
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), 'fixture = "new config"')
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.assertEqual((release / "bin" / name).read_text(), "recording " + name)
         log, = (self.remote / "log").glob("walk-testlog-*.jsonl")
         original = log.read_bytes()
         self.log.unlink()
         result = self.run_script(script, "--build", "tester@board")
         self.assertIn("policy recording disabled", result.stdout)
-        self.assertFalse(any(call[:2] == ["systemctl", "show"] for call in self.calls()))
+        self.assertFalse(any(call[:2] == ["systemctl", "show"] and "MainPID" in call for call in self.calls()))
         self.assertEqual(log.read_bytes(), original)
-        for name in ("robotd", "mediad", "padd", "configd", "voiced"):
+        for name in ("robotd", "mediad", "padd", "configd", "voiced", "updaterd", "robotctl"):
             self.assertEqual((release / "bin" / name).read_text(), "plain " + name)
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
 
@@ -917,6 +985,19 @@ for i, arg in enumerate(sys.argv):
         self.assertNotIn("==> verified:", result.stdout)
         self.assertEqual(list((self.remote / ".cache/xh-push").iterdir()), [])
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
+
+    def test_partial_upload_does_not_resolve_or_modify_release_while_ota_is_busy(self):
+        import fcntl
+        script, _, release, _ = self.push_fixture()
+        target = self.write(release / "scripts/keyboard-control.py", "keep")
+        lock = Path(self.env["BOARD_ROOT"]) / "var/lib/robot/updater/update.lock"
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            for args in (("--keyboard-only",), ()):
+                result = self.run_script(script, *args, "radxa@board", success=False)
+                self.assertIn("Another update", result.stdout + result.stderr)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertFalse(any(call[0] in ("systemctl", "chattr") for call in self.calls()))
 
     def test_keyboard_only_installs_verified_script_without_build_or_restart(self):
         script, binaries, release, _ = self.push_fixture()
@@ -943,7 +1024,7 @@ print(2345)
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), attrs)
         self.assertEqual((release / "bin/robotd").read_text(), "old robotd")
         self.assertEqual((release / "policies/walk.onnx").read_text(), "old model")
-        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), "old config")
+        self.assertEqual((Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml").read_text(), 'fixture = "old config"')
         self.assertFalse(any(call[0] == "systemctl" for call in self.calls()))
         self.assertEqual([call[1:] for call in self.calls() if call[0] == "chattr"],
                          [["-i", str(target)], ["+i", str(target)]])
@@ -989,17 +1070,17 @@ echo diagnostic > "$dir/robotd"
         self.assertEqual((backup / keyboard.name).read_text(), "previous recorder")
         self.assertEqual((release / "policies/walk.onnx").read_text(), "old model")
         board_config = Path(self.env["BOARD_ROOT"]) / "etc/robot/robotd.toml"
-        self.assertEqual(board_config.read_text(), "old config")
+        self.assertEqual(board_config.read_text(), 'fixture = "old config"')
         self.assertEqual(json.loads(Path(self.env["FILE_ATTRS"]).read_text()), self.push_initial_attrs)
         self.assertEqual(services.read_bytes(), state)
         self.assertFalse(any(call[0] == "systemctl" for call in self.calls()))
 
-    def test_build_defaults_to_four_daemons_and_sets_sysroot(self):
+    def test_build_defaults_to_six_daemons_and_robotctl_and_sets_sysroot(self):
         script = self.write(self.root / "build.sh", (ROOT / "build.sh").read_text())
         self.write(self.root / "scripts/cross-sysroot.sh", "#!/bin/sh\necho 'export PKG_CONFIG_SYSROOT_DIR=/fixture'\n")
         self.fake("cargo", "assert os.environ['PKG_CONFIG_SYSROOT_DIR'] == '/fixture'\n")
         self.run_script(script, "--offline")
-        self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "-p", "mediad", "-p", "padd", "-p", "configd", "-p", "voiced", "--offline"])
+        self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "-p", "mediad", "-p", "padd", "-p", "configd", "-p", "voiced", "-p", "updater", "-p", "robotctl", "--offline"])
         self.run_script(script, "-p", "robotd", "--offline")
         self.assertEqual(self.calls()[-1], ["cargo", "board", "--locked", "--bins", "-p", "robotd", "--offline"])
         self.log.unlink()

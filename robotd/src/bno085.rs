@@ -173,6 +173,8 @@ fn read_with_retry(
 // Track the two SH-2 streams separately. Motion can prevent a quiet start even when
 // both streams are healthy, so a missing host pose alone must never trigger a reset.
 struct ReportWatchdog {
+    sequence: Option<u8>,
+    advanced: Instant,
     last: Instant,
     zero_since: Option<Instant>,
 }
@@ -180,12 +182,20 @@ struct ReportWatchdog {
 impl ReportWatchdog {
     fn new(now: Instant) -> Self {
         Self {
+            sequence: None,
+            advanced: now,
             last: now,
             zero_since: None,
         }
     }
 
-    fn observe(&mut self, now: Instant, status: u8) {
+    fn observe(&mut self, now: Instant, sequence: u8, status: u8) {
+        // A repeated packet still arrives on time. A stationary IMU should
+        // advance its report sequence even when the sample values are equal.
+        if self.sequence != Some(sequence) {
+            self.sequence = Some(sequence);
+            self.advanced = now;
+        }
         self.last = now;
         if status == 0 {
             self.zero_since.get_or_insert(now);
@@ -208,6 +218,12 @@ impl ReportWatchdog {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("BNO085 invalid_{name}_status: sustained accuracy 0"),
+            ));
+        }
+        if now.duration_since(self.advanced) >= REPORT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("BNO085 {name} report sequence stalled"),
             ));
         }
         Ok(())
@@ -377,12 +393,12 @@ impl Sensor {
                         match report {
                             Report::Accelerometer(accel) => {
                                 report_counts[0] += 1;
-                                accel_watch.observe(now, accel.status);
+                                accel_watch.observe(now, accel.sequence, accel.status);
                                 attitude.observe_accel(accel);
                             }
                             Report::Gyroscope(gyro) => {
                                 report_counts[1] += 1;
-                                gyro_watch.observe(now, gyro.status);
+                                gyro_watch.observe(now, gyro.sequence, gyro.status);
                                 match attitude.observe_gyro(gyro) {
                                     HostUpdate::Ignore => {}
                                     HostUpdate::Unavailable => *latest.lock().unwrap() = None,
@@ -554,26 +570,45 @@ mod tests {
     }
 
     #[test]
+    fn repeated_valid_reports_time_out_but_sequence_wrap_is_progress() {
+        let start = Instant::now();
+        let mut watch = ReportWatchdog::new(start);
+        watch.observe(start, 255, 3);
+        let wrapped = start + REPORT_TIMEOUT - Duration::from_millis(10);
+        watch.observe(wrapped, 0, 3);
+        watch.check(wrapped, "gyroscope").unwrap();
+        for ms in (10..2000).step_by(10) {
+            let now = wrapped + Duration::from_millis(ms);
+            watch.observe(now, 0, 3);
+            watch.check(now, "gyroscope").unwrap();
+        }
+        let end = wrapped + REPORT_TIMEOUT;
+        watch.observe(end, 0, 3);
+        let err = watch.check(end, "gyroscope").unwrap_err();
+        assert!(err.to_string().contains("sequence stalled"));
+    }
+
+    #[test]
     fn sustained_zero_accuracy_and_missing_reports_are_distinct() {
         let start = Instant::now();
         let mut watch = ReportWatchdog::new(start);
         let mut now = start;
         for status in 1..=3 {
-            watch.observe(now, 0);
+            watch.observe(now, 0, 0);
             now += REPORT_TIMEOUT - Duration::from_millis(1);
-            watch.observe(now, 0);
+            watch.observe(now, 0, 0);
             watch.check(now, "gyroscope").unwrap();
-            watch.observe(now, status);
+            watch.observe(now, status, status);
             now += Duration::from_millis(10);
         }
-        watch.observe(now, 0);
+        watch.observe(now, 0, 0);
         now += REPORT_TIMEOUT;
-        watch.observe(now, 0);
+        watch.observe(now, 0, 0);
         let error = watch.check(now, "gyroscope").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("invalid_gyroscope_status"));
         let mut accel = ReportWatchdog::new(now);
-        accel.observe(now, 2);
+        accel.observe(now, 1, 2);
         let error = accel
             .check(now + REPORT_TIMEOUT, "accelerometer")
             .unwrap_err();

@@ -553,10 +553,10 @@ pub struct PolicyParams {
     pub remember_mode: bool,
     /// Fixed wheel startup targets in hardware joint order, including the mouth.
     pub roller_home: Option<[f64; 15]>,
-    /// Walking locomotion policy. Absent means the release's alpha_walking.onnx.
+    /// Walking locomotion policy. Absent means the release's walk_v2.14.onnx.
     /// Walking and roller paths stay independent when the mode changes; neither accepts `"none"`.
     pub walk: Option<PathBuf>,
-    /// Roller locomotion policy. Absent means the release's roller.onnx.
+    /// Roller locomotion policy. Absent means the release's rollerswalk_v2.8.onnx.
     pub roller: Option<PathBuf>,
     /// Standing policy. Without one the locomotion policy runs at every velocity.
     /// Optional skill paths resolve per mode when absent; `"none"` disables a slot outright.
@@ -684,21 +684,21 @@ impl PolicyParams {
             }
         };
         let (locomotion, walk_default) = match self.mode {
-            Mode::Walk => (&self.walk, "alpha_walking.onnx"),
-            Mode::Roller => (&self.roller, "roller.onnx"),
+            Mode::Walk => (&self.walk, "walk_v2.14.onnx"),
+            Mode::Roller => (&self.roller, "rollerswalk_v2.8.onnx"),
         };
 
         ResolvedPolicy {
             enabled: self.enabled,
             mode: self.mode,
             walk: locomotion.clone().unwrap_or_else(|| release(walk_default)),
-            stand: shoe(&self.stand, Some("alpha_stand.onnx")),
+            stand: shoe(&self.stand, Some("standup_v4.4.onnx")),
             stand_calibration: shoe(&self.stand_calibration, None),
-            sitstand: shoe(&self.sitstand, Some("alpha_sitstand.onnx")),
-            ground_pick: shoe(&self.ground_pick, Some("alpha_ground_pick.onnx")),
-            kick_left: shoe(&self.kick_left, Some("ball_kick_left.onnx")),
-            kick_right: shoe(&self.kick_right, Some("ball_kick_right.onnx")),
-            roulade: shoe(&self.roulade, Some("roulade.onnx")),
+            sitstand: shoe(&self.sitstand, Some("sitstand_v3.1.onnx")),
+            ground_pick: shoe(&self.ground_pick, Some("ground_pick_v3.2.onnx")),
+            kick_left: shoe(&self.kick_left, Some("kick_left_v2.9.onnx")),
+            kick_right: shoe(&self.kick_right, Some("kick_right_v2.9.onnx")),
+            roulade: shoe(&self.roulade, Some("roulade_v3.22.onnx")),
             handstand: shoe(&self.handstand, None),
             hop_stable: shoe(&self.hop_stable, None),
             action_scale: self.action_scale.unwrap_or(1.0),
@@ -1862,16 +1862,16 @@ mod tests {
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
         };
-        assert!(p.walk.ends_with("policies/alpha_walking.onnx"));
-        assert_eq!(name(&p.stand).as_deref(), Some("alpha_stand.onnx"));
-        assert_eq!(name(&p.sitstand).as_deref(), Some("alpha_sitstand.onnx"));
+        assert!(p.walk.ends_with("policies/walk_v2.14.onnx"));
+        assert_eq!(name(&p.stand).as_deref(), Some("standup_v4.4.onnx"));
+        assert_eq!(name(&p.sitstand).as_deref(), Some("sitstand_v3.1.onnx"));
         assert_eq!(
             name(&p.ground_pick).as_deref(),
-            Some("alpha_ground_pick.onnx")
+            Some("ground_pick_v3.2.onnx")
         );
-        assert_eq!(name(&p.kick_left).as_deref(), Some("ball_kick_left.onnx"));
-        assert_eq!(name(&p.kick_right).as_deref(), Some("ball_kick_right.onnx"));
-        assert_eq!(name(&p.roulade).as_deref(), Some("roulade.onnx"));
+        assert_eq!(name(&p.kick_left).as_deref(), Some("kick_left_v2.9.onnx"));
+        assert_eq!(name(&p.kick_right).as_deref(), Some("kick_right_v2.9.onnx"));
+        assert_eq!(name(&p.roulade).as_deref(), Some("roulade_v3.22.onnx"));
     }
 
     /// Command smoothing matches the prototype's `--cmd-alpha` / `--head-alpha`.
@@ -1915,7 +1915,7 @@ mod tests {
         let p = Params::load(&path, true).unwrap().policy.resolved();
 
         assert_eq!(p.mode, Mode::Roller);
-        assert!(p.walk.ends_with("policies/roller.onnx"));
+        assert!(p.walk.ends_with("policies/rollerswalk_v2.8.onnx"));
         assert_no_shoe_policies(&p);
         assert_eq!(p.action_scale, 1.0);
         assert_eq!(p.ground_pick_period, 3.0);
@@ -1923,6 +1923,26 @@ mod tests {
         assert_eq!(p.head_lowpass, None, "training has no action low-pass");
         assert_eq!(p.legs_lowpass, None);
         assert_eq!(p.gain, 5, "variant default, not the drive mode");
+    }
+
+    #[test]
+    fn default_paths_match_the_release_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), include_str!("../../deploy/robotd.toml"));
+        let deployed = Params::load(&path, true).unwrap().policy;
+        let defaults = PolicyParams::default().resolved();
+        assert_eq!(Some(defaults.walk), deployed.walk);
+        assert_eq!(defaults.stand, deployed.stand);
+        assert_eq!(defaults.sitstand, deployed.sitstand);
+        assert_eq!(defaults.ground_pick, deployed.ground_pick);
+        assert_eq!(defaults.kick_left, deployed.kick_left);
+        assert_eq!(defaults.kick_right, deployed.kick_right);
+        assert_eq!(defaults.roulade, deployed.roulade);
+        let roller = PolicyParams {
+            mode: Mode::Roller,
+            ..PolicyParams::default()
+        };
+        assert_eq!(Some(roller.resolved().walk), deployed.roller);
     }
 
     #[test]
@@ -1960,16 +1980,16 @@ mod tests {
             walk: Some("custom_walk.onnx".into()),
             ..PolicyParams::default()
         };
-        assert!(policy.resolved().walk.ends_with("policies/roller.onnx"));
-        policy.mode = Mode::Walk;
-        policy.walk = None;
-        policy.roller = Some("custom_roller.onnx".into());
         assert!(
             policy
                 .resolved()
                 .walk
-                .ends_with("policies/alpha_walking.onnx")
+                .ends_with("policies/rollerswalk_v2.8.onnx")
         );
+        policy.mode = Mode::Walk;
+        policy.walk = None;
+        policy.roller = Some("custom_roller.onnx".into());
+        assert!(policy.resolved().walk.ends_with("policies/walk_v2.14.onnx"));
     }
 
     #[test]

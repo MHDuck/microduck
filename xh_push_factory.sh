@@ -28,7 +28,7 @@ while (($#)); do
                 '--apk: use an explicitly selected, tested APK instead of rebuilding it.' \
                 'Factory builds always compile robotd without testlog. --artifact reuses an existing build as-is.' \
                 '--output: choose another factory directory (paths are relative to this repository).' \
-                'An existing factory kit is backed up only after the replacement has been built.' \
+                'The old kit and ZIP are replaced without keeping backups. Save any edits or logs first.' \
                 'No signing key, Gitee token, Git tag/push or robot connection is needed.'
             exit 0 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;

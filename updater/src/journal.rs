@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
@@ -59,13 +60,26 @@ impl Journal {
         {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
+                .read(true)
                 .append(true)
                 .open(&self.path)
                 .map_err(|e| Error::Io {
                     path: self.path.clone(),
                     source: e,
                 })?;
-            file.write_all(&line).map_err(|e| Error::Io {
+            // A torn tail may lack its final newline. Keep it separate from this valid record.
+            let mut append = || -> std::io::Result<()> {
+                let len = file.metadata()?.len();
+                if len > 0 {
+                    let mut last = [0];
+                    file.read_exact_at(&mut last, len - 1)?;
+                    if last != [b'\n'] {
+                        line.insert(0, b'\n');
+                    }
+                }
+                file.write_all(&line)
+            };
+            append().map_err(|e| Error::Io {
                 path: self.path.clone(),
                 source: e,
             })?;
@@ -98,7 +112,7 @@ impl Journal {
 
     /// Every entry, oldest first. Skips unparseable lines (a torn tail).
     fn read_all(&self) -> Result<Vec<LogEntry>, Error> {
-        let text = match std::fs::read_to_string(&self.path) {
+        let bytes = match std::fs::read(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
@@ -108,10 +122,9 @@ impl Journal {
                 });
             }
         };
-        Ok(text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
+        Ok(bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
             .collect())
     }
 
@@ -144,7 +157,21 @@ impl Journal {
             if entry.component.as_str() != component {
                 continue;
             }
-            let Some(version) = entry.to.clone() else {
+            // Older boot-counter entries and the external rescue breadcrumb describe
+            // the physical rollback direction. Their "from" is the failed version.
+            let version = match &entry.outcome {
+                Outcome::RolledBack { reason }
+                    if reason.starts_with("boot recovery swapped to golden without updaterd (")
+                        || reason
+                            .strip_prefix("never reported healthy across ")
+                            .and_then(|s| s.strip_suffix(" boots"))
+                            .is_some_and(|s| s.parse::<u32>().is_ok()) =>
+                {
+                    entry.from
+                }
+                _ => entry.to,
+            };
+            let Some(version) = version else {
                 continue;
             };
             if seen.iter().any(|(v, _)| *v == version) {
@@ -172,30 +199,32 @@ pub struct UpdateLock {
 }
 
 impl UpdateLock {
-    /// Acquire without blocking.
-    ///
-    /// `Ok(None)` when already held: "busy" is a normal answer to report to the
-    /// app, not an error.
-    pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>, Error> {
-        use std::fs::TryLockError;
-
+    /// Make the lock available to model services with read-only access to this directory.
+    /// Opening the existing inode leaves any live flock in place.
+    pub(crate) fn open(state_dir: &Path) -> Result<std::fs::File, Error> {
         let path = state_dir.join("update.lock");
-        let file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&path)
-            .map_err(|e| Error::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            .map_err(|source| Error::Io { path, source })
+    }
 
+    /// Acquire without blocking. A busy lock is reported as `Ok(None)`.
+    pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>, Error> {
+        use std::fs::TryLockError;
+
+        let file = Self::open(state_dir)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             // Held by another process: report "busy", don't fail.
             Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(source)) => Err(Error::Io { path, source }),
+            Err(TryLockError::Error(source)) => Err(Error::Io {
+                path: state_dir.join("update.lock"),
+                source,
+            }),
         }
     }
 }
@@ -324,6 +353,7 @@ impl Breadcrumb {
 /// (`docs/design/updater-design.md` §8).
 pub struct BootCounter {
     path: PathBuf,
+    recovery: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -339,6 +369,7 @@ impl BootCounter {
     pub fn open(state_dir: &Path) -> Self {
         Self {
             path: state_dir.join("pending.json"),
+            recovery: state_dir.join("pending-recovery.json"),
         }
     }
 
@@ -358,31 +389,91 @@ impl BootCounter {
     }
 
     fn read_all(&self) -> Result<BTreeMap<String, PendingUpdate>, Error> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(e) => Err(Error::Io {
-                path: self.path.clone(),
-                source: e,
-            }),
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(source) => {
+                return Err(Error::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+        let decode = |bytes: &[u8]| {
+            serde_json::from_slice::<BTreeMap<String, PendingUpdate>>(bytes)
+                .ok()
+                .filter(|map| !map.is_empty() && map.iter().all(|(k, v)| k == &v.component))
+        };
+        if let Some(all) = decode(&bytes) {
+            return Ok(all);
         }
+        // Preserve the exact bytes for diagnosis before any later arm can overwrite them.
+        let archive = self.path.with_file_name("pending-corrupt.json");
+        write_atomic(&archive, &bytes)?;
+        let recovered = match std::fs::read(&self.recovery) {
+            Ok(copy) => decode(&copy),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(Error::Io {
+                    path: self.recovery.clone(),
+                    source,
+                });
+            }
+        };
+        if let Some(all) = recovered {
+            tracing::warn!(
+                ?archive,
+                "invalid pending.json, restoring outstanding trials from recovery copy"
+            );
+            write_atomic(
+                &self.path,
+                &serde_json::to_vec(&all).map_err(|e| Error::Internal(e.to_string()))?,
+            )?;
+            return Ok(all);
+        }
+        // Older installations have no second copy. Retain independently valid components.
+        let mut all = BTreeMap::new();
+        if let Ok(entries) = serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes) {
+            for (name, value) in entries {
+                if let Ok(trial) = serde_json::from_value::<PendingUpdate>(value)
+                    && name == trial.component
+                {
+                    all.insert(name, trial);
+                }
+            }
+        }
+        tracing::error!(
+            ?archive,
+            recovered = all.len(),
+            "invalid pending.json without a usable recovery copy, check active release and archived trial records"
+        );
+        self.write_all(&all)?;
+        Ok(all)
     }
 
     fn write_all(&self, all: &BTreeMap<String, PendingUpdate>) -> Result<(), Error> {
         if all.is_empty() {
             // No trials outstanding: remove the file rather than leave `{}` behind,
             // so "is anything pending?" is answerable by existence.
-            return match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(Error::Io {
-                    path: self.path.clone(),
-                    source: e,
-                }),
-            };
+            for path in [&self.path, &self.recovery] {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(Error::Io {
+                            path: path.clone(),
+                            source,
+                        });
+                    }
+                }
+            }
+            return crate::fsutil::fsync_parent(&self.path);
         }
         let bytes = serde_json::to_vec(all)
             .map_err(|e| Error::Internal(format!("serialising pending updates: {e}")))?;
+        // Only the primary file arms a trial. A missing primary always means no trial,
+        // even if an interrupted write or an older updater left the copy behind.
+        write_atomic(&self.recovery, &bytes)?;
         write_atomic(&self.path, &bytes)
     }
 
@@ -524,6 +615,64 @@ mod tests {
 
         let recent = journal.recent(10).unwrap();
         assert_eq!(recent.len(), 1, "intact entry must still be readable");
+        file.write_all(b"\xe6\x9c").unwrap(); // cut in the middle of a UTF-8 character
+        assert_eq!(journal.recent(10).unwrap().len(), 1);
+        journal
+            .append(&entry("daemon", "1.2.0", Outcome::Success))
+            .unwrap();
+        let recent = journal.recent(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].to, Some(semver::Version::new(1, 2, 0)));
+    }
+
+    #[test]
+    fn a_legacy_boot_rollback_does_not_blacklist_the_good_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path(), 100).unwrap();
+        let mut old = entry(
+            "daemon",
+            "1.0.0",
+            Outcome::RolledBack {
+                reason: "never reported healthy across 2 boots".into(),
+            },
+        );
+        old.from = Some(semver::Version::new(1, 1, 0));
+        journal.append(&old).unwrap();
+        assert_eq!(
+            journal.known_bad("daemon").unwrap(),
+            [semver::Version::new(1, 1, 0)]
+        );
+        journal
+            .append(&entry("daemon", "1.1.0", Outcome::Success))
+            .unwrap();
+        assert!(journal.known_bad("daemon").unwrap().is_empty());
+    }
+
+    #[test]
+    fn damaged_legacy_trials_preserve_valid_components_and_allow_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = BootCounter::open(dir.path());
+        let broken = serde_json::to_vec(&serde_json::json!({
+            "daemon": pending(0),
+            "other": pending(0),
+            "model": "broken"
+        }))
+        .unwrap();
+        std::fs::write(&counter.path, &broken).unwrap();
+        assert_eq!(counter.record_boot().unwrap(), [pending(1)]);
+        assert_eq!(
+            std::fs::read(dir.path().join("pending-corrupt.json")).unwrap(),
+            broken
+        );
+        counter.confirm("daemon").unwrap();
+        std::fs::write(&counter.path, b"\xff").unwrap();
+        assert!(counter.record_boot().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(dir.path().join("pending-corrupt.json")).unwrap(),
+            b"\xff"
+        );
+        counter.arm(&pending(0)).unwrap();
+        assert_eq!(counter.all().unwrap(), [pending(0)]);
     }
 
     #[test]

@@ -189,7 +189,7 @@
     document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.id === `page-${tab}`));
     document.querySelectorAll('.bottom-nav [data-tab]').forEach(item => item.classList.toggle('active', item.dataset.tab === tab));
     window.scrollTo(0, 0);
-    if (tab === 'settings' && state.online && !state.modelTask) refreshModels().catch(error => toast(explain(error), true));
+    if (tab === 'settings' && state.online && !state.modelTask && !modelLibraryBusy()) refreshModels().catch(error => toast(explain(error), true));
   }
   document.querySelectorAll('[data-tab]').forEach(item => item.addEventListener('click', () => selectTab(item.dataset.tab)));
   $('chatToVoice').addEventListener('click', () => $('phoneSpeak').scrollIntoView({ block: 'center' }));
@@ -225,7 +225,8 @@
     const capabilities = webBackend && webBackend.capabilities || {};
     const se9 = state.online && webBackend?.se9;
     const upright = ['stand', 'walk'].includes(webBackend?.state?.policy) && Date.now() - webBackend.stateAt < 2500;
-    const modelWrites = state.online && (!limited || capabilities.modelsManage)
+    $('refreshModels').disabled = !state.online || modelLibraryBusy() || Boolean(state.modelTask);
+    const modelWrites = state.online && !modelLibraryBusy() && (!limited || capabilities.modelsManage)
       && !state.modelTask && !state.driveModeTask && !state.powerBusy && !updating && !servos.calibrating;
     $('uploadModel').disabled = !modelWrites;
     $('rollbackModel').disabled = !modelWrites || !state.models.rollback_available;
@@ -270,7 +271,10 @@
       : needsStand ? '当前固件需先起身站稳才能联动嘴巴。'
       : state.preferAudioMouth ? '发声时张嘴，播放结束或停止后闭嘴。身体卸力时只驱动嘴部。'
       : '已关闭联动，下次只播放声音。';
-    $('powerStatus').hidden = !state.powerMessage; $('powerStatus').textContent = state.powerMessage;
+    const canCheckPower = state.online && state.mode === 'service' && state.status?.control?.power_check_available === true;
+    $('checkPowerIdle').hidden = !canCheckPower;
+    $('powerStatus').hidden = !state.powerMessage && !canCheckPower;
+    $('powerStatus').textContent = canCheckPower ? '电源操作结果待确认。请等待 15 秒，扶稳鸭子并卸力，再手动核验。' : state.powerMessage;
     if (state.powerBusy) {
       document.querySelectorAll('[data-online], [data-ble], .action-button, #builtinAudio button, #audioList button').forEach(item => { item.disabled = true; });
       for (const id of ['openDevices', 'bannerConnect', 'scanDevices', 'retryNetwork', 'lanConnect', 'disconnectDevice', 'confirmPower', 'cancelPower']) $(id).disabled = true;
@@ -301,6 +305,10 @@
       document.querySelectorAll('[data-control=relax]').forEach(item => { item.disabled = !state.online; });
     }
     const driveMode = state.status?.mode?.mode;
+    if (state.online && driveMode === 'unknown' && !state.driveModeTask) {
+      const reason = state.status?.models?.unavailable || state.status?.health?.reason || '';
+      $('driveModeStatus').textContent = (reason ? reason + '。' : '') + '运动模式未确认，请托稳鸭子并先卸力，再按实际穿戴选择行走或轮滑。';
+    }
     const modeUnavailable = Boolean(state.status?.models?.unavailable || state.status?.error
       || (state.status?.health?.healthy === false && state.status.health.reason));
     for (const [id, mode] of [['driveWalk', 'walk'], ['driveRoller', 'roller']]) {
@@ -1577,6 +1585,16 @@
     $('powerDialog').showModal();
   }
   for (const [id, action] of [['rebootDuck', 'reboot'], ['shutdownDuck', 'shutdown'], ['quickShutdown', 'shutdown']]) $(id).onclick = () => openPowerDialog(action);
+  $('checkPowerIdle').onclick = () => busy($('checkPowerIdle'), async () => {
+    if (state.mode !== 'service' || !state.online || state.powerBusy || !state.foreground) return;
+    if (!window.confirm('确认鸭子已停稳、卸力且没有正在关机或重启？核验通过后解除限制，仍保持卸力。')) return;
+    const epoch = sessionEpoch;
+    const result = await post('/api/system/power', { action: 'confirm_idle' });
+    if (epoch !== sessionEpoch) return;
+    if (!result.accepted || result.control?.power_pending !== null) throw new Error('尚未确认电源状态');
+    state.powerMessage = '已确认没有待执行的电源操作。鸭子保持卸力。';
+    await refreshStatus();
+  });
   $('cancelPower').onclick = () => { if (!state.powerBusy) $('powerDialog').close(); };
   $('powerDialog').addEventListener('close', () => { if (!state.powerBusy) powerIntent = null; });
   $('powerDialog').addEventListener('cancel', event => { if (state.powerBusy) event.preventDefault(); });
@@ -1819,13 +1837,31 @@
     if (pin && !isPin(pin)) throw new Error('模型写入 PIN 必须为 6 位数字。');
     return pin || '000000';
   }
-  async function refreshModels() {
+  function modelLibraryBusy() {
+    return state.libraryTask?.epoch === sessionEpoch;
+  }
+  async function readModels() {
     const epoch = sessionEpoch, models = await request('GET', '/api/models');
     if (epoch !== sessionEpoch || !state.online) return;
     state.models = models; renderModels(); renderActions(); renderStatus(); renderEnabled();
   }
+  async function libraryOperation(operation) {
+    if (modelLibraryBusy()) return;
+    const task = state.libraryTask = { epoch: sessionEpoch };
+    renderEnabled();
+    try { await operation(); }
+    finally {
+      if (state.libraryTask === task) {
+        state.libraryTask = null;
+        renderEnabled();
+      }
+    }
+  }
+  async function refreshModels() {
+    await libraryOperation(readModels);
+  }
   async function applyModel(model) {
-    if (state.modelTask) return;
+    if (state.modelTask || modelLibraryBusy()) return;
     if (!state.online || !state.foreground || state.loginEpoch !== null || state.driveModeTask || state.powerBusy || updater?.applying || servos.calibrating)
       throw new Error('请等待当前操作结束后再更新模型配置。');
     if (state.mode === 'web') modelWritePin();
@@ -1893,29 +1929,39 @@
     const contract = state.models.training_details;
     $('trainingInfo').textContent = contract?.obs && contract?.actions ? `训练配置 · ${contract.obs} 维观测 / ${contract.actions} 维动作`
       : state.models.training ? '已读取板端训练配置' : '尚未读取训练配置';
+    const recovering = Boolean(state.models.recovery);
+    for (const note of [state.models.recovery, state.models.index_notice]) {
+      if (note) $('trainingInfo').textContent += ' · ' + note;
+    }
     if (!(state.models.items || []).length) empty(list, state.mode === 'web' && !webBackend?.capabilities.modelsManage
       ? '可继续使用鸭子已配置的动作。' : '模型库为空，可导入匹配训练配置的模型。');
     for (const model of state.models.items || []) {
-      const row = infoRow(list, model.name || '未记录文件名', `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? ' · 已应用' : ''}`);
+      const repeated = state.models.items.some(other => other.id !== model.id && other.slot === model.slot && other.name === model.name);
+      const suffix = repeated ? ' · ' + (model.sha256 || model.id).slice(0, 8) : '';
+      const row = infoRow(list, (model.name || '未记录文件名') + suffix, `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? (recovering ? ' · 已配置' : ' · 已应用') : ''}`);
       const useOriginalName = model.in_use && model.needs_named_path === true;
-      const apply = button(row, useOriginalName ? '使用原文件名' : model.in_use ? '已应用' : '应用', '', () => applyModel(model));
-      apply.dataset.protected = String(Boolean(model.in_use && !useOriginalName));
+      const label = useOriginalName ? '使用原文件名' : !model.in_use ? '应用' : recovering ? '重新应用' : '已应用';
+      const apply = button(row, label, '', () => applyModel(model));
+      apply.dataset.protected = String(Boolean(model.in_use && !useOriginalName && !recovering));
       const remove = button(row, '删除', 'destructive', async () => {
         if (!window.confirm(`删除模型「${model.name || '未记录文件名'}」？`)) return;
-        await request('DELETE', `/api/models/${encodeURIComponent(model.id)}`); await refreshModels();
+        await libraryOperation(async () => {
+          await request('DELETE', `/api/models/${encodeURIComponent(model.id)}`); await readModels();
+        });
       }); remove.dataset.protected = String(Boolean(model.in_use || model.rollback_protected));
     }
   }
   $('refreshModels').onclick = () => busy($('refreshModels'), refreshModels);
-  $('uploadModel').onclick = () => busy($('uploadModel'), async () => {
+  $('uploadModel').onclick = () => busy($('uploadModel'), () => libraryOperation(async () => {
     const epoch = sessionEpoch;
-    if (!state.models.training) await refreshModels();
+    if (!state.models.training) await readModels();
+    if (sessionEpoch !== epoch || !state.online) return;
     if (!state.models.training || (state.mode === 'web' && !webBackend?.capabilities.modelsManage)) throw new Error('无法读取模型库，请刷新后重试。');
     await native('pickUpload', { kind: 'model', slot: $('modelSlot').value, training: state.models.training,
       ...(state.mode === 'web' ? { modelPin: modelWritePin() } : {}) });
     if (sessionEpoch !== epoch || !state.online) return;
-    await refreshModels(); toast('模型已导入，点击应用后生效');
-  });
+    await readModels(); toast('模型已导入，点击应用后生效');
+  }));
   $('rollbackModel').onclick = () => busy($('rollbackModel'), () => applyModel(null));
 
   const audioNames = { alarm: '警报', greet: '打招呼', inquire: '好奇', peck: '啄啄', chirp: '啾啾', coo: '咕咕', laugh: '笑声', wheee: '欢呼' };

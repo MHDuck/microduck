@@ -937,6 +937,78 @@ async fn crash_after_swap_is_reverted_when_the_robot_is_unhealthy() {
     assert_eq!(recovered.len(), 1, "should have reverted");
     assert_eq!(fx.live_version().as_deref(), Some("1.0.0"));
     assert_eq!(fx.live_marker().as_deref(), Some("version=1.0.0\n"));
+    assert_eq!(engine.known_bad("daemon"), [semver::Version::new(1, 1, 0)]);
+
+    // A second failed trial must still be able to fall back to 1.0.0 even if the
+    // primary counter was torn. There is no golden configured in this fixture.
+    fx.publish("1.2.0", None);
+    assert!(apply_latest(&mut crashing).await.is_err());
+    assert_eq!(fx.live_version().as_deref(), Some("1.2.0"));
+    let state = fx.config("").state_dir;
+    std::fs::write(state.join("pending.json"), b"{").unwrap();
+    assert!(engine.recover_on_start().await.unwrap().is_empty());
+    assert_eq!(
+        std::fs::read(state.join("pending-corrupt.json")).unwrap(),
+        b"{"
+    );
+    assert!(matches!(
+        engine.recover_on_start().await.unwrap().as_slice(),
+        [ApplyResult::RolledBack { .. }]
+    ));
+    assert_eq!(fx.live_version().as_deref(), Some("1.0.0"));
+    assert!(!fx.pending_file_exists());
+    assert!(!state.join("pending-recovery.json").exists());
+}
+
+#[tokio::test]
+async fn a_read_only_model_lock_excludes_updates_and_startup_recovery() {
+    let fx = Fixture::new();
+    fx.publish("1.0.0", None);
+    let mut engine = fx.engine_healthy();
+    let lock = std::fs::File::open(fx.config("").state_dir.join("update.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(matches!(
+        apply_latest(&mut engine).await,
+        Err(updater::Error::Busy)
+    ));
+    assert!(matches!(
+        fx.engine_healthy().recover_on_start().await,
+        Err(updater::Error::Busy)
+    ));
+    drop(lock);
+    apply_latest(&mut engine).await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_failure_during_explicit_transition_restores_the_original_link() {
+    let fx = Fixture::new();
+    fx.publish("1.0.0", None);
+    fx.publish("1.1.0", None);
+    let mut engine = fx.engine_healthy();
+    apply_exact(&mut engine, "1.0.0").await.unwrap();
+    apply_exact(&mut engine, "1.1.0").await.unwrap();
+
+    let mut config = fx.config("");
+    // A NUL argument makes Command::spawn fail before executing any host systemctl.
+    config.components.get_mut("daemon").unwrap().on_apply = updater::config::ApplyAction::Restart {
+        units: vec!["unlaunchable\0".into()],
+    };
+    let mut engine = Engine::new(
+        config,
+        KeyRing::from_keys(vec![], false),
+        Box::new(FakeRobot::healthy()),
+        Faults::none(),
+    )
+    .unwrap()
+    .without_deferred_restarts();
+    let outcome = engine.rollback("daemon").await.unwrap();
+    assert!(
+        matches!(outcome, ApplyResult::RolledBack { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(fx.live_version().as_deref(), Some("1.1.0"));
+    assert_eq!(engine.known_bad("daemon"), [semver::Version::new(1, 0, 0)]);
+    assert!(!fx.pending_file_exists());
 }
 
 /// **A release the robot is healthy on must not be reverted for want of a confirmation.**
@@ -1641,6 +1713,7 @@ async fn starting_up_records_a_rescue_and_releases_its_guard() {
     assert_eq!(entry.component.0, "daemon", "matched by install_dir");
     assert_eq!(entry.from, Some(semver::Version::new(1, 1, 0)));
     assert_eq!(entry.to, Some(semver::Version::new(1, 0, 0)));
+    assert_eq!(engine.known_bad("daemon"), [semver::Version::new(1, 1, 0)]);
     match entry.outcome {
         updater::proto::Outcome::RolledBack { reason } => assert!(
             reason.contains("robotd.service"),

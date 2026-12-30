@@ -1089,20 +1089,70 @@ mod tests {
         );
     }
 
-    /// The shipped example loads into the editor, and every value it does set explicitly is
-    /// the default — the editor-side echo of robotd's own example-matches-defaults test, and
-    /// the reason a fresh robot's config shows no surprising overrides.
+    /// The factory file pins the Feetech board settings and model paths. Every other
+    /// explicit value must still agree with the editor's missing-file defaults.
     #[test]
-    fn the_shipped_example_sets_nothing_away_from_default() {
+    fn the_shipped_config_has_only_the_expected_factory_overrides() {
         let m = model(SHIPPED);
+        let defaults = model("");
         for row in m.rows() {
-            if let Some(set) = &row.set {
-                assert_eq!(
-                    set, &row.default,
-                    "{} is shipped away from its default",
-                    row.entry.key
-                );
-            }
+            let key = row.entry.key;
+            let expected = match key {
+                "imu.mounting" => "x_up_y_left_z_back".to_owned(),
+                "policy.gain" => "5".to_owned(),
+                "policy.roller_home" => {
+                    let pose = row.set.as_deref().expect("factory roller pose");
+                    let params: Params =
+                        toml::from_str(&format!("[policy]\nroller_home = {pose}")).unwrap();
+                    assert_eq!(
+                        params.policy.roller_home,
+                        Some([
+                            0.0,
+                            -0.0873,
+                            -0.4579,
+                            -0.0049,
+                            0.4530,
+                            0.3491,
+                            0.3491,
+                            0.0,
+                            0.0,
+                            -0.08726646259971647,
+                            0.0,
+                            0.0873,
+                            0.4579,
+                            0.0049,
+                            -0.4530,
+                        ])
+                    );
+                    continue;
+                }
+                "policy.walk" | "policy.roller" | "policy.stand" | "policy.sitstand"
+                | "policy.ground_pick" | "policy.kick_left" | "policy.kick_right"
+                | "policy.roulade" => defaults.resolved_hint(key).expect("release model"),
+                "policy.handstand" | "policy.hop_stable" => format!(
+                    "{}/policies/{}.onnx",
+                    robotd_params::RELEASE_DIR,
+                    key.strip_prefix("policy.").unwrap()
+                ),
+                "policy.ground_pick_period" => "5".to_owned(),
+                "policy.ground_pick_auto_mouth" => "true".to_owned(),
+                "policy.ground_pick_mouth_open_s" => "1.5".to_owned(),
+                "policy.ground_pick_mouth_close_s" => "2.5".to_owned(),
+                "policy.roulade_duration" => "3".to_owned(),
+                "safety.overcurrent_protection" => "false".to_owned(),
+                "safety.fall_angle_deg" => "60".to_owned(),
+                "safety.fall_hold_s" => "0.2".to_owned(),
+                "detect.enabled" => "true".to_owned(),
+                "tof.obstacle_min_zones" => "4".to_owned(),
+                "tof.obstacle_mouth_open_ms" => "2000".to_owned(),
+                _ if row.set.is_none() => continue,
+                // The editor renders an integral float like 18.0 as "18".
+                _ if row.entry.kind == Kind::Float => {
+                    row.default.parse::<f64>().unwrap().to_string()
+                }
+                _ => row.default,
+            };
+            assert_eq!(row.set, Some(expected), "{key}");
         }
     }
 
@@ -1213,8 +1263,13 @@ mod tests {
                 .clone()
         };
         let walk = hint(&m, "policy.walk").expect("resolves");
-        assert!(walk.contains("alpha_walking"), "{walk}");
-        assert_eq!(hint(&m, "policy.legs_lowpass").as_deref(), Some("0.7"));
+        assert!(walk.contains("walk_v2.14"), "{walk}");
+        assert_eq!(
+            hint(&m, "policy.legs_lowpass"),
+            None,
+            "unfiltered by default"
+        );
+        assert_eq!(hint(&m, "policy.ground_pick_period").as_deref(), Some("4"));
         assert_eq!(
             hint(&m, "audio.pet_detect").as_deref(),
             Some("false"),
@@ -1228,9 +1283,14 @@ mod tests {
             "the roller does not"
         );
         assert_eq!(hint(&m, "policy.ground_pick").as_deref(), Some("disabled"));
+        assert_eq!(hint(&m, "policy.ground_pick_period").as_deref(), Some("3"));
         // A set key hints nothing — the value speaks for itself.
         m.edit(entry("policy.legs_lowpass"), "0.6").expect("edits");
         assert_eq!(hint(&m, "policy.legs_lowpass"), None);
+        assert_eq!(
+            m.resolved_hint("policy.legs_lowpass").as_deref(),
+            Some("0.6")
+        );
     }
 
     #[test]
@@ -1240,8 +1300,8 @@ mod tests {
             m.edit(entry("policy.mode"), mode).unwrap();
             let walk = m.resolved_hint("policy.walk").unwrap();
             let roller = m.resolved_hint("policy.roller").unwrap();
-            assert!(walk.ends_with("alpha_walking.onnx"), "{walk}");
-            assert!(roller.ends_with("roller.onnx"), "{roller}");
+            assert!(walk.ends_with("walk_v2.14.onnx"), "{walk}");
+            assert!(roller.ends_with("rollerswalk_v2.8.onnx"), "{roller}");
         }
     }
 
@@ -1369,13 +1429,16 @@ mod tests {
         assert_eq!(
             s,
             vec![
+                "platform",
                 "bus",
+                "imu",
                 "control",
                 "update_gate",
                 "policy",
                 "safety",
                 "detect",
                 "chorale",
+                "tof",
                 "theremin",
                 "audio",
                 "media"

@@ -396,13 +396,13 @@ fn every_unit_in_the_artifact_can_exec_what_it_names() {
             let expected = match exec.strip_prefix("/opt/robot/daemon/current/bin/") {
                 Some(_) => format!("bin/{name}"),
                 None if exec == "/opt/robot/voice/bin/voiced" => {
-                    assert_eq!(path, "systemd/voiced.service");
+                    assert_eq!(path, "systemd/auxiliary/voiced.service");
                     assert!(entries.contains_key("scripts/setup-voiced.py"));
-                    assert!(
-                        String::from_utf8_lossy(&entries["hooks/postinstall"].1).contains(
-                            "scripts/setup-voiced.py --voice-only bin/voiced systemd/voiced.service"
-                        )
-                    );
+                    let hook = String::from_utf8_lossy(&entries["hooks/postinstall"].1);
+                    assert!(hook.contains("voice_unit=systemd/auxiliary/voiced.service"));
+                    assert!(hook.contains(
+                        "scripts/setup-voiced.py --voice-only bin/voiced \"$voice_unit\""
+                    ));
                     "bin/voiced".to_owned()
                 }
                 None => {

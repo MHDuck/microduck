@@ -1,6 +1,11 @@
 # Prepare the ignored Vosk assets for a clean checkout or an offline build with cached archives.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# A PowerShell 7 parent launching WSL can pass a module path without the
+# Windows PowerShell utility module. Load its built-in checksum command explicitly.
+if (-not (Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $vendor = Join-Path $PSScriptRoot 'third_party'
 $assets = Join-Path $PSScriptRoot 'app/src/main/assets'

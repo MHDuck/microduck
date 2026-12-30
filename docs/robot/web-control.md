@@ -176,12 +176,16 @@ readlink -f /opt/robot/daemon/current
 | `unknown field ignore_protection` | mediad 与 robotd 版本不匹配，需要一起更新 |
 | `overcurrent protection latched` | 普通控制或恢复完成后触发了软件过流；结合电流和实际负载排查 |
 | `servo 15 did not answer ping` | 本机嘴部实际为 ID 34；检查是否仍在运行错误使用 ID 15 的旧 robotd |
-| `no robot on the motor bus after ... attempts` | 初始化未通过；查看同一时间的 `cannot open the bus` 具体原因，不能据此认定全部舵机掉线 |
+| 旧版 `no robot on the motor bus after ... attempts` | 主板尚未完成第一次有效回读。可能出在串口、初始化或整组读取阶段。请保存 APP 故障卡片及主板版本 |
 
 只显示旧的 enable / init 文案时，先 Ctrl+F5；仍旧则检查是否部署了新 mediad。
 网页 HTML 编译进 mediad，单独修改板上的 HTML 文件不会更新服务提供的页面。
 
 ### servo-web 正常，但 robotd 找不到舵机
+
+主板 0.10.12 可直接在 APP 或 8080 网页的“硬件状态 / 故障”查看原因。能定位时会显示具体舵机 ID、关节名称和异常详情。读取失败会自动重试，持续异常时可把完整卡片截图发给售后。普通用户无需登录主板或启动调试台。
+
+飞特总线发出一次同步读请求后，主板按应答中的 ID 归位，允许回包顺序改变。收到全部 15 颗且校验、长度和位置都有效时才采用这一组数据。逐颗复查的读数只用于诊断。若应答级别为 0，启动时会在确认卸力后恢复应答并核对写保护。持续异常时请勿强扳关节或自行校零。
 
 2026-10-31 在 `192.168.3.127` 实测：servo-web 的 `/api/info` 返回 `fake=false`，在线列表为 `10–14`、`20–24`、`30–34`；WebSocket 状态流也读到了这 15 颗舵机的位置、电压和温度，嘴部 ID 34 正常应答。故障版本的 robotd 却把嘴部 ID 写成 15，初始化逐颗 ping 时停在这里，尚未进入 StandUp。**15 是舵机数量，不是嘴部总线地址。** 修复应修改 `duck-control/src/model.rs` 的 ID 映射并重新编译 robotd，无需修改实物舵机 ID、接线或起身保护。
 

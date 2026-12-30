@@ -7,6 +7,25 @@ use duck_control::model::{
 };
 use duck_ipc_proto::{DiagnosticSeverity as Severity, HardwareDiagnostic};
 
+// Same joint order as JOINT_IDS and the APP's servo adjustment view.
+const JOINT_LABELS: [&str; NUM_JOINTS] = [
+    "左髋转向",
+    "左髋侧摆",
+    "左髋俯仰",
+    "左膝",
+    "左踝",
+    "颈部俯仰",
+    "头部俯仰",
+    "头部左右",
+    "头部侧倾",
+    "嘴巴",
+    "右髋转向",
+    "右髋侧摆",
+    "右髋俯仰",
+    "右膝",
+    "右踝",
+];
+
 const RATE_WINDOW: Duration = Duration::from_secs(3);
 const STARTUP_GRACE: Duration = Duration::from_secs(5);
 const DATA_TIMEOUT: Duration = Duration::from_millis(500);
@@ -25,9 +44,105 @@ fn finding(code: &str, severity: Severity, device: &str, message: String) -> Har
     }
 }
 
+// Keep the wire response bounded even when the driver includes a long trace of
+// failed transactions. Keep the ID and stage outside this UTF-8-safe limit.
+fn bounded(detail: &str) -> String {
+    const LIMIT: usize = 192;
+    let mut chars = detail.chars();
+    let mut text: String = chars
+        .by_ref()
+        .take(LIMIT)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+// The HD1910 driver reports decoded feedback in Chinese. Translate its older
+// serial/register errors here, leaving the original text in the daemon log.
+fn bus_detail(detail: &str) -> String {
+    let detail = detail
+        .strip_prefix("bus transaction failed: ")
+        .unwrap_or(detail);
+    if detail == "did not answer ping" {
+        return "未收到舵机应答".into();
+    }
+    let lower = detail.to_ascii_lowercase();
+    let cause = if lower.contains("timeout") || lower.contains("timed out") {
+        "应答超时"
+    } else if lower.contains("checksum") {
+        "回包校验失败"
+    } else {
+        "通信失败"
+    };
+    for (prefix, op) in [("read reg ", "读取"), ("write reg ", "写入")] {
+        if let Some(reg) = detail
+            .strip_prefix(prefix)
+            .and_then(|suffix| suffix.split([':', ' ']).next())
+            .and_then(|addr| addr.parse::<u8>().ok())
+        {
+            let purpose = match reg {
+                8 => "（应答级别）",
+                33 => "（运行模式）",
+                40 => "（扭矩开关）",
+                55 => "（写保护）",
+                _ => "",
+            };
+            return format!("{op}寄存器 {reg}{purpose}时{cause}");
+        }
+    }
+    if detail.starts_with("ping:") {
+        return format!("检测舵机时{cause}");
+    }
+    if detail.starts_with("单独读取失败：") {
+        return format!("单独读取时{cause}");
+    }
+    if detail
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        return bounded(detail);
+    }
+    cause.into()
+}
+
+fn startup_detail(error: &IoError) -> String {
+    match error {
+        IoError::Port { path, source } => {
+            let message = source.to_string().to_ascii_lowercase();
+            let reason = if message.contains("permission denied") {
+                "没有访问权限"
+            } else if message.contains("busy") || message.contains("temporarily unavailable") {
+                "已被占用，请关闭其他舵机调试工具"
+            } else if message.contains("not found") || message.contains("no such file") {
+                "未找到串口设备"
+            } else {
+                "无法访问串口设备"
+            };
+            format!("{} {reason}", bounded(path))
+        }
+        IoError::ShortRead { expected, got, .. } => {
+            format!("回包不完整，预期 {expected}，实际 {got}")
+        }
+        IoError::Servo { detail, .. } | IoError::Bus(detail) => bus_detail(detail),
+        IoError::Simulated => "模拟总线故障".into(),
+        IoError::ImuInitializing(_) => "传感器正在初始化".into(),
+    }
+}
+
+fn servo_label(id: u8) -> String {
+    match JOINT_IDS.iter().position(|&known| known == id) {
+        Some(joint) => format!("舵机 ID{id}（{}）", JOINT_LABELS[joint]),
+        None => format!("舵机 ID{id}"),
+    }
+}
+
 fn servo_findings(failures: &[ServoReadFailure]) -> Vec<HardwareDiagnostic> {
     failures
         .iter()
+        .take(NUM_JOINTS)
         .map(|failure| HardwareDiagnostic {
             servo_id: Some(failure.id),
             ..finding(
@@ -35,8 +150,9 @@ fn servo_findings(failures: &[ServoReadFailure]) -> Vec<HardwareDiagnostic> {
                 Severity::Error,
                 "servo",
                 format!(
-                    "舵机 ID{} 无有效回读（可能断开或通信故障）：{}",
-                    failure.id, failure.detail
+                    "{}异常：{}",
+                    servo_label(failure.id),
+                    bus_detail(&failure.detail)
                 ),
             )
         })
@@ -72,21 +188,72 @@ impl Snapshot {
         }
     }
 
-    pub fn startup_failure(error: &IoError) -> Self {
-        let failures = match error {
-            IoError::Servo { id, detail } => vec![ServoReadFailure {
-                id: *id,
-                detail: detail.clone(),
-            }],
-            _ => Vec::new(),
+    pub fn startup_failure(error: &IoError, attempt: u32) -> Self {
+        let stage = match error {
+            IoError::Port { .. } => "舵机串口打开失败",
+            _ => "舵机总线初始化失败",
         };
-        let mut snapshot = Self::waiting(true, &failures);
-        snapshot
-            .findings
-            .last_mut()
-            .expect("waiting finding")
-            .message = format!("舵机总线启动失败：{error}；IMU 诊断等待控制循环启动");
-        snapshot
+        Self::bus_failure(stage, error, Vec::new(), attempt)
+    }
+
+    pub fn first_read_failure(
+        error: &IoError,
+        probes: Vec<ServoReadFailure>,
+        attempt: u32,
+    ) -> Self {
+        Self::bus_failure("舵机首帧读取失败", error, probes, attempt)
+    }
+
+    fn bus_failure(
+        stage: &str,
+        error: &IoError,
+        mut failures: Vec<ServoReadFailure>,
+        attempt: u32,
+    ) -> Self {
+        // A decoded packet can identify the affected joint even when each
+        // individual probe answered. Prefer the current error for that ID.
+        if let IoError::Servo { id, detail } = error {
+            failures.retain(|failure| failure.id != *id);
+            failures.insert(
+                0,
+                ServoReadFailure {
+                    id: *id,
+                    detail: detail.clone(),
+                },
+            );
+        }
+        let mut findings = servo_findings(&failures);
+        if findings.is_empty() {
+            findings.push(finding(
+                "servo_bus_unavailable",
+                Severity::Error,
+                "servo_bus",
+                startup_detail(error),
+            ));
+        } else if !matches!(error, IoError::Servo { .. }) {
+            let primary = &mut findings[0];
+            primary.message = format!("{}。{}", startup_detail(error), primary.message);
+        }
+        for item in &mut findings {
+            let hint = if matches!(error, IoError::Port { .. }) {
+                "如持续失败，请截图联系售后"
+            } else if item.message.contains("超出单圈范围") {
+                "请勿强扳舵机，若持续异常请截图联系售后"
+            } else {
+                "若持续失败，请关机后检查舵机供电和接线，或截图联系售后"
+            };
+            item.message = format!(
+                "{stage}，{}。已失败 {attempt} 次，正在自动重试。{hint}",
+                item.message
+            );
+        }
+        Self::initializing(findings)
+    }
+
+    // Older clients show both reason and the diagnostics list. Keep the text
+    // identical so the primary failure can be shown only once.
+    pub fn bus_failure_reason(&self) -> Option<&str> {
+        self.findings.first().map(|item| item.message.as_str())
     }
 
     pub fn waiting(bus_failed: bool, failures: &[ServoReadFailure]) -> Self {
@@ -104,12 +271,16 @@ impl Snapshot {
             },
             "servo_bus",
             if bus_failed {
-                "舵机总线尚无有效回读，IMU 诊断等待控制循环启动"
+                "舵机总线尚无有效回读"
             } else {
                 "硬件诊断初始化中"
             }
             .into(),
         ));
+        Self::initializing(findings)
+    }
+
+    fn initializing(findings: Vec<HardwareDiagnostic>) -> Self {
         Self {
             captured_at: Instant::now(),
             findings,
@@ -313,7 +484,7 @@ impl Tracker {
                             format!(
                                 "舵机 ID{}（{}）实测角度 {:.1}° 超出机械模型行程 [{:.1}°, {:.1}°]",
                                 JOINT_IDS[joint],
-                                JOINT_NAMES[joint],
+                                JOINT_LABELS[joint],
                                 positions[joint].to_degrees(),
                                 lo.to_degrees(),
                                 hi.to_degrees()
@@ -365,10 +536,13 @@ mod tests {
         let expired = live.as_of(start + RATE_WINDOW + SNAPSHOT_TIMEOUT);
         assert!(has(&expired, "hardware_stale"));
         assert_eq!(expired.consumed_hz, None);
-        let fault = Snapshot::startup_failure(&IoError::Servo {
-            id: 20,
-            detail: "did not answer ping".into(),
-        });
+        let fault = Snapshot::startup_failure(
+            &IoError::Servo {
+                id: 20,
+                detail: "did not answer ping".into(),
+            },
+            1,
+        );
         let expired = fault.as_of(fault.captured_at + SNAPSHOT_TIMEOUT);
         assert!(has(&expired, "hardware_stale"));
         assert!(!has(&expired, "servo_unavailable"));
@@ -376,10 +550,13 @@ mod tests {
 
     #[test]
     fn startup_servo_failure_retains_device_id_without_parsing_error_strings() {
-        let failure = Snapshot::startup_failure(&IoError::Servo {
-            id: 20,
-            detail: "did not answer ping".into(),
-        });
+        let failure = Snapshot::startup_failure(
+            &IoError::Servo {
+                id: 20,
+                detail: "did not answer ping".into(),
+            },
+            1,
+        );
         assert!(
             failure
                 .findings
@@ -387,12 +564,11 @@ mod tests {
                 .any(|item| item.servo_id == Some(20) && item.code == "servo_unavailable")
         );
         assert!(
-            failure
-                .findings
-                .iter()
-                .any(|item| item.message.contains("servo 20: did not answer ping"))
+            failure.findings.iter().any(
+                |item| item.message.contains("ID20") && item.message.contains("未收到舵机应答")
+            )
         );
-        let unspecified = Snapshot::startup_failure(&IoError::Bus("read reg 20 failed".into()));
+        let unspecified = Snapshot::startup_failure(&IoError::Bus("read reg 20 failed".into()), 2);
         assert!(
             unspecified
                 .findings
@@ -403,8 +579,69 @@ mod tests {
             unspecified
                 .findings
                 .iter()
-                .any(|item| item.message.contains("read reg 20 failed"))
+                .any(|item| item.message.contains("读取寄存器 20"))
         );
+    }
+
+    #[test]
+    fn first_read_preserves_current_position_error_and_other_probe_ids_once() {
+        let failure = Snapshot::first_read_failure(
+            &IoError::Servo {
+                id: 22,
+                detail: "位置 -1（原始值 32769）超出单圈范围 0–4095".into(),
+            },
+            vec![
+                ServoReadFailure {
+                    id: 34,
+                    detail: "timed out".into(),
+                },
+                ServoReadFailure {
+                    id: 22,
+                    detail: "old fault".into(),
+                },
+            ],
+            478,
+        );
+        assert_eq!(failure.findings.len(), 2);
+        let first = &failure.findings[0];
+        assert_eq!(first.servo_id, Some(22));
+        assert_eq!(first.code, "servo_unavailable");
+        for text in [
+            "首帧",
+            "ID22（左髋俯仰）",
+            "-1",
+            "32769",
+            "0–4095",
+            "478",
+            "自动重试",
+            "售后",
+        ] {
+            assert!(first.message.contains(text), "{}", first.message);
+        }
+        assert!(!first.message.contains("断开"));
+        assert!(!first.message.contains("IMU"));
+        assert_eq!(failure.bus_failure_reason(), Some(first.message.as_str()));
+        let second = &failure.findings[1];
+        assert_eq!(second.servo_id, Some(34));
+        assert!(second.message.contains("ID34（嘴巴）"));
+        assert!(second.message.contains("超时"));
+    }
+
+    #[test]
+    fn first_read_bounds_long_utf8_and_does_not_invent_a_servo_id() {
+        let failure = Snapshot::first_read_failure(
+            &IoError::Bus(format!("同步回读失败\n{}", "故障".repeat(4096))),
+            Vec::new(),
+            7,
+        );
+        assert_eq!(failure.findings.len(), 1);
+        let item = &failure.findings[0];
+        assert_eq!(item.code, "servo_bus_unavailable");
+        assert_eq!(item.servo_id, None);
+        assert!(item.message.chars().count() < 280);
+        assert!(!item.message.contains('\n'));
+        assert!(item.message.contains("自动重试"));
+        assert!(item.message.contains("供电"));
     }
 
     #[test]

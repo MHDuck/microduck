@@ -41,14 +41,14 @@ DIAGNOSTICS = (
     ("ToF", ("i2cdetect -y 4 0x29 0x29",)),
 )
 DEFAULT_MODEL_SLOTS = {
-    "walk": "alpha_walking.onnx",
-    "roller": "roller.onnx",
-    "stand": "alpha_stand.onnx",
-    "sitstand": "alpha_sitstand.onnx",
-    "ground_pick": "alpha_ground_pick.onnx",
-    "kick_left": "ball_kick_left.onnx",
-    "kick_right": "ball_kick_right.onnx",
-    "roulade": "roulade.onnx",
+    "walk": "walk_v2.14.onnx",
+    "roller": "rollerswalk_v2.8.onnx",
+    "stand": "standup_v4.4.onnx",
+    "sitstand": "sitstand_v3.1.onnx",
+    "ground_pick": "ground_pick_v3.2.onnx",
+    "kick_left": "kick_left_v2.9.onnx",
+    "kick_right": "kick_right_v2.9.onnx",
+    "roulade": "roulade_v3.22.onnx",
 }
 MODEL_SNAPSHOT = """
 import json
@@ -101,11 +101,8 @@ def summarize_model_slots(snapshot):
     settled = mode in ("walk", "roller") and not switching and not live_error and models.get("accepted") is True
     unavailable = models.get("unavailable") if settled else None
 
-    defaults = DEFAULT_MODEL_SLOTS if configured_mode != "roller" else {
-        **DEFAULT_MODEL_SLOTS, "stand": None, "ground_pick": "roller_crouch.onnx",
-    }
     slots = {}
-    for slot, fallback in defaults.items():
+    for slot, fallback in DEFAULT_MODEL_SLOTS.items():
         value = policy.get(slot, fallback)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"[policy].{slot} 必须是模型路径或 none")

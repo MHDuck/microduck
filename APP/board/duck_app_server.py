@@ -47,9 +47,9 @@ MODEL_LIMIT = 32 * 1024 * 1024
 AUDIO_LIMIT = 16 * 1024 * 1024
 BODY_LIMIT = (MODEL_LIMIT * 4 // 3) + 65536
 MOUTH_FRAME_SECONDS = .08
-DEFAULT_MODELS = dict(zip(SLOTS, ("alpha_walking.onnx", "alpha_stand.onnx", "alpha_sitstand.onnx",
-                                 "alpha_ground_pick.onnx", "ball_kick_left.onnx", "ball_kick_right.onnx", "roulade.onnx")))
-DEFAULT_MODELS["roller"] = "roller.onnx"
+DEFAULT_MODELS = dict(zip(SLOTS, ("walk_v2.14.onnx", "standup_v4.4.onnx", "sitstand_v3.1.onnx",
+                                 "ground_pick_v3.2.onnx", "kick_left_v2.9.onnx", "kick_right_v2.9.onnx", "roulade_v3.22.onnx")))
+DEFAULT_MODELS["roller"] = "rollerswalk_v2.8.onnx"
 
 
 class ApiError(Exception):
@@ -104,17 +104,34 @@ def atomic_write(path, data, new_mode=0o600):
 
 
 @contextmanager
-def model_lock(path):
+def model_lock(path, *, readonly=False):
     # The board runs Linux; Windows runs only the in-process simulated companion tests.
     if not sys.platform.startswith("linux"):
         yield
         return
     import fcntl
-    with path.open("a+b") as handle:
+    require(not path.is_symlink(), "锁文件不能是符号链接", 503)
+    with path.open("rb" if readonly else "a+b") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ApiError("另一项模型或配置操作正在进行", 409) from error
+        yield
+
+
+@contextmanager
+def config_lock(config):
+    # Same order as both installers. configd's systemd sandbox deliberately
+    # cannot write updater state. Linux flock works on a read-only descriptor.
+    settings = config.with_name("updater.toml")
+    update = nullcontext()
+    if sys.platform.startswith("linux") and settings.exists():
+        state_dir = Path(tomllib.loads(settings.read_text(encoding="utf-8"))["state_dir"])
+        require(state_dir.is_absolute(), "更新服务状态目录必须是绝对路径", 503)
+        lock = state_dir / "update.lock"
+        if lock.exists():
+            update = model_lock(lock, readonly=True)
+    with update, model_lock(config.parent / ".duck-model.lock"):
         yield
 
 
@@ -158,9 +175,11 @@ def edit_toml(data, section, values):
         for line in lines[start + 1:end]:
             match = re.match(r"\s*([A-Za-z_][A-Za-z_0-9]*)\s*=", line)
             key = match.group(1) if match else None
-            content.append(replacements.pop(key) if key in replacements else line)
+            replacement = replacements.pop(key) if key in replacements else line
+            if replacement:
+                content.append(replacement)
         if content and not content[-1].endswith("\n"):
-            content[-1] += "\n"
+            content[-1] += newline
         lines[start + 1:end] = content + list(replacements.values())
         text = "".join(lines)
     result = text.encode()
@@ -362,6 +381,30 @@ class Backend:
             raise ApiError("robot.state 暂不可用", 503) from error
         raise ApiError("未收到 robot.state", 503)
 
+    def robot_stopped(self):
+        try:
+            result = subprocess.run(["systemctl", "show", "robotd.service",
+                                     "--property=LoadState,ActiveState,SubState,MainPID,Job"],
+                                    capture_output=True, text=True, timeout=3, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        return (fields.get("LoadState") == "loaded" and fields.get("ActiveState") == "inactive"
+                and fields.get("SubState") == "dead" and fields.get("MainPID") == "0"
+                and fields.get("Job", "") in ("", "0"))
+
+    def power_idle(self):
+        try:
+            def read(*args):
+                return subprocess.run(args, text=True, capture_output=True, check=True, timeout=2).stdout.strip()
+            login = ("busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
+                     "org.freedesktop.login1.Manager")
+            return (read("systemctl", "is-system-running") == "running"
+                    and read(*login, "PreparingForShutdown") == "b false"
+                    and read(*login, "ScheduledShutdown") == '(st) "" 0')
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def unit(self, verb, unit):
         require(verb in ("stop", "start", "restart") and unit in ("robotd", "mediad"), "服务操作无效")
         try:
@@ -372,6 +415,12 @@ class Backend:
 
 class SimBackend(Backend):
     simulated = True
+
+    def robot_stopped(self):
+        return False
+
+    def power_idle(self):
+        return True
 
     def __init__(self):
         self.calls = []
@@ -388,7 +437,8 @@ class SimBackend(Backend):
         if method == "system.pairingPin":
             return {"pin": "000000", "is_default": True}
         if method == "system.info":
-            return {"name": "DUCK 演示", "serial": "simulated-duck", "uptime_seconds": int(time.monotonic())}
+            return {"name": "DUCK 演示", "serial": "simulated-duck", "uptime_seconds": int(time.monotonic()),
+                    "reboot_pending": False}
         if method == "net.status":
             return {"state": "connected", "ssid": "演示 Wi-Fi", "signal": 86, "ip4": "127.0.0.1", "ip6": None, "mac": None, "iface": "sim"}
         if method == "robot.health":
@@ -447,6 +497,7 @@ class Application:
         self.manual_at, self.manual_velocity, self.last_velocity = 0., [0., 0., 0.], [0., 0., 0.]
         self.stop_latched = False
         self.power_pending = None
+        self.power_check_after = None
         self.maintenance = (self.directory / "transaction.json").exists()
         self.health, self.state, self.info, self.network = {}, {}, {}, {}
         self.mode = {}
@@ -460,8 +511,110 @@ class Application:
         self.player_stderr = None
         self.audio_resume_at = 0.
         self.play_started, self.play_envelope = 0., []
+        self.index_notice = None
         self.index = self._load_index()
         self._recover_model_deletions()
+
+    def _model_libraries(self):
+        yield self.directory
+        if self.directory in (WEB_MODELS, COMPANION_DATA):
+            yield COMPANION_DATA if self.directory == WEB_MODELS else WEB_MODELS
+
+    def _bindings_match(self, policy):
+        # No movement, service restart or torque request during reconciliation.
+        health = self.backend.rpc("robot.health")
+        if (health.get("healthy") is not True or health.get("torque_off") is not True
+                or health.get("degraded") is True):
+            return False
+        mode = self.backend.rpc("robot.mode")
+        if mode.get("switching") or mode.get("mode") not in ("walk", "roller", "rollers"):
+            return False
+        report = self.backend.rpc("robot.subscribe", {"hz": 1})
+        if self.backend.simulated:
+            return True
+        if report.get("unavailable") or policy.get("enabled", True) is False:
+            return False
+        active = ("roller",) if mode["mode"] != "walk" else SLOTS
+        for slot in active:
+            path = policy.get(slot)
+            expected = DEFAULT_MODELS[slot] if path is None else (
+                None if str(path).lower() == "none" else Path(path).name)
+            if report.get("walk" if slot == "roller" else slot) != expected:
+                return False
+            if path and expected and Path(path).is_absolute() and not Path(path).is_file():
+                return False
+        return True
+
+    def _archive_interruption(self, journal):
+        # Keep one diagnostic copy, including corrupt bytes. Never replay a
+        # historical TOML over config installed by a newer factory/OTA update.
+        before = self.directory / "model-before-apply.toml"
+        if before.is_file() and not before.is_symlink():
+            atomic_write(self.directory / "model-interrupted.toml", before.read_bytes())
+        journal.replace(self.directory / "transaction.interrupted.json")
+        sync_directory(self.directory)
+
+    def _reconcile_model(self, *, writable=False):
+        """Caller holds .duck-model.lock. A journal records progress, not ownership."""
+        journal = self.directory / "transaction.json"
+        if not journal.exists():
+            return True
+        try:
+            current = self.config_bytes()
+            policy = tomllib.loads(current.decode()).get("policy", {})
+            try:
+                record = json.loads(journal.read_bytes())
+            except (ValueError, RecursionError):
+                record = None
+            if not isinstance(record, dict):
+                record = {}
+            digest = hashlib.sha256(current).hexdigest()
+            # A power cut can occur between chattr -i and +i. Restore protection
+            # only for this transaction's old/new config, never a later upgrade.
+            if record.get("immutable") is True and self.config.is_file() and not immutable(self.config):
+                owned = digest in (record.get("before_sha256"), record.get("after_sha256"))
+                before = self.directory / "model-before-apply.toml"
+                slot = record.get("slot")
+                if not owned and slot in MODEL_SLOTS and before.is_file() and not before.is_symlink():
+                    old = before.read_bytes()
+                    owned = current in (old, edit_toml(old, "policy", {slot: policy.get(slot)}))
+                if owned:
+                    if not writable:
+                        return False
+                    subprocess.run(["chattr", "+i", "--", str(self.config)], check=True,
+                                   capture_output=True, timeout=5)
+            if not self._bindings_match(policy) or self.config_bytes() != current:
+                return False
+            # Finish a commit interrupted after loading but before recording rollback.
+            if digest == record.get("after_sha256") and self._valid_rollback(record.get("rollback")):
+                rollback = record["rollback"]
+                if policy.get(rollback["slot"]) == rollback["applied"]:
+                    json_write(self.directory / "model-rollback.json", rollback)
+            self._archive_interruption(journal)
+            self.maintenance = False
+            return True
+        except (OSError, subprocess.SubprocessError) as error:
+            if writable:
+                raise ApiError("无法保存模型恢复记录或还原写保护，请检查主板存储后重试", 503) from error
+            return False
+        except (ApiError, ValueError, TypeError) as error:
+            print(f"Model recovery deferred: {error}", file=sys.stderr)
+            return False
+
+    def _retry_model_recovery(self):
+        # The standalone companion is long-lived. Retry after startup instead
+        # of caching a failed first probe for the process lifetime.
+        if not self.maintenance or not self.file_lock.acquire(blocking=False):
+            return
+        try:
+            with config_lock(self.config):
+                if self._reconcile_model(writable=True):
+                    with self.lock:
+                        self.maintenance = False
+        except (ApiError, OSError):
+            pass  # A live operation owns the lock, retry on the next health tick.
+        finally:
+            self.file_lock.release()
 
     def _model_paths(self, item):
         root = self.directory / "models"
@@ -487,7 +640,9 @@ class Application:
         by_id = {item["id"]: item for item in self.index["models"]}
         def recover(retired, original):
             require(not retired.is_symlink(), "模型临时文件不能是符号链接", 503)
-            if original:
+            if self.index_notice and not original:
+                retired.rename(retired.with_name(retired.name + ".recovered-" + secrets.token_hex(4)))
+            elif original:
                 retired.replace(original)
             else:
                 retired.unlink()
@@ -516,13 +671,14 @@ class Application:
             else:
                 continue
             recover(retired, original)
-            if not original and retired.parent != root:
+            if not self.index_notice and not original and retired.parent != root:
                 retired.parent.rmdir()
 
     @staticmethod
     def _check_model_paths(paths):
         for path in paths:
             require(not path.parent.is_symlink() and not path.is_symlink(), "模型文件不能是符号链接", 503)
+            require(not path.exists() or path.is_file(), "模型路径不是普通文件", 503)
 
     @staticmethod
     def _write_named_model(path, data):
@@ -533,19 +689,55 @@ class Application:
         sync_directory(path.parent.parent)
         atomic_write(path, data)
 
+    @staticmethod
+    def _read_index(path):
+        value = json.loads(path.read_bytes())
+        if (not isinstance(value, dict) or not isinstance(value.get("models"), list)
+                or not isinstance(value.get("audio"), list)):
+            raise ValueError("invalid library index")
+        seen = set()
+        for item in value["models"]:
+            if (not isinstance(item, dict) or not re.fullmatch(r"[0-9a-f]{24}", str(item.get("id")))
+                    or not isinstance(item.get("id"), str) or item["id"] in seen
+                    or item.get("slot") not in MODEL_SLOTS or not isinstance(item.get("name"), str)
+                    or not isinstance(item.get("bytes"), int) or not 0 < item["bytes"] <= MODEL_LIMIT
+                    or not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                    or not isinstance(item.get("contract"), dict)
+                    or not isinstance(item["contract"].get("training"), str)):
+                raise ValueError("invalid model entry")
+            seen.add(item["id"])
+        return value
+
     def _load_index(self):
         path = self.directory / "index.json"
-        if not path.exists():
+        mirror = self.directory / "index.mirror.json"
+        if not path.exists() and not mirror.exists():
             return {"models": [], "audio": []}
         try:
-            result = json.loads(path.read_bytes())
-            require(isinstance(result.get("models"), list) and isinstance(result.get("audio"), list), "文件索引损坏", 503)
-            return result
-        except (ValueError, KeyError, TypeError) as error:
-            raise ApiError("文件索引损坏，保留现有文件并请恢复备份", 503) from error
+            return self._read_index(path)
+        except (ValueError, RecursionError, FileNotFoundError):
+            pass
+        # No inferred training credentials. When both copies are lost, keep
+        # every original file and require a matching, validated re-import.
+        try:
+            result = self._read_index(mirror)
+            self.index_notice = "模型索引已从副本恢复"
+        except (ValueError, RecursionError, FileNotFoundError):
+            result = {"models": [], "audio": []}
+            self.index_notice = "索引损坏，原文件已保留。请重新导入所需模型"
+        if path.is_file() and not path.is_symlink():
+            atomic_write(self.directory / "index.damaged.json", path.read_bytes())
+        json_write(path, result)
+        return result
 
-    def _save_index(self):
-        json_write(self.directory / "index.json", self.index)
+    def _store_index(self, value):
+        json_write(self.directory / "index.json", value)
+        # The primary rename is the commit point. A failed mirror write must
+        # never roll back files already referenced by the committed index.
+        try:
+            json_write(self.directory / "index.mirror.json", value)
+        except OSError as error:
+            print(f"Cannot update library index mirror: {error}", file=sys.stderr)
 
     def config_bytes(self):
         return self.config.read_bytes() if self.config.exists() else b""
@@ -577,28 +769,32 @@ class Application:
         # A rollback target is also in use: deleting it would destroy the recovery path.
         rollback = self._rollback(self.directory)
         protected_paths = set()
-        libraries = [self.directory]
-        if self.directory in (WEB_MODELS, COMPANION_DATA):
-            libraries.append(COMPANION_DATA if self.directory == WEB_MODELS else WEB_MODELS)
-        for library in libraries:
+        for library in self._model_libraries():
             record = rollback if library == self.directory else self._rollback(library)
             if record and not (record.get("rolled_back") and (library == WEB_MODELS or (library == self.directory and self.models_only))):
                 protected_paths.add(record["previous"])
-            elif not record and (library / "model-rollback.toml").is_file():
-                previous = tomllib.loads((library / "model-rollback.toml").read_text(encoding="utf-8"))
-                protected_paths.update(str(value) for value in previous.get("policy", {}).values())
+            # Preserve possible rollback bindings even for interrupted or
+            # unreadable metadata. Never take paths from a corrupt journal.
+            if not record:
+                protected_paths.update(self._saved_models(library / "model-rollback.toml").values())
+            if (library / "transaction.json").exists() or (not record and (library / "model-rollback.json").exists()):
+                protected_paths.update(self._saved_models(library / "model-before-apply.toml").values())
         items = []
         for item in self.index["models"]:
             aliases = paths[item["id"]]
             configured = config.get(item["slot"])
             items.append(dict(item, in_use=item["id"] in bound,
-                              needs_named_path=valid_model_name(item["name"]) and configured in aliases and
+                              needs_named_path=item.get("layout") != "variant" and valid_model_name(item["name"]) and configured in aliases and
                                   configured != str(self.directory / "models" / item["slot"] / item["name"]),
                               rollback_protected=bool(protected_paths.intersection(aliases))))
         digest, detail = self.training()
         listing = {"items": items, "slots": slots, "training": digest, "training_details": detail,
                    "models_manage": True, "rollback_available": bool(rollback and config.get(rollback["slot"]) == rollback["applied"]
                        and not (self.models_only and rollback.get("rolled_back")))}
+        if self.index_notice:
+            listing["index_notice"] = self.index_notice
+        if self.maintenance:
+            listing["recovery"] = "上次模型切换中断，已保留原配置记录。请停稳卸力后刷新，或重新应用正确模型"
         if with_loaded:
             listing.update(self._runtime_models())
         self._resolve_legacy_names(slots.values(), listing.get("loaded") or {})
@@ -645,20 +841,39 @@ class Application:
                 if isinstance(path, str):
                     loaded[slot] = originals.get(Path(path).name, path)
 
+    @staticmethod
+    def _saved_models(path):
+        try:
+            if path.is_file() and not path.is_symlink():
+                policy = tomllib.loads(path.read_text(encoding="utf-8")).get("policy")
+                if isinstance(policy, dict):
+                    return {k: v for k, v in policy.items() if k in MODEL_SLOTS and isinstance(v, str)}
+        except (ValueError, RecursionError):
+            pass
+        return {}
+
+    @staticmethod
+    def _valid_rollback(value):
+        return (isinstance(value, dict) and value.get("slot") in MODEL_SLOTS
+                and all(key in value and (value[key] is None or isinstance(value[key], str))
+                        for key in ("previous", "applied")))
+
     def _rollback(self, library):
         record = library / "model-rollback.json"
         if record.is_file():
-            value = json.loads(record.read_bytes())
-            require(isinstance(value, dict) and value.get("slot") in MODEL_SLOTS
-                    and all(key in value and (value[key] is None or isinstance(value[key], str))
-                            for key in ("previous", "applied")), "模型回退记录损坏", 503)
-            return value
+            try:
+                value = json.loads(record.read_bytes())
+            except (ValueError, RecursionError):
+                return None
+            return value if self._valid_rollback(value) else None
         # Older companions kept an entire TOML. Recover only a single model binding, and
         # only when the current value is a verified item from this same companion library.
         old = library / "model-rollback.toml"
         if library == self.directory and old.is_file():
             current = self.config_data().get("policy", {})
-            previous = tomllib.loads(old.read_text(encoding="utf-8")).get("policy", {})
+            previous = self._saved_models(old)
+            if not previous:
+                return None
             changes = [key for key in MODEL_SLOTS if previous.get(key) != current.get(key)]
             if len(changes) == 1:
                 slot = changes[0]
@@ -681,7 +896,7 @@ class Application:
     def control_status(self):
         return {"manual_active": time.monotonic() - self.manual_at < .5,
                 "stop_latched": self.stop_latched, "velocity": self.last_velocity, "maintenance": self.maintenance,
-                "power_pending": self.power_pending}
+                "power_pending": self.power_pending, "power_check_available": self.power_check_after is not None}
 
     def audio_status(self):
         return {"items": list(self.index["audio"]), "tags": list(TAGS), "playing": self.playing,
@@ -770,7 +985,7 @@ class Application:
     def control(self, body, session=None):
         kind = body.get("kind")
         with self.lock:
-            require(not self.power_pending, "设备正在重启或关机", 409)
+            require(not self.power_pending or kind in ("relax", "stop"), "设备正在重启或关机", 409)
             require(not self.maintenance, "模型正在维护，请等待完成", 409)
             if "seq" in body:
                 seq = body["seq"]
@@ -920,6 +1135,8 @@ class Application:
                         if mode_generation == self.mode_generation:
                             self.health, self.health_at = health, time.monotonic()
                             self.mode = mode
+                    if self.maintenance and health.get("healthy") and health.get("torque_off"):
+                        self._retry_model_recovery()
                     next_health = now + 1
                 if now >= next_info:
                     info = self.backend.rpc("system.info", service="configd")
@@ -970,11 +1187,30 @@ class Application:
         with self.file_lock:
             for prior in self.index["models"]:
                 if all(prior.get(key) == item[key] for key in ("name", "slot", "sha256", "contract")):
-                    path = self._model_source(prior)
-                    require(hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"], "已存模型文件校验失败", 409)
+                    paths = self._model_paths(prior)
+                    self._check_model_paths(paths)
+                    present = [path for path in paths if path.is_file()]
+                    for path in present:
+                        require(hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"], "已存模型文件校验失败", 409)
+                    # Repair the original binding, including an older id.onnx alias.
+                    bound = set(self.config_data().get("policy", {}).get(key) for key in MODEL_SLOTS)
+                    for library in self._model_libraries():
+                        record = self._rollback(library)
+                        if record:
+                            bound.add(record["previous"])
+                    missing = [path for path in paths if str(path) in bound and path not in present]
+                    if not present and not missing:
+                        missing.append(paths[0])
+                    if missing:
+                        require(shutil.disk_usage(self.directory).free > len(data) * len(missing) + 64 * 1024 * 1024,
+                                "板端可用存储不足", 409)
+                        for path in missing:
+                            self._write_named_model(path, data)
                     return {"item": prior, "models": self.model_status()}
-            require(not any(entry.get("slot") == item["slot"] and entry.get("name") == name for entry in self.index["models"]),
-                    "该槽位已有同名版本，请更换模型文件名", 409)
+            if any(entry.get("slot") == item["slot"] and entry.get("name") == name for entry in self.index["models"]):
+                # Customer retraining often produces the same filename. Keep the
+                # prior file live, including rollback, until an explicit apply.
+                item["layout"] = "variant"
             if self.models_only:
                 # A retried upload reuses the exact path even if power was lost between
                 # writing the file and committing the library index.
@@ -990,7 +1226,7 @@ class Application:
             self._write_named_model(destination, data)
             replacement = {**self.index, "models": [*self.index["models"], item]}
             try:
-                json_write(self.directory / "index.json", replacement)
+                self._store_index(replacement)
             except Exception:
                 if not existed:
                     destination.unlink()
@@ -1031,18 +1267,50 @@ class Application:
                     raise
             time.sleep(.5)
 
+    def _stopped_transaction(self, journal, current):
+        """Only an explicit apply may finish our own interrupted safe stop."""
+        before = self.directory / "model-before-apply.toml"
+        if not before.is_file() or before.is_symlink() or journal.is_symlink():
+            return None
+        try:
+            record = json.loads(journal.read_bytes())
+            original = before.read_bytes()
+            prior = tomllib.loads(original.decode()).get("policy", {})
+            if (not isinstance(record, dict) or record.get("phase") != "applying"
+                    or record.get("slot") not in MODEL_SLOTS
+                    or record.get("previously_present") is not True
+                    or record.get("before_sha256") != hashlib.sha256(original).hexdigest()
+                    or not isinstance(prior, dict)):
+                return None
+            undo = record.get("rollback")
+            slot = record["slot"]
+            if undo is not None:
+                if (not self._valid_rollback(undo) or undo["slot"] != slot
+                        or prior.get(slot) != undo["previous"] or undo.get("training") != self.training()[0]):
+                    return None
+                applied = undo["applied"]
+            else:
+                applied = prior.get(slot)
+            proposed = edit_toml(original, "policy", {slot: applied})
+            if (current not in (original, proposed)
+                    or record.get("after_sha256") != hashlib.sha256(proposed).hexdigest()):
+                return None
+        except (OSError, ValueError, TypeError, RecursionError):
+            return None
+        # A failed RPC alone never authorizes skipping safeToRestart.
+        return record if self.backend.robot_stopped() else None
+
     def apply_model(self, body):
-        with model_lock(self.config.parent / ".duck-model.lock"):
+        with config_lock(self.config):
             return self._apply_model(body)
 
     def _apply_model(self, body):
         require(self.file_lock.acquire(blocking=False), "文件维护正在进行", 409)
         try:
             journal = self.directory / "transaction.json"
-            require(not journal.exists(), "存在未完成的模型事务，请先在板端恢复", 409)
-            if self.directory in (WEB_MODELS, COMPANION_DATA):
-                other = COMPANION_DATA if self.directory == WEB_MODELS else WEB_MODELS
-                require(not (other / "transaction.json").exists(), "另一模型库存在未完成的事务，请先恢复", 409)
+            # Both libraries use the same nonblocking config lock. The other
+            # service owns its files (its directory may be read-only here).
+            pending = not self._reconcile_model(writable=True)
             rollback = body.get("rollback") is True
             old = self.config_bytes()
             policy = tomllib.loads(old.decode()).get("policy", {})
@@ -1070,7 +1338,8 @@ class Application:
                 source = self._model_source(item)
             if item:
                 if valid_model_name(item["name"]):
-                    destination = self.directory / "models" / slot / item["name"]
+                    destination = (self._model_paths(item)[0] if item.get("layout") == "variant"
+                                   else self.directory / "models" / slot / item["name"])
                     desired = str(destination)
                 require(item["contract"]["training"] in (self.training()[0], self.training(legacy=True)[0]),
                         "训练配置已变化，请重新核对模型", 409)
@@ -1085,10 +1354,10 @@ class Application:
                                     if other["id"] != item["id"]), "该槽位已有同名版本，请更换模型文件名", 409)
                     require(shutil.disk_usage(self.directory).free > len(data) + 64 * 1024 * 1024, "板端可用存储不足", 409)
                     self._write_named_model(destination, data)
-                    if item.get("layout") != "slot":
+                    if item.get("layout") not in ("slot", "variant"):
                         replacement_index = {**self.index, "models": [
                             {**entry, "layout": "slot"} if entry["id"] == item["id"] else entry for entry in self.index["models"]]}
-                        json_write(self.directory / "index.json", replacement_index)
+                        self._store_index(replacement_index)
                         self.index = replacement_index
             calibration = policy.get("stand_calibration")
             if slot == "stand" and calibration and str(calibration).lower() != "none":
@@ -1096,39 +1365,71 @@ class Application:
                 expected = json.loads(Path(calibration).read_bytes())["model_sha256"]
                 require(target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected,
                         "起身模型与现有站姿标定文件不匹配", 409)
-            if policy.get(slot) == desired:
+            if policy.get(slot) == desired and not pending:
                 if rollback:
                     json_write(self.directory / "model-rollback.json",
                                {**record, "applied": desired, "previous": policy.get(slot), "rolled_back": True})
                 return {"models": self.model_status(), "slot": slot, "message": "该槽位已经指向所选模型"}
             replacement = edit_toml(old, "policy", {slot: desired})
             protected = immutable(self.config) if not self.backend.simulated else False
+            stopped = self._stopped_transaction(journal, old) if pending else None
             with self.lock:
                 require(not self.power_pending, "设备正在重启或关机", 409)
-                require(not self.maintenance, "存在未完成的模型事务，请先在板端恢复", 409)
-                self._disable_native_speech()
+                if not stopped:
+                    self._disable_native_speech()
                 self.voice_enabled = False
                 self._close_speech()
+                if stopped:
+                    self.play_mouth = False
+                    self.manual_at, self.manual_velocity, self.last_velocity = 0., [0., 0., 0.], [0., 0., 0.]
                 self._stop_audio()
-                self._release()
+                if not stopped:
+                    self._release()
                 self.maintenance = True
             try:
-                self._prepare_model_restart()
+                if not stopped:
+                    self._prepare_model_restart()
                 require(self.config_bytes() == old, "配置在准备期间已改变，请重新读取", 409)
+                if stopped:
+                    require(self.backend.robot_stopped(), "运动服务状态已改变，请重新读取", 409)
+                    # Return to the durable pre-stop snapshot while the original journal
+                    # still covers both possible on-disk states, even on a second outage.
+                    original = (self.directory / "model-before-apply.toml").read_bytes()
+                    require(hashlib.sha256(original).hexdigest() == stopped["before_sha256"], "原配置备份已改变", 409)
+                    if old != original:
+                        write_config(self.config, original, protected)
+                        old = original
+                        policy = tomllib.loads(old.decode()).get("policy", {})
+                        replacement = edit_toml(old, "policy", {slot: desired})
+                if pending:
+                    if stopped:
+                        atomic_write(self.directory / "transaction.interrupted.json", journal.read_bytes())
+                    else:
+                        self._archive_interruption(journal)
                 atomic_write(self.directory / "model-before-apply.toml", old)
                 had_config = self.config.exists()
+                # Reloading the same binding must not replace a useful rollback
+                # with a record pointing from the model back to itself.
+                undo = None if policy.get(slot) == desired else {
+                    "slot": slot, "previous": policy.get(slot), "applied": desired,
+                    "rolled_back": rollback, "training": self.training()[0]}
                 json_write(journal, {"phase": "applying", "immutable": protected,
-                                     "previously_present": had_config, "slot": slot})
+                                     "previously_present": had_config, "slot": slot,
+                                     "before_sha256": hashlib.sha256(old).hexdigest(),
+                                     "after_sha256": hashlib.sha256(replacement).hexdigest(),
+                                     "rollback": undo})
+                if stopped:
+                    require(self.backend.robot_stopped(), "运动服务状态已改变，请重新读取", 409)
                 try:
                     # Once systemd has stopped the old controller, it can no longer use this binding.
-                    self.backend.unit("stop", "robotd")
+                    if not stopped:
+                        self.backend.unit("stop", "robotd")
                     require(self.config_bytes() == old, "配置在停止服务期间已改变", 409)
                     write_config(self.config, replacement, protected)
                     loaded = self._start_model_service(slot, policy, desired)
                     require(self.config_bytes() == replacement, "应用期间配置已变化", 409)
-                    json_write(self.directory / "model-rollback.json",
-                               {"slot": slot, "previous": policy.get(slot), "applied": desired, "rolled_back": rollback,
-                                "training": self.training()[0]})
+                    if undo is not None:
+                        json_write(self.directory / "model-rollback.json", undo)
                 except Exception as error:
                     current = self.config_bytes()
                     require(current in (replacement, old), "配置已被其他程序修改，保留事务备份供恢复", 503)
@@ -1142,8 +1443,10 @@ class Application:
                         subprocess.run(["chattr", "+i", "--", str(self.config)], check=True, capture_output=True)
                     self._start_model_service(slot, policy, policy.get(slot))
                     journal.unlink()
+                    sync_directory(self.directory)
                     raise ApiError(f"模型应用失败，已恢复旧配置：{error}", 409) from error
                 journal.unlink()
+                sync_directory(self.directory)
             finally:
                 with self.lock:
                     self.maintenance = journal.exists()
@@ -1173,11 +1476,11 @@ class Application:
 
     def delete_file(self, category, item_id):
         require(category in ("models", "audio") and isinstance(item_id, str) and re.fullmatch(r"[0-9a-f]{24}", item_id), "文件标识无效")
-        with (model_lock(self.config.parent / ".duck-model.lock") if category == "models" else nullcontext()), self.file_lock, self.lock:
+        with (config_lock(self.config) if category == "models" else nullcontext()), self.file_lock, self.lock:
+            if category == "models":
+                require(self._reconcile_model(writable=True),
+                        "请先让鸭子停稳并卸力，刷新模型状态后重试删除。仍不一致时请重新应用正确模型", 409)
             require(not self.maintenance, "正在维护模型", 409)
-            if category == "models" and self.directory in (WEB_MODELS, COMPANION_DATA):
-                other = COMPANION_DATA if self.directory == WEB_MODELS else WEB_MODELS
-                require(not (other / "transaction.json").exists(), "另一模型库存在未完成的事务，请先恢复", 409)
             item = next((item for item in self.index[category] if item["id"] == item_id), None)
             if self.models_only and category == "models" and item is None:
                 return {"models": self.model_status()}
@@ -1199,8 +1502,9 @@ class Application:
                             path.replace(retired)
                             staged[path] = retired
                             sync_directory(path.parent)
-                    require(staged, "模型文件不存在", 409)
-                    json_write(self.directory / "index.json", replacement)
+                    # A lost file still consumes index quota. In-use and rollback
+                    # bindings were checked above, even if all aliases disappeared.
+                    self._store_index(replacement)
                 except Exception:
                     for path, retired in staged.items():
                         retired.replace(path)
@@ -1213,7 +1517,7 @@ class Application:
                         retired.parent.rmdir()
             else:
                 path = self._audio_path(item)
-                json_write(self.directory / "index.json", replacement)
+                self._store_index(replacement)
                 self.index = replacement
                 self._remove_audio_revision(path)
         return {category: self.model_status() if category == "models" else self.audio_status()}
@@ -1260,7 +1564,7 @@ class Application:
             old_path = self._audio_path(old) if old else None
             atomic_write(path, data)
             try:
-                json_write(self.directory / "index.json", replacement)
+                self._store_index(replacement)
             except Exception:
                 self._remove_audio_revision(path)
                 raise
@@ -1276,7 +1580,7 @@ class Application:
             old = overrides.pop(tag, None)
             old_path = self._audio_path(old) if old else None
             replacement = {**self.index, "audio_overrides": overrides}
-            json_write(self.directory / "index.json", replacement)
+            self._store_index(replacement)
             self.index = replacement
             if old_path:
                 self._remove_audio_revision(old_path)
@@ -1371,11 +1675,27 @@ class Application:
 
     def system_power(self, body):
         action = body.get("action")
-        require(action in ("reboot", "shutdown"), "电源操作无效")
+        require(action in ("reboot", "shutdown", "confirm_idle"), "电源操作无效")
         with self.file_lock, self.lock:
             require(not self.maintenance, "模型正在维护，请等待完成", 409)
+            if action == "confirm_idle":
+                require(self.power_pending and self.power_check_after is not None
+                        and time.monotonic() >= self.power_check_after, "请等待电源操作完成后再检查", 409)
+                health = self.backend.rpc("robot.health")
+                board = health.get("power_board")
+                require(health.get("healthy") is True and health.get("torque_off") is True,
+                        "请先确认设备正常并卸力", 409)
+                if board is not None:
+                    require(board.get("connected") is True and all(board.get(key) is False for key in
+                            ("shutdown_requested", "shutdown_pending", "shutdown_acknowledged")), "电源板状态未确认", 409)
+                require(self.backend.rpc("robot.safeToRestart").get("safe") is True
+                        and self.backend.rpc("system.info", service="configd").get("reboot_pending") is False
+                        and self.backend.power_idle(), "尚不能确认电源操作已结束，请保持卸力", 409)
+                self.power_pending = self.power_check_after = None
+                return {"accepted": True, "action": action, "control": self.control_status()}
             require(not self.power_pending, "设备正在重启或关机，请勿重复操作", 409)
             self.power_pending = action
+            self.power_check_after = None
             self.voice_enabled = False
             self.manual_at, self.manual_velocity, self.voice_velocity = 0., [0., 0., 0.], [0., 0., 0.]
             self.last_velocity, self.stop_latched = [0., 0., 0.], True
@@ -1396,12 +1716,17 @@ class Application:
                 # A missing response may follow an accepted request; never resume into a pending reboot.
                 if not submitted or isinstance(error, ApiError) and error.status == 409:
                     self.power_pending = None
+                else:
+                    self.power_check_after = time.monotonic() + 15
                 raise
+            if action == "reboot":
+                # configd acknowledges before logind can refuse a delayed reboot.
+                self.power_check_after = time.monotonic() + 15
             return {"accepted": True, "action": action, "control": self.control_status(), "voice": self.voice_status()}
 
     def set_detection(self, enabled):
         boolean(enabled, "enabled")
-        with model_lock(self.config.parent / ".duck-model.lock"), self.file_lock:
+        with config_lock(self.config), self.file_lock:
             require(not self.power_pending, "设备正在重启或关机", 409)
             require(not self.maintenance, "模型正在维护", 409)
             old = self.config_bytes()
@@ -1666,12 +1991,14 @@ def model_request(operation, body, directory=WEB_MODELS, config=BOARD_CONFIG, ba
     # avoid replacing another process's just-committed upload or deletion.
     with model_lock(directory / ".library.lock"):
         app = Application(directory, config, Path("/"), backend, models_only=True)
-        if operation == "list":
-            with model_lock(config.parent / ".duck-model.lock"):
-                return app.model_status(with_loaded=True)
-        require(not app.maintenance, "模型事务尚未完成，请在板端恢复", 409)
-        if operation == "upload":
-            with model_lock(config.parent / ".duck-model.lock"):
+        if operation in ("list", "upload"):
+            with config_lock(config):
+                if operation == "list":
+                    app._reconcile_model()
+                    return app.model_status(with_loaded=True)
+                # Upload only stages a validated file. It never starts robotd or
+                # changes the binding, even when a prior load is unresolved.
+                app._reconcile_model(writable=True)
                 return app.upload_model(body)
         if operation == "apply":
             return app.apply_model(body)

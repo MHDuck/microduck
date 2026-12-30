@@ -326,6 +326,51 @@ class AppTests(unittest.TestCase):
         starts = [params for method, params in self.backend.calls if method == "unit" and params["verb"] == "start"]
         self.assertEqual(len(starts), 2)
 
+    def test_same_name_retraining_preserves_both_models_and_rollback(self):
+        first = self.upload()
+        self.app.apply_model(first)
+        first_path = self.app._model_source(first)
+        second = self.upload(data=model() + pb(2, b"another training run"))
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertNotEqual(first_path, self.app._model_source(second))
+        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], first["id"])
+        self.app.apply_model(second)
+        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], second["id"])
+        with self.assertRaises(appmod.ApiError):
+            self.app.delete_file("models", first["id"])
+        self.app.apply_model({"rollback": True})
+        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], first["id"])
+        self.assertEqual(first_path.read_bytes(), model())
+
+    def test_missing_bound_alias_recovers_on_reupload_and_orphan_can_be_removed(self):
+        item, path = self.legacy_model()
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(path)}))
+        path.unlink()
+        with self.assertRaises(appmod.ApiError):
+            self.app.delete_file("models", item["id"])
+        self.assertEqual(self.upload(name=item["name"])["id"], item["id"])
+        self.assertEqual(path.read_bytes(), model())
+        orphan = self.upload(name="orphan.onnx")
+        self.app._model_source(orphan).unlink()
+        self.assertEqual(self.upload(name="orphan.onnx")["id"], orphan["id"])
+        self.app._model_source(orphan).unlink()
+        self.app.delete_file("models", orphan["id"])
+        self.assertEqual(self.app.index["models"], [item])
+        self.assertFalse(self.backend.calls)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux board uses flock")
+    def test_ota_lock_prevents_writes_before_service_stop(self):
+        self.config.with_name("updater.toml").write_text(f'state_dir = "{self.root}"\n')
+        item = self.upload()
+        with appmod.model_lock(self.root / "update.lock"):
+            for operation in (lambda: self.app.apply_model(item), lambda: self.app.set_detection(True),
+                              lambda: self.app.delete_file("models", item["id"])):
+                with self.assertRaises(appmod.ApiError) as error:
+                    operation()
+                self.assertEqual(error.exception.status, 409)
+        self.assertFalse(self.backend.calls)
+        self.app.apply_model(item)
+
     def test_corrupt_staged_model_never_stops_robotd(self):
         item = self.upload()
         (self.app.directory / "models" / "walk" / item["name"]).write_bytes(b"tampered")
@@ -339,8 +384,6 @@ class AppTests(unittest.TestCase):
         first_data, second_data = model(), model() + pb(2, b"producer B")
         first = self.upload(data=first_data, name=filename)
         self.assertEqual(self.upload(data=first_data, name=filename)["id"], first["id"])
-        with self.assertRaisesRegex(appmod.ApiError, "同名版本"):
-            self.upload(data=second_data, name=filename)
         next_name = "步行 walk_V2.15.ONNX"
         second = self.upload(data=second_data, name=next_name)
         self.assertNotEqual(first["id"], second["id"])
@@ -675,6 +718,251 @@ class AppTests(unittest.TestCase):
                 appmod.model_request("list", {}, data, self.config, self.backend)
         self.assertEqual(refused.exception.status, 409)
 
+    def test_corrupt_transaction_does_not_pin_factory_models_or_require_ssh(self):
+        directory = self.app.directory
+        marker = directory / "transaction.json"
+        marker.write_bytes(b"\xff" * 91)
+        previous = b'[policy]\nwalk = "/old-revision/walk.onnx"\n'
+        (directory / "model-before-apply.toml").write_bytes(previous)
+        original = self.config.read_bytes()
+        self.backend.calls.clear()
+        status = appmod.model_request("list", {}, directory, self.config, self.backend)
+        self.assertNotIn("recovery", status)
+        self.assertFalse(marker.exists())
+        self.assertEqual((directory / "transaction.interrupted.json").read_bytes(), b"\xff" * 91)
+        self.assertEqual((directory / "model-interrupted.toml").read_bytes(), previous)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertTrue(all(op in {"robot.health", "robot.mode", "robot.subscribe"} for op, _ in self.backend.calls))
+
+    def test_reapply_only_after_verified_stop_even_when_all_robot_rpcs_are_offline(self):
+        for phase in ("stop", "start"):
+            with self.subTest(phase=phase):
+                directory = self.root / phase
+                original = self.config.read_bytes()
+                def call(op, body):
+                    return appmod.model_request(op, body, directory, self.config, self.backend)
+                upload = {"name": "my own.onnx", "slot": "stand",
+                          "data_base64": base64.b64encode(model()).decode(),
+                          "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+                item = call("upload", upload)["item"]
+                stopped, interrupted = False, False
+                rpc = self.backend.rpc
+                def robot_call(*args, **kwargs):
+                    if stopped:
+                        raise appmod.ApiError("offline", 503)
+                    return rpc(*args, **kwargs)
+                def unit(verb, name):
+                    nonlocal stopped, interrupted
+                    if verb == "stop":
+                        stopped = True
+                    if verb == phase and not interrupted:
+                        interrupted = True
+                        raise KeyboardInterrupt
+                    if verb == "start":
+                        stopped = False
+                with patch.object(self.backend, "unit", side_effect=unit), patch.object(self.backend, "rpc", side_effect=robot_call):
+                    with self.assertRaises(KeyboardInterrupt):
+                        call("apply", item)
+                    self.assertTrue(stopped)
+                    self.assertIn("recovery", call("list", {}))
+                    self.assertEqual(call("upload", upload)["item"]["id"], item["id"])
+                    self.assertTrue(stopped)
+                    with self.assertRaisesRegex(appmod.ApiError, "offline"):
+                        call("apply", item)
+                    with patch.object(self.backend, "robot_stopped", side_effect=lambda: stopped):
+                        backup = directory / "model-before-apply.toml"
+                        backup.write_bytes(b"unrelated")
+                        with self.assertRaisesRegex(appmod.ApiError, "offline"):
+                            call("apply", item)
+                        backup.write_bytes(original)
+                        call("apply", item)
+                    self.assertFalse(stopped)
+                    self.assertFalse((directory / "transaction.json").exists())
+                    self.assertTrue(call("list", {})["rollback_available"])
+                    call("apply", {"rollback": True})
+                    self.assertEqual(self.config.read_bytes(), original)
+                    self.assertFalse(any(op == "robot.enable" for op, _ in self.backend.calls))
+
+    def test_process_death_at_every_commit_boundary_recovers_on_next_request(self):
+        for boundary in ("stop", "start", "verified", "rollback_recorded"):
+            with self.subTest(boundary=boundary):
+                directory = self.root / boundary
+                original = self.config.read_bytes()
+                def call(op, body):
+                    return appmod.model_request(op, body, directory, self.config, self.backend)
+                item = call("upload", {"name": "stand_v7.onnx", "slot": "stand",
+                    "data_base64": base64.b64encode(model()).decode(),
+                    "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}})["item"]
+                unit, write = self.backend.unit, appmod.json_write
+                def interrupt_unit(verb, name):
+                    if verb == boundary:
+                        raise KeyboardInterrupt
+                    unit(verb, name)
+                def interrupt_write(path, value):
+                    if path.name == "model-rollback.json" and boundary == "verified":
+                        raise KeyboardInterrupt
+                    write(path, value)
+                    if path.name == "model-rollback.json" and boundary == "rollback_recorded":
+                        raise KeyboardInterrupt
+                with patch.object(self.backend, "unit", side_effect=interrupt_unit), \
+                        patch.object(appmod, "json_write", side_effect=interrupt_write), \
+                        self.assertRaises(KeyboardInterrupt):
+                    call("apply", item)
+                current = self.config.read_bytes()
+                self.assertTrue((directory / "transaction.json").is_file())
+                self.backend.calls.clear()
+                listing = call("list", {})
+                self.assertFalse((directory / "transaction.json").exists())
+                self.assertEqual(self.config.read_bytes(), current)
+                self.assertFalse(any(op in ("unit", "robot.enable", "robot.relax") for op, _ in self.backend.calls))
+                self.assertEqual(listing["rollback_available"], boundary != "stop")
+                if boundary != "stop":
+                    self.assertIn(b"stand_v7.onnx", current)
+                    call("apply", {"rollback": True})
+                self.assertEqual(self.config.read_bytes(), original)
+
+    def test_pending_model_upload_without_motion_then_explicit_repair(self):
+        directory = self.root / "web"
+        directory.mkdir()
+        marker = directory / "transaction.json"
+        marker.write_bytes(b"{}")
+        def call(op, body):
+            return appmod.model_request(op, body, directory, self.config, self.backend)
+        self.backend.torque_off = False
+        self.assertIn("recovery", call("list", {}))
+        original = self.config.read_bytes()
+        item = call("upload", {"name": "stand_v7.onnx", "slot": "stand",
+            "data_base64": base64.b64encode(model()).decode(),
+            "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}})["item"]
+        with self.assertRaisesRegex(appmod.ApiError, "卸力"):
+            call("delete", item)
+        self.assertTrue(marker.exists())
+        self.assertFalse(any(op in ("unit", "robot.relax", "robot.enable") for op, _ in self.backend.calls))
+        with patch.object(appmod.Application, "_prepare_model_restart", side_effect=appmod.ApiError("busy", 409)):
+            with self.assertRaisesRegex(appmod.ApiError, "busy"):
+                call("apply", item)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertFalse(any(op == "unit" for op, _ in self.backend.calls))
+        call("apply", item)
+        self.assertFalse(marker.exists())
+        operations = [op for op, _ in self.backend.calls]
+        self.assertLess(operations.index("robot.safeToRestart"), operations.index("unit"))
+        self.assertNotIn("robot.enable", operations)
+        self.assertNotIn("robot.init", operations)
+
+    def test_recovery_defers_until_real_report_matches_active_mode_and_files(self):
+        case = self.root / "web"
+        case.mkdir()
+        self.backend.simulated = False
+        path = self.root / "skating.onnx"
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"roller": str(path)}))
+        marker = case / "transaction.json"
+        marker.write_bytes(b"{}")
+        readings = {"robot.mode": {"mode": "roller"}, "robot.health": {"healthy": True, "torque_off": True},
+                    "robot.subscribe": {"walk": "skating.onnx", "stand": "fixed_roller_home"}}
+        def listed():
+            return appmod.model_request("list", {}, case, self.config, self.backend)
+        with patch.object(self.backend, "rpc", side_effect=lambda method, *args: readings[method]):
+            self.assertIn("recovery", listed())
+            path.write_bytes(model())
+            for op, changes in (("robot.mode", {"switching": True}), ("robot.health", {"degraded": True}),
+                                ("robot.health", {"healthy": False}), ("robot.health", {"torque_off": False}),
+                                ("robot.subscribe", {"walk": "wrong.onnx"}),
+                                ("robot.subscribe", {"unavailable": "failed"})):
+                with patch.dict(readings[op], changes):
+                    self.assertIn("recovery", listed())
+                    self.assertTrue(marker.exists())
+            self.assertNotIn("recovery", listed())
+            self.assertFalse(marker.exists())
+
+    def test_other_library_interruption_does_not_block_writes_or_lose_rollback_target(self):
+        other = self.root / "old-companion"
+        other.mkdir()
+        marker = other / "transaction.json"
+        marker.write_bytes(b"damaged")
+        first = self.upload(name="first.onnx")
+        second = self.upload(name="second.onnx")
+        target = self.app._model_source(first)
+        (other / "model-before-apply.toml").write_bytes(
+            appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(target)}))
+        with patch.object(appmod, "WEB_MODELS", self.app.directory), patch.object(appmod, "COMPANION_DATA", other):
+            with self.assertRaisesRegex(appmod.ApiError, "回退模型"):
+                self.app.delete_file("models", first["id"])
+            self.app.delete_file("models", second["id"])
+            self.app.apply_model(first)
+            self.assertEqual(self.app.config_data()["policy"]["walk"], str(target))
+            self.assertEqual(marker.read_bytes(), b"damaged")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires flock")
+    def test_active_config_lock_cannot_be_reconciled_by_competing_worker(self):
+        marker = self.app.directory / "transaction.json"
+        marker.write_bytes(b"live")
+        with appmod.model_lock(self.config.parent / ".duck-model.lock"):
+            for op in ("list", "upload", "apply", "delete"):
+                with self.assertRaisesRegex(appmod.ApiError, "另一项"):
+                    appmod.model_request(op, {"id": "c" * 24}, self.app.directory, self.config, self.backend)
+        self.assertEqual(marker.read_bytes(), b"live")
+        self.assertFalse(self.backend.calls)
+        self.assertNotIn("recovery", appmod.model_request("list", {}, self.app.directory, self.config, self.backend))
+
+    def test_legacy_companion_retries_recovery_after_startup(self):
+        marker = self.app.directory / "transaction.json"
+        marker.write_bytes(b"{}")
+        app = appmod.Application(self.app.directory, self.config, self.root / "speech", self.backend)
+        self.backend.fail_health = True
+        app._retry_model_recovery()
+        self.assertTrue(app.maintenance)
+        self.backend.fail_health = False
+        app._retry_model_recovery()
+        self.assertFalse(app.maintenance)
+        self.assertFalse(marker.exists())
+
+    def test_interrupted_immutable_write_restores_only_owned_config(self):
+        directory = self.app.directory
+        marker = directory / "transaction.json"
+        (directory / "model-before-apply.toml").write_bytes(self.config.read_bytes())
+        with patch.object(appmod, "immutable", return_value=False), patch.object(subprocess, "run") as attr:
+            for changed in (False, True):
+                marker.write_bytes(b'{"immutable":true,"slot":"stand"}')
+                if changed:
+                    self.config.write_bytes(self.config.read_bytes() + b"# newer firmware\n")
+                self.assertTrue(self.app._reconcile_model(writable=True))
+                self.assertEqual(attr.call_count, 0 if changed else 1)
+                if not changed:
+                    self.assertEqual(attr.call_args.args[0], ["chattr", "+i", "--", str(self.config)])
+                attr.reset_mock()
+
+    def test_corrupt_index_recovers_mirror_and_bad_rollback_does_not_block_listing(self):
+        item = self.upload()
+        directory = self.app.directory
+        (directory / "index.json").write_bytes(b'{"models": [null],"audio":[]}')
+        (directory / "model-rollback.json").write_bytes(b"\xff")
+        (directory / "model-rollback.toml").write_bytes(b"\xff")
+        status = appmod.model_request("list", {}, directory, self.config, self.backend)
+        self.assertEqual([i["id"] for i in status["items"]], [item["id"]])
+        self.assertFalse(status["rollback_available"])
+        self.assertTrue((directory / "index.damaged.json").is_file())
+        appmod.model_request("apply", item, directory, self.config, self.backend)
+        self.assertTrue(self.app.model_status()["items"][0]["in_use"])
+
+    def test_reimport_after_loss_of_both_indexes_preserves_bytes_and_contract(self):
+        item = self.upload()
+        directory = self.app.directory
+        source = self.app._model_source(item)
+        (directory / "index.json").write_bytes(b"\xff")
+        (directory / "index.mirror.json").write_bytes(b"[]")
+        body = {"slot": "walk", "name": item["name"], "contract": item["contract"]}
+        for data in (model(60), model() + pb(2, b"changed")):
+            with self.assertRaises(appmod.ApiError):
+                appmod.model_request("upload", dict(body, data_base64=base64.b64encode(data).decode()),
+                                     directory, self.config, self.backend)
+            self.assertEqual(source.read_bytes(), model())
+        result = appmod.model_request("upload", dict(body, data_base64=base64.b64encode(model()).decode()),
+                                      directory, self.config, self.backend)
+        self.assertEqual(result["item"]["sha256"], item["sha256"])
+        self.assertFalse(self.backend.calls)
+
     def test_embedded_worker_cli_exposes_only_status_and_body(self):
         args = [sys.executable, "-I", "-B", "-c", Path(appmod.__file__).read_text(encoding="utf-8"),
                 "--model-request", "list", "--simulate", "--config", str(self.config), "--data", str(self.root / "web")]
@@ -870,6 +1158,27 @@ class AppTests(unittest.TestCase):
         self.app.tick()
         self.assertFalse(self.backend.calls)
         self.assertEqual(self.app.manual_velocity, [0., 0., 0.])
+
+    def test_manual_power_recovery_requires_unloaded_and_confirmed_idle(self):
+        self.app.power_pending = "reboot"
+        action = {"action": "confirm_idle"}
+        with self.assertRaises(appmod.ApiError):
+            self.app.system_power(action)
+        self.app.power_check_after = 0
+        self.backend.torque_off = False
+        with self.assertRaises(appmod.ApiError):
+            self.app.system_power(action)
+        self.app.control({"kind": "relax"})
+        with patch.object(self.backend, "power_idle", return_value=False), self.assertRaises(appmod.ApiError):
+            self.app.system_power(action)
+        with patch.object(self.backend, "rpc", side_effect=[{"healthy": True, "torque_off": True},
+                            {"safe": True}, {"reboot_pending": True}]), self.assertRaises(appmod.ApiError):
+            self.app.system_power(action)
+        self.assertEqual(self.app.power_pending, "reboot")
+        self.backend.calls.clear()
+        self.assertTrue(self.app.system_power(action)["accepted"])
+        self.assertIsNone(self.app.power_pending)
+        self.assertTrue(all(op in ("robot.health", "robot.safeToRestart", "system.info") for op, _ in self.backend.calls))
 
     def test_power_uncertain_response_remains_locked_and_prepare_failure_still_stops(self):
         real_rpc = self.backend.rpc

@@ -1,6 +1,6 @@
 MicroDuck 工厂全量升级与小智对话自测
 
-首次部署或升级小智请用 Update-MicroDuck.cmd。Quick 只更新部分控制文件，不安装或升级 voiced。
+本次请用 Update-MicroDuck.cmd 完整安装，包含 updaterd、robotctl 和启动配置恢复脚本。Quick 不升级 updaterd 和 voiced。
 适用于已刷标准 MicroDuck 0.10.x、可 SSH 登录的鸭子。空白板需先刷系统。
 板端无需另装或手动启动 xiaozhi_linux_rs。手机端使用 APK 目录内的 Android 测试包或已接入 API 25 的 App。
 接口、消息示例、错误码和逐项联调见 docs/robot/app-xiaozhi-protocol.md。
@@ -8,7 +8,7 @@ MicroDuck 工厂全量升级与小智对话自测
 一、在 Windows 上升级
 
 1. 完整解压 ZIP。确认目标板 IP、供电和网络。让鸭子停稳并解除使能，退出遥控。如果旧版独立小智仍在运行，请先正常退出它。
-2. 完整包会替换服务、模型和 /etc/robot/robotd.toml。已有定制参数时先核对 deploy/robotd.toml，另存原配置。升级中控制和视频会断开。
+2. 完整包会更新服务、随包模型和 /etc/robot/robotd.toml。更新会保留 App 已绑定且存在的自训模型，其他定制参数请事先另存。升级中控制和视频会断开。如遇意外停电，恢复供电后托稳鸭子，再用同一个完整包安装，程序会读取中断前的服务及写保护记录。
 3. 双击 Update-MicroDuck.cmd，核对提示的主板地址。直接回车默认连接 radxa@radxa.local。若无法解析主机名或同一网络有多台鸭子，请输入目标 IP（默认用户 radxa）或 用户名@IP。也可用环境变量 MICRODUCK_BOARD 更改默认地址。确认目标后输入板端密码。不要在脚本中保存密码。
 4. 新机自动准备 voiced 账号和配置。缺少 aplay 或 libopus.so.0 时，板端会用 apt 补装缺失的 alsa-utils 或 libopus0，需软件源可达。补装失败会在停服前中止。
 5. 同时看到 “XiaoZhi ready: voiced active, enabled at boot, voice.chat status=disabled” 和 “[3/3] 更新完成” 才算本地安装通过。服务已开机自启，对话开关每次启动默认关闭。安装检查不调用云端、不录音也不播放。
@@ -31,7 +31,7 @@ MicroDuck 工厂全量升级与小智对话自测
 前两条应分别输出 enabled 和两行 active。若服务正常但 App 不可用，先确认使用完整包、控制连接已就绪、系统时间正确、板端可联网。
 服务程序在 /opt/robot/voice/bin/voiced，身份在 /etc/robot/voiced.json，升级优先沿用此文件的身份与播放设置。
 仅在缺少此文件时尝试导入本板 /home/radxa/xiaozhi/xiaozhi_config.json。两者都不存在时使用物理网卡地址和新 UUID。
-已有身份损坏会中止安装。不要把身份文件、备份、日志或开发签名私钥放进交付包。
+若出现 XiaoZhi skipped，安装程序会保留损坏的身份文件，跳过小智服务的安装，继续更新其他程序。修复原绑定后再运行完整更新。不要把身份文件、备份、日志或开发签名私钥放进交付包。
 
 四、Windows 工具与精简更新
 
@@ -41,9 +41,9 @@ MicroDuck 工厂全量升级与小智对话自测
 仅输入一次主板密码，SSH 和 sudo 共用。需要 Windows PowerShell 5.1、OpenSSH 客户端。
 首次连接时会自动保存该主板的 SSH 主机密钥。已保存的密钥发生变化时，更新会中止。
 
-精简更新发送 bin/robotd、bin/mediad、bin/configd、systemd/configd.service、deploy/robotd.toml、scripts/keyboard-control.py、policies 目录中的全部 .onnx 文件，以及包内的 tools/servo-web。
+精简更新发送 bin/robotd、bin/mediad、bin/configd、systemd/configd.service、deploy/robotd.toml、scripts/keyboard-control.py、scripts/robot-sync-config、policies 目录中的全部 .onnx 文件，以及包内的 tools/servo-web。
 若包中带有 scripts/duck_app_server.py，已安装 8081 扩展服务的主板也会更新此文件，恢复原有写保护及服务运行状态。
-请保留上述六个文件和至少一个 ONNX 文件。工具会重新加载 systemd，恢复更新前正在运行的 robotd、configd、mediad、padd、vision-follow 和随本次更新的 servo-web。
+请保留上述七个文件及策略配置引用的模型。工具会重新加载 systemd，恢复更新前正在运行的 robotd、configd、mediad、padd、vision-follow 和随本次更新的 servo-web，并重试此次替换且原本启动失败的守护进程。
 也可运行 .\Update-MicroDuck.ps1 -Quick。
 
 主板应有标准系统运行依赖和 systemd 服务，/opt/robot/daemon/current 指向 /opt/robot/daemon/releases/ 下的已安装版本。
@@ -54,7 +54,8 @@ MicroDuck 工厂全量升级与小智对话自测
 3. 备份要覆盖的文件，临时解除这些文件原有的 +i 写保护。
 4. 将文件写入板端对应位置，显示每个文件的进度和目标路径。
 5. 恢复更新前的 +i 状态，包括 ONNX 和 robotd.toml；原本可写的文件保持可写。
-6. 完整更新会重载 systemd，启动并检查随包的 voiced，恢复原本运行的其他服务。
+6. 完整更新会重载 systemd，启动并检查随包的 voiced，恢复原本运行的其他服务。完整和精简更新都会检查重新启动的 robotd。若出现 robotd degraded，当前硬件状态不足以验证动作，请修复硬件后复测。
+   自训模型文件缺失时会选用同槽位随包模型。若 robotd 报策略加载失败，安装程序会回退报错的自训槽位并重试。无法定位具体槽位时会重试随包配置。原配置备份和自训文件都会保留。
 7. 显示完成或失败结果，并保留日志。
 
 制作局部更新包时可删除无关文件。更新小智须同时保留 bin/mediad、bin/voiced、systemd/voiced.service。

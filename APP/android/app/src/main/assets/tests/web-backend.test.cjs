@@ -497,6 +497,45 @@ test('unsupported model/audio/detection management never pretends success or sen
   assert.deepEqual(rtc.calls, []);
 });
 
+test('concurrent model reads share bounded retries and busy writes never retry', async () => {
+  const calls = [], library = { models_manage: true, items: [{ id: 'custom' }], slots: {}, training: 'custom', rollback_available: true };
+  const backend = new DuckWebBackend(new FakeRTC(), null, async method => {
+    calls.push(method);
+    if (calls.length === 1) throw new Error('目标 http://duck:8080/api/models，阶段：请求 /api/models，路由：Wi-Fi。模型维护正在进行');
+    if (calls.length === 3) return library;
+    return { error: '模型库正在刷新，请稍后重试' };
+  });
+  const read = () => backend.request('GET', '/api/models');
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.deepEqual(calls, ['GET', 'GET', 'GET']);
+  assert.equal(first.items, library.items);
+  assert.equal(second.items, library.items);
+  await assert.rejects(read(), /模型库正在刷新/);
+  assert.equal(calls.length, 6);
+  assert.equal(backend.modelStatus().items, library.items);
+  assert.equal(backend.capabilities.modelsManage, true);
+  backend.modelLibraryRequest = async method => { calls.push(method); throw new Error('模型维护正在进行'); };
+  await assert.rejects(backend.request('POST', '/api/models/apply', { rollback: true }), /模型维护正在进行/);
+  assert.deepEqual(calls.slice(6), ['POST']);
+  backend.close();
+});
+
+test('disposing a model read cancels its retry without touching the next refresh', async () => {
+  let calls = 0;
+  const backend = new DuckWebBackend(new FakeRTC(), null, async () => {
+    if (++calls === 1) throw new Error('模型维护正在进行');
+    return { models_manage: true, items: [], slots: {}, training: 'new' };
+  });
+  const old = backend.refreshModelLibrary();
+  await Promise.resolve();
+  backend.dispose();
+  assert.equal((await backend.refreshModelLibrary()).training, 'new');
+  await old;
+  assert.equal(calls, 2);
+  assert.equal(backend.modelStatus().training, 'new');
+  backend.close();
+});
+
 test('8080 ONNX library exposes configured slots and forwards only valid mutations', async () => {
   const rtc = new FakeRTC(), calls = [];
   const id = '0123456789abcdef01234567';
@@ -517,6 +556,10 @@ test('8080 ONNX library exposes configured slots and forwards only valid mutatio
   await assert.rejects(backend.request('POST', '/api/models/apply', { slot: 'walk', id }), /可应用/);
   library.items[0].in_use = true;
   await assert.rejects(backend.request('POST', '/api/models/apply', { slot: 'roller', id }), /可应用/);
+  library.recovery = '上次模型切换中断';
+  await backend.request('POST', '/api/models/apply', { slot: 'roller', id });
+  await assert.rejects(backend.request('DELETE', '/api/models/' + id), /不可删除/);
+  delete library.recovery;
   library.items[0].needs_named_path = true;
   await backend.request('POST', '/api/models/apply', { slot: 'roller', id });
   assert.deepEqual(calls.at(-1), ['POST', '/api/models/apply', { slot: 'roller', id }]);

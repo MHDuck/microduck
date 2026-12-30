@@ -16,9 +16,9 @@ class ModelSlotsTests(unittest.TestCase):
     def test_roller_live_walk_field_belongs_to_roller_slot(self):
         mode = {"mode": "roller", "switching": False}
         rows = summarize_model_slots({
-            "policy": {"walk": "/opt/robot/policies/new walk.onnx", "roller": "new roller.onnx", "kick_left": "NONE"},
+            "policy": {"walk": "/opt/robot/policies/new walk.onnx", "roller": "new rollerswalk_v2.8.onnx", "kick_left": "NONE"},
             "before": mode, "after": mode,
-            "models": {"accepted": True, "walk": "loaded roller.onnx", "roulade": "running roulade.onnx"},
+            "models": {"accepted": True, "walk": "loaded rollerswalk_v2.8.onnx", "roulade": "running roulade_v3.22.onnx"},
         })
         self.assertEqual(rows["mode"], "roller")
         self.assertEqual(rows["configured_mode"], "walk")
@@ -27,21 +27,21 @@ class ModelSlotsTests(unittest.TestCase):
             "configured": "new walk.onnx", "loaded": None, "state": "inactive", "source": "config",
         })
         self.assertEqual(rows["slots"]["roller"], {
-            "configured": "new roller.onnx", "loaded": "loaded roller.onnx", "state": "loaded", "source": "config",
+            "configured": "new rollerswalk_v2.8.onnx", "loaded": "loaded rollerswalk_v2.8.onnx", "state": "loaded", "source": "config",
         })
         self.assertEqual(rows["slots"]["kick_left"], {
             "configured": None, "loaded": None, "state": "not_loaded", "source": "disabled",
         })
-        self.assertEqual(rows["slots"]["roulade"]["loaded"], "running roulade.onnx")
+        self.assertEqual(rows["slots"]["roulade"]["loaded"], "running roulade_v3.22.onnx")
 
     def test_offline_snapshot_uses_startup_mode_defaults(self):
         rows = summarize_model_slots({"policy": {"mode": "roller"}, "live_error": "socket unavailable"})
         self.assertEqual(rows["configured_mode"], "roller")
         self.assertIsNone(rows["mode"])
         self.assertEqual(rows["live_error"], "socket unavailable")
-        self.assertEqual(rows["slots"]["ground_pick"]["configured"], "roller_crouch.onnx")
-        self.assertIsNone(rows["slots"]["stand"]["configured"])
-        self.assertEqual(rows["slots"]["walk"]["configured"], "alpha_walking.onnx")
+        self.assertEqual(rows["slots"]["ground_pick"]["configured"], "ground_pick_v3.2.onnx")
+        self.assertEqual(rows["slots"]["stand"]["configured"], "standup_v4.4.onnx")
+        self.assertEqual(rows["slots"]["walk"]["configured"], "walk_v2.14.onnx")
         self.assertTrue(all(slot["state"] == "unknown" for slot in rows["slots"].values()))
 
     def test_switch_and_failed_load_do_not_claim_current_models(self):

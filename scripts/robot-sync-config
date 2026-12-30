@@ -6,13 +6,21 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 CONFIG = Path('/etc/robot/robotd.toml')
 CURRENT = Path('/opt/robot/daemon/current')
 STATE = Path('/var/lib/robot/robotd-config/state.json')
+POLICY_DEFAULTS = {
+    'walk': 'walk_v2.14.onnx', 'roller': 'rollerswalk_v2.8.onnx',
+    'stand': 'standup_v4.4.onnx', 'sitstand': 'sitstand_v3.1.onnx',
+    'ground_pick': 'ground_pick_v3.2.onnx', 'kick_left': 'kick_left_v2.9.onnx',
+    'kick_right': 'kick_right_v2.9.onnx', 'roulade': 'roulade_v3.22.onnx',
+}
 
 
 def is_immutable(path):
@@ -59,9 +67,92 @@ def sync_directory(path):
 
 
 def snapshot(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f'Refusing non-regular file: {path}')
     if not path.exists():
         return None
     return {'text': path.read_bytes().decode('utf-8'), 'mode': path.stat().st_mode & 0o777}
+
+
+def merge_policy_bindings(previous_bytes, new_bytes):
+    """Keep customer models outside the replaceable release tree on first install of a version."""
+    try:
+        old = tomllib.loads(previous_bytes.decode('utf-8')).get('policy', {})
+    except ValueError as error:
+        print(f'robot-sync-config: invalid old TOML, using package defaults: {error}', file=sys.stderr)
+        return new_bytes
+    text = new_bytes.decode('utf-8')
+    policy = tomllib.loads(text).get('policy')
+    if not isinstance(old, dict) or not isinstance(policy, dict):
+        return new_bytes
+    keep = {}
+    for key in (*POLICY_DEFAULTS, 'handstand', 'hop_stable'):
+        value = old.get(key)
+        if not isinstance(value, str) or not value or value == policy.get(key):
+            continue
+        if value.lower() == 'none':
+            if key not in ('walk', 'roller'):
+                keep[key] = value
+            continue
+        path = Path(value)
+        # current changes during OTA. Never pin a live binding to a prunable release.
+        if not path.is_absolute() or path.is_relative_to(CURRENT) or path.is_relative_to(CURRENT.parent / 'releases'):
+            continue
+        try:
+            available = path.is_file() and path.stat().st_size > 0
+        except (ValueError, OSError):
+            available = False
+        if available:
+            keep[key] = value
+        else:
+            print(f'robot-sync-config: {key} unavailable at {value!r}, using package default', file=sys.stderr)
+    if not keep:
+        return new_bytes
+    # Only edit scalar policy bindings. Do not import older bus, IMU or motion settings.
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, line in enumerate(lines) if re.fullmatch(r'\s*\[policy\]\s*(?:#.*)?', line.rstrip()))
+    missing = keep.copy()
+    for i in range(start + 1, len(lines)):
+        if re.match(r'\s*\[', lines[i]):
+            break
+        key = lines[i].partition('=')[0].strip()
+        if key in missing:
+            lines[i] = f'{key} = {json.dumps(missing.pop(key), ensure_ascii=False)}\n'
+    lines[start + 1:start + 1] = [f'{k} = {json.dumps(v, ensure_ascii=False)}\n' for k, v in missing.items()]
+    merged = ''.join(lines)
+    if tomllib.loads(merged)['policy'] != {**policy, **keep}:
+        raise ValueError('Could not preserve custom policy bindings')
+    return merged.encode()
+
+
+def read_state(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f'Refusing non-regular state file: {path}')
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    try:
+        state = json.loads(raw)
+        configs = state['configs']
+        if (not isinstance(configs, dict) or '' not in configs or state['active'] not in configs
+                or not isinstance(state.get('immutable', False), bool)
+                or (state['pending'] is not None and not isinstance(state['pending'], str))):
+            raise ValueError('invalid configuration state')
+        for key, entry in configs.items():
+            if key and not Path(key).is_absolute():
+                raise ValueError('invalid release path')
+            if entry is not None:
+                if type(entry['mode']) is not int or not 0 <= entry['mode'] <= 0o777:
+                    raise ValueError('invalid file mode')
+                entry['text'].encode('utf-8')
+        return state
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        # Copy first. A failed save leaves the original evidence intact.
+        damaged = path.with_suffix(path.suffix + '.damaged')
+        if not damaged.exists():
+            atomic_write(damaged, raw, 0o600)
+        print(f'robot-sync-config: damaged {path} ({error}), recovering', file=sys.stderr)
+        return None
 
 
 def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False):
@@ -69,28 +160,37 @@ def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False)
     with (state_path.parent / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
 
+        mirror = state_path.with_suffix('.backup.json')
+
         def save(state):
-            atomic_write(state_path, json.dumps(state, ensure_ascii=False).encode('utf-8'), 0o600)
+            data = json.dumps(state, ensure_ascii=False).encode('utf-8')
+            atomic_write(state_path, data, 0o600)
+            atomic_write(mirror, data, 0o600)
 
         if prepare:
             # The preinstall cwd is the verified staging tree. Reject bad TOML before any swap.
             tomllib.loads(Path('deploy/robotd.toml').read_text(encoding='utf-8'))
-            if not state_path.exists():
-                previous = str(current.resolve()) if current.exists() else ''
+        target = str(current.resolve(strict=True)) if not prepare or current.exists() else ''
+        state = read_state(state_path)
+        if state is None:
+            state = read_state(mirror)
+            if state is None:
+                # With no trustworthy history, preserve the live configuration. Never
+                # guess a historical version or replay an unrelated backup over it.
                 original = snapshot(config)
-                save({'active': previous, 'pending': None,
-                      'immutable': is_immutable(config),
-                      'configs': {'': original, previous: original}})
-            else:
-                state = json.loads(state_path.read_text(encoding='utf-8'))
-                # Keep the recorded protection if a previous attempt lost power after unlocking.
-                if state['pending'] is None:
-                    state['immutable'] = is_immutable(config)
-                    save(state)
+                if original is not None and not prepare:
+                    tomllib.loads(original['text'])
+                active = target if original is not None or prepare else ''
+                state = {'active': active, 'pending': None, 'immutable': is_immutable(config),
+                         'configs': {'': original, active: original}}
+            save(state)
+        if prepare:
+            # Keep the recorded protection if a previous attempt lost power after unlocking.
+            if state['pending'] is None:
+                state['immutable'] = is_immutable(config)
+                save(state)
             return
 
-        state = json.loads(state_path.read_text(encoding='utf-8'))
-        target = str(current.resolve(strict=True))
         if state['active'] == target and state['pending'] is None:
             return  # Ordinary restarts must preserve edits made with robotctl configure.
 
@@ -99,6 +199,8 @@ def synchronize(config=CONFIG, current=CURRENT, state_path=STATE, prepare=False)
             candidate = snapshot(source) if source.exists() else state['configs']['']
             if candidate is not None:
                 tomllib.loads(candidate['text'])
+                if source.exists() and state['pending'] is None and config.is_file():
+                    candidate['text'] = merge_policy_bindings(config.read_bytes(), candidate['text'].encode()).decode()
             state['configs'][target] = candidate
         if state['pending'] is None:
             state['configs'][state['active']] = snapshot(config)

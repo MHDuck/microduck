@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +77,99 @@ class ConfigUpdateTests(unittest.TestCase):
                      patch.object(sync.os, 'replace', side_effect=guarded_replace)]:
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_shipped_policy_defaults_match_installed_files_and_model_worker(self):
+        policy = tomllib.loads((ROOT / 'deploy/robotd.toml').read_text(encoding='utf-8'))['policy']
+        worker = importlib.util.spec_from_file_location('model_worker', ROOT / 'APP/board/duck_app_server.py')
+        module = importlib.util.module_from_spec(worker)
+        worker.loader.exec_module(module)
+        self.assertEqual(module.DEFAULT_MODELS, sync.POLICY_DEFAULTS)
+        for slot, name in sync.POLICY_DEFAULTS.items():
+            self.assertEqual(Path(policy[slot]).name, name)
+            self.assertTrue((ROOT / 'policies' / name).is_file())
+
+    def test_missing_or_malformed_primary_does_not_block_restart_upgrade_or_rollback(self):
+        original = self.config.read_bytes()
+        for raw in (None, b'{', b'{}', b'\xff', b'{"active":"","pending":null,"configs":{"":{}}}'):
+            with self.subTest(raw=raw):
+                self.state.parent.mkdir(exist_ok=True)
+                self.state.unlink(missing_ok=True)
+                self.state.with_suffix('.backup.json').unlink(missing_ok=True)
+                if raw:
+                    self.state.write_bytes(raw)
+                self.apply()
+                self.assertEqual(self.config.read_bytes(), original)
+                self.state.write_bytes(b'{')
+                self.apply(prepare=True)
+                self.assertTrue(self.state.with_suffix('.json.damaged').exists())
+                self.switch(self.new)
+                self.apply()
+                self.state.unlink()
+                self.switch(self.old)
+                self.apply()
+                self.assertEqual(self.config.read_bytes(), original)
+
+    def test_mirror_keeps_pending_relock_and_old_config(self):
+        self.protected_config()
+        original = self.config.read_bytes()
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.fail_attr = '+i'
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply()
+        self.state.write_bytes(b'{')
+        self.fail_attr = None
+        self.switch(self.old)
+        self.apply()
+        self.assertTrue(self.protection)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_custom_policy_paths_survive_update_and_rollback(self):
+        custom = self.root / '我的步态 test.onnx'
+        custom.write_bytes(b'customer')
+        original = (f'[policy]\nwalk = "{custom}"\nroller = "/absent/old.onnx"\n'
+                    'stand = "none"\n[bus]\nport = "old"\n').encode()
+        self.config.write_bytes(original)
+        shipped = (ROOT / 'deploy/robotd.toml').read_bytes()
+        (self.new / 'deploy/robotd.toml').write_bytes(shipped)
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.apply()
+        expected = tomllib.loads(shipped.decode())
+        expected['policy'].update(walk=str(custom), stand='none')
+        self.assertEqual(tomllib.loads(self.config.read_text()), expected)
+        self.switch(self.old)
+        self.apply()
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_ota_with_interrupted_model_library_keeps_new_configuration(self):
+        library = self.root / 'web-models'
+        library.mkdir()
+        previous = b'[policy]\nwalk = "/previous/walk.onnx"\n'
+        self.config.write_bytes(previous)
+        (library / 'model-before-apply.toml').write_bytes(previous)
+        marker = library / 'transaction.json'
+        marker.write_bytes(b'\xff' * 91)
+        tested = (ROOT / 'deploy/robotd.toml').read_bytes()
+        (self.new / 'deploy/robotd.toml').write_bytes(tested)
+        self.apply(prepare=True)
+        self.switch(self.new)
+        self.apply()
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.config.read_bytes(), tested)
+        worker = (ROOT / 'APP/board/duck_app_server.py').read_text(encoding='utf-8')
+        run = subprocess.run([sys.executable, '-I', '-B', '-c', worker, '--simulate',
+                              '--data', str(library), '--config', str(self.config),
+                              '--model-request', 'list'], input=b'{}', capture_output=True, check=True, timeout=10)
+        reply = json.loads(run.stdout)
+        self.assertEqual(reply['status'], 200, reply)
+        self.assertNotIn('recovery', reply['body'])
+        self.assertFalse(marker.exists())
+        self.assertEqual((library / 'transaction.interrupted.json').read_bytes(), b'\xff' * 91)
+        self.assertEqual(self.config.read_bytes(), tested)
+        self.switch(self.old)
+        self.apply()
+        self.assertEqual(self.config.read_bytes(), previous)
 
     def test_immutable_config_can_upgrade_and_rollback_with_protection_restored(self):
         self.protected_config()

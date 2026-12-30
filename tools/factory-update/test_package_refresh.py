@@ -40,6 +40,7 @@ class PackageRefreshTests(unittest.TestCase):
         (output / 'version.toml').write_text(f'version = "{version}"\n', encoding='utf-8')
         (output / 'speech').mkdir()
         for name in ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
+                     'bin/updaterd', 'bin/robotctl', 'scripts/robot-sync-config', 'scripts/duck_app_server.py',
                      'bin/voiced', 'systemd/voiced.service'):
             path = output / name
             path.parent.mkdir(exist_ok=True)
@@ -70,21 +71,17 @@ class PackageRefreshTests(unittest.TestCase):
             packager.package(self.artifact, self.apk, other)
         self.assertEqual(other.with_suffix('.zip').read_bytes(), b'keep ZIP')
 
-    def test_refresh_removes_stale_files_and_backs_up_the_edited_directory_and_zip(self):
+    def test_refresh_removes_stale_files_and_keeps_no_old_kit_or_zip(self):
         self.previous_kit()
         self.package(replace=True)
         self.assertEqual((self.output / 'bin' / 'robotd').read_text(), '0.10.7')
         self.assertFalse((self.output / 'manually-edited.txt').exists())
-        backups = list(self.backups.iterdir())
-        self.assertEqual(len(backups), 1)
-        self.assertRegex(backups[0].name, r'^\d{8}-\d{6}-\d{6}-')
-        self.assertEqual((backups[0] / self.output.name / 'manually-edited.txt').read_text(), 'preserve me')
-        self.assertEqual((backups[0] / self.archive.name).read_bytes(), self.previous_zip)
+        self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.archive])
         with zipfile.ZipFile(self.archive) as archive:
             self.assertEqual(archive.read('MicroDuck-Factory/bin/robotd'), b'0.10.7')
             self.assertNotIn('MicroDuck-Factory/manually-edited.txt', archive.namelist())
         self.package(replace=True)
-        self.assertEqual(len(list(self.backups.iterdir())), 2)
+        self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.archive])
 
     def test_failed_unpack_or_validation_leaves_old_kit_untouched(self):
         self.previous_kit()
@@ -119,6 +116,34 @@ class PackageRefreshTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'ZIP rename failed'):
                 self.package(replace=True)
         self.assert_previous_intact()
+        self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.archive])
+
+    def test_failed_restore_leaves_originals_for_manual_recovery(self):
+        self.previous_kit()
+        rename = Path.rename
+
+        def fail_install_and_restore(source, target):
+            if target == self.archive:
+                raise OSError('ZIP destination locked')
+            return rename(source, target)
+
+        with patch.object(Path, 'rename', fail_install_and_restore):
+            with self.assertRaisesRegex(RuntimeError, 'restore errors') as raised:
+                self.package(replace=True)
+        saved, = self.output.parent.glob('.factory-previous-*')
+        self.assertIn(str(saved), str(raised.exception))
+        self.assertEqual((saved / self.archive.name).read_bytes(), self.previous_zip)
+        self.assertEqual((self.output / 'manually-edited.txt').read_text(), 'preserve me')
+
+    def test_unrelated_zip_cannot_be_discarded(self):
+        self.output.parent.mkdir()
+        with zipfile.ZipFile(self.archive, 'w') as archive:
+            archive.writestr('important.txt', b'keep')
+        original = self.archive.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'factory-kit markers'):
+            self.package(replace=True)
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertFalse(self.output.exists())
 
     def test_sources_inside_previous_kit_are_staged_before_replacement(self):
         self.previous_kit()
@@ -128,9 +153,8 @@ class PackageRefreshTests(unittest.TestCase):
         self.package(replace=True)
         self.assertEqual((self.output / 'bin' / 'robotd').read_text(), '0.10.7')
         self.assertEqual(self.apk.read_bytes(), b'new APK')
-        saved = next(self.backups.iterdir()) / self.output.name
-        self.assertEqual((saved / 'daemon.tar.zst').read_text(), '0.10.7')
-        self.assertEqual((saved / 'APK' / self.apk.name).read_bytes(), b'new APK')
+        self.assertFalse(self.artifact.exists())
+        self.assertCountEqual(self.output.parent.iterdir(), [self.output, self.archive])
 
     def test_dangerous_roots_source_overlap_and_unrelated_directory_are_rejected(self):
         for output in (Path.cwd(), Path.home(), self.root, self.template):
@@ -166,7 +190,7 @@ class PackageRefreshTests(unittest.TestCase):
             self.package(replace=True)
         self.assertEqual(self.apk.read_bytes(), b'new APK')
 
-    def test_symlink_backup_directory_cannot_redirect_old_files(self):
+    def test_refresh_ignores_legacy_backup_symlink(self):
         self.previous_kit()
         elsewhere = self.root / 'elsewhere'
         elsewhere.mkdir()
@@ -174,9 +198,8 @@ class PackageRefreshTests(unittest.TestCase):
             self.backups.symlink_to(elsewhere, target_is_directory=True)
         except OSError:
             self.skipTest('Symlink creation is unavailable')
-        with self.assertRaisesRegex(ValueError, 'symlink'):
-            self.package(replace=True)
-        self.assert_previous_intact()
+        self.package(replace=True)
+        self.assertTrue(self.backups.is_symlink())
         self.assertEqual(list(elsewhere.iterdir()), [])
 
 

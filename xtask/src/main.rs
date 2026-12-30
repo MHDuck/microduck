@@ -914,11 +914,16 @@ mod tests {
             let text = std::fs::read_to_string(root.join(workflow))
                 .unwrap_or_else(|e| panic!("{workflow}: {e}"));
             for unit in &units {
-                let expected = format!("=systemd/{unit}");
+                let folder = if unit == "voiced.service" {
+                    "systemd/auxiliary"
+                } else {
+                    "systemd"
+                };
+                let expected = format!("={folder}/{unit}");
                 assert!(
                     text.contains(&expected),
                     "{workflow} does not package {unit}, but install.sh installs it. \
-                     Add:  --include \"<crate>/systemd/{unit}=systemd/{unit}\""
+                     Add:  --include \"<crate>/systemd/{unit}={folder}/{unit}\""
                 );
             }
         }

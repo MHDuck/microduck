@@ -141,7 +141,7 @@ pub async fn check(
                 %expected,
                 "still running the release it had before the update; restarting it now"
             );
-            if let Err(e) = restart(systemctl, &unit).await {
+            if let Err(e) = crate::engine::try_restart(systemctl, &unit).await {
                 tracing::error!(unit = %unit, error = %e, "could not restart it");
                 verdict = Verdict::RestartFailed;
             }
@@ -173,22 +173,6 @@ pub async fn check(
 fn running_release(unit: &str) -> Option<semver::Version> {
     let service = unit.strip_suffix(".service").unwrap_or(unit);
     proto::read_identity(service)?.release()
-}
-
-async fn restart(systemctl: &str, unit: &str) -> Result<(), String> {
-    let mut command = tokio::process::Command::new(systemctl);
-    command.arg("restart").arg(unit);
-    let status = crate::spawn::retrying_busy(&mut command)
-        .await
-        .map_err(|e| e.to_string())?
-        .wait()
-        .await
-        .map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(status.to_string())
-    }
 }
 
 #[cfg(test)]

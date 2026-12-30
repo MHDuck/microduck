@@ -40,6 +40,10 @@ class FactoryEntrypointTests(unittest.TestCase):
         self.payload = {
             'version.toml': b'version = "9.8.7"\n',
             'bin/robotd': b'fixture robotd',
+            'bin/updaterd': b'fixture updaterd',
+            'bin/robotctl': b'fixture robotctl',
+            'scripts/robot-sync-config': b'fixture sync',
+            'scripts/duck_app_server.py': b'fixture companion',
             'bin/mediad': b'fixture mediad',
             'bin/voiced': b'fixture voiced',
             'systemd/voiced.service': b'[Service]\nExecStart=/opt/robot/voice/bin/voiced\n',
@@ -155,6 +159,18 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         self.assert_inputs_preserved()
         self.assertTrue(self.archive.is_file())
 
+    def test_ota_voice_unit_layout_and_required_recovery_files(self):
+        self.payload['systemd/auxiliary/voiced.service'] = self.payload.pop('systemd/voiced.service')
+        self.write_artifact()
+        self.assert_ok(self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk))
+        self.assertTrue((self.output / 'systemd/voiced.service').is_file())
+        for name in ('scripts/robot-sync-config', 'scripts/duck_app_server.py', 'bin/updaterd'):
+            with self.subTest(name=name), patch.dict(self.payload, {name: b''}):
+                self.write_artifact()
+                result = self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+
     def test_missing_model_service_unit_blocks_factory_package(self):
         del self.payload['systemd/configd.service']
         self.write_artifact()
@@ -181,21 +197,18 @@ shutil.copyfile(os.environ['FACTORY_TEST_ARTIFACT'], output / 'daemon-9.8.7.tar.
         self.assertFalse(self.output.exists())
         self.assertFalse(self.builder_log.exists())
 
-    def test_refresh_preserves_edits_in_backup_and_reads_inputs_inside_old_kit(self):
+    def test_refresh_discards_old_kit_after_reading_inputs_inside_it(self):
         self.assert_ok(self.run_entrypoint('--artifact', self.artifact, '--apk', self.apk))
-        self.write('dist/MicroDuck-Factory/工厂手动修改.txt', b'preserve factory edits')
+        self.write('dist/MicroDuck-Factory/工厂手动修改.txt', b'stale factory edits')
         old_artifact = self.output / 'input archive.tar.zst'
         shutil.copyfile(self.artifact, old_artifact)
         old_apk = self.output / 'APK' / self.apk.name
-        old_files, old_zip = self.snapshot_kit()
         result = self.run_entrypoint('--artifact', old_artifact, '--apk', old_apk)
         self.assert_ok(result)
-        backups = list(self.backups.iterdir())
-        self.assertEqual(len(backups), 1)
-        backup = backups[0]
-        for name, data in old_files.items():
-            self.assertEqual((backup / self.output.name / name).read_bytes(), data)
-        self.assertEqual((backup / self.archive.name).read_bytes(), old_zip)
+        self.assertFalse(self.backups.exists())
+        self.assertFalse(list(self.output.parent.glob('.factory-*')))
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertEqual(archive.read('MicroDuck-Factory/bin/robotd'), b'fixture robotd')
         self.assertFalse((self.output / '工厂手动修改.txt').exists())
         self.assertFalse(old_artifact.exists())
         self.assertEqual(old_apk.read_bytes(), b'fixture APK')

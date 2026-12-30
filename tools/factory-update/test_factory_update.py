@@ -1,5 +1,7 @@
 import importlib.util
 import base64
+import errno
+import fcntl
 import io
 import json
 import os
@@ -25,9 +27,30 @@ installer = load('factory_installer', ROOT / 'Install-Board.py')
 packager = load('factory_packager', ROOT / 'package.py')
 
 
+class HealthTests(unittest.TestCase):
+    def test_unknown_hardware_mode_is_not_an_invalid_model(self):
+        reason = '运动模式未确认，请托稳鸭子并卸力，按实际硬件重新选择 walk 或 roller'
+        replies = [{'healthy': False, 'reason': 'starting'}, {'unavailable': reason}, {'mode': 'unknown'},
+                   {'healthy': False, 'degraded': True, 'reason': reason}, {'unavailable': reason}, {'mode': 'unknown'}]
+        with patch.object(installer, 'rpc', side_effect=replies) as rpc, patch.object(installer, 'report') as logs:
+            installer.wait_robot('socket', True)
+            self.assertEqual(rpc.call_count, 6)
+            self.assertIn('尚未验收运动', logs.call_args.args[0])
+
+    def test_read_only_policy_probe_rejects_unavailable_and_allows_hardware_diagnostics(self):
+        with patch.object(installer, 'rpc', side_effect=[{'healthy': False}, {'unavailable': 'bad model'}]):
+            with self.assertRaisesRegex(installer.PolicyUnavailable, 'bad model'):
+                installer.wait_robot('socket', True)
+        with patch.object(installer, 'rpc', side_effect=[{'healthy': False, 'degraded': True}, {}]) as rpc, \
+                patch.object(installer, 'report') as logs:
+            installer.wait_robot('socket', True)
+            self.assertEqual([c.args[1] for c in rpc.call_args_list], ['robot.health', 'robot.subscribe'])
+            self.assertIn('degraded', logs.call_args.args[0])
+
+
 class FactoryTests(unittest.TestCase):
     QUICK_FILES = ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
-                   'deploy/robotd.toml', 'scripts/keyboard-control.py', 'policies/custom.onnx')
+                   'deploy/robotd.toml', 'scripts/keyboard-control.py', 'scripts/robot-sync-config', 'policies/custom.onnx')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -56,6 +79,7 @@ class FactoryTests(unittest.TestCase):
         self.write(self.upload / 'tools/servo-web/server.py', '# current servo web')
         self.write(self.upload / 'scripts/servo-web-launcher.py', '# launcher')
         self.write(self.upload / 'scripts/keyboard-control.py', '# keyboard')
+        self.write(self.upload / 'scripts/robot-sync-config', (ROOT.parents[1] / 'scripts/robot-sync-config').read_text())
         self.write(self.release / 'bin/robotd', 'old robotd')
         self.write(self.release / 'policies/custom.onnx', 'old ONNX')
         self.locks = {self.config, self.release / 'bin/robotd', self.release / 'policies/custom.onnx'}
@@ -68,6 +92,7 @@ class FactoryTests(unittest.TestCase):
         self.start_patch(patch.object(installer, 'is_immutable', side_effect=lambda p: p in self.locks))
         self.start_patch(patch.object(installer, 'set_immutable', side_effect=self.set_lock))
         self.services = self.start_patch(patch.object(installer, 'systemctl', side_effect=self.systemctl))
+        self.wait_robot = self.start_patch(patch.object(installer, 'wait_robot'))
         self.start_patch(patch.object(installer.subprocess, 'run'))
         original_copy = installer.copy_atomic
 
@@ -113,6 +138,12 @@ class FactoryTests(unittest.TestCase):
         for name in self.QUICK_FILES:
             self.write(quick / name, (self.upload / name).read_text())
         return quick
+
+    def install_default_models(self):
+        import runpy
+        shared = runpy.run_path(str(self.upload / 'scripts/robot-sync-config'))
+        for filename in shared['POLICY_DEFAULTS'].values():
+            self.write(self.release / 'policies' / filename, 'retained board model')
 
     def voice_upload(self):
         self.write(self.upload / 'bin/voiced', 'new voiced')
@@ -246,7 +277,7 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(json.loads(installer.VOICE_CONFIG.read_bytes()), result)
         installer.device_mac.assert_not_called()
 
-    def test_voice_incomplete_or_invalid_identity_fails_before_stop(self):
+    def test_incomplete_voice_package_is_rejected_but_bad_identity_is_isolated(self):
         self.voice_upload()
         self.states['mediad.service'] = 'active'
         self.write(self.upload / 'bin/voiced', '')
@@ -254,10 +285,23 @@ class FactoryTests(unittest.TestCase):
             installer.apply(self.upload, {})
         self.write(self.upload / 'bin/voiced', 'ok')
         self.write(installer.LEGACY_VOICE, '{"device_id":"unknown-device"}')
-        with self.assertRaisesRegex(RuntimeError, 'Invalid device_id'):
-            installer.apply(self.upload, {})
-        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+        installer.apply(self.upload, {})
+        self.assertIn('XiaoZhi skipped', installer.LOG_FILE.read_text())
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'new robotd')
+        self.assertFalse(any(installer.VOICE in e for e in self.events))
         self.assertFalse(installer.VOICE_CONFIG.exists())
+        self.write(installer.VOICE_CONFIG, '{')
+        installer.install_voice_only(self.upload / 'bin/voiced', self.upload / 'systemd/voiced.service')
+        self.assertEqual(installer.VOICE_CONFIG.read_text(), '{')
+        self.assertFalse(installer.VOICE_BIN.exists())
+        installer.device_mac.assert_not_called()
+        for fields in ({}, {'ws_url': 'bad', 'ws_token': 'private', 'playback_device': 'default'},
+                       {'ws_url': 'wss://example.org/', 'ws_token': 'private', 'playback_device': 'default', 'extra': 1}):
+            binding = json.dumps(dict(fields, device_id='known', client_id='known-client'))
+            self.write(installer.VOICE_CONFIG, binding)
+            installer.install_voice_only(self.upload / 'bin/voiced', self.upload / 'systemd/voiced.service')
+            self.assertEqual(installer.VOICE_CONFIG.read_text(), binding)
+            self.assertFalse(installer.VOICE_BIN.exists())
 
     def test_voice_check_failure_undoes_fresh_install_and_enable(self):
         self.voice_upload()
@@ -277,7 +321,8 @@ class FactoryTests(unittest.TestCase):
         self.voice_upload()
         self.write(self.unit_dir / installer.VOICE, 'old service')
         self.write(installer.VOICE_BIN, 'old binary')
-        original = '{"device_id":"existing","client_id":"old","access_key":"obsolete"}'
+        original = json.dumps(dict(device_id='existing', client_id='old', access_key='obsolete',
+                                   ws_url='wss://example.org/', ws_token='private', playback_device='default'))
         self.write(installer.VOICE_CONFIG, original)
         self.states[installer.VOICE] = 'active'
         self.services.side_effect = lambda *a: 'enabled' if 'UnitFileState' in a else self.systemctl(*a)
@@ -312,6 +357,154 @@ class FactoryTests(unittest.TestCase):
         self.assertIn('[2/7] Stopping robot services', log)
         self.assertIn('policies/custom.onnx -> ', log)
         self.assertIn('[7/7] Update complete', log)
+
+    def test_quick_retries_failed_controller_but_preserves_stopped_clients(self):
+        self.states.update({'robotd.service': 'failed', 'mediad.service': 'inactive', 'configd.service': 'failed'})
+        installer.apply(self.quick_upload(), {}, quick=True)
+        starts = [c.args[-1] for c in self.services.call_args_list if c.args[0] == 'start']
+        self.assertEqual(starts, ['robotd.service', 'configd.service'])
+        self.wait_robot.assert_called_once()
+
+    def test_force_kill_after_unlock_then_retry_restores_services_and_protection(self):
+        self.states.update({'robotd.service': 'active', 'mediad.service': 'active', 'padd.service': 'inactive'})
+        initial_locks = self.locks.copy()
+        with patch.object(installer, 'copy_atomic', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertFalse(self.locks)
+        self.states.update({'robotd.service': 'inactive', 'mediad.service': 'inactive'})
+        self.services.reset_mock()
+        installer.apply(self.quick_upload(), {}, quick=True)
+        starts = [c.args[-1] for c in self.services.call_args_list if c.args[0] == 'start']
+        self.assertEqual(starts, ['robotd.service', 'mediad.service'])
+        self.assertEqual(self.locks, initial_locks)
+        self.wait_robot.assert_called_once()
+        self.assertFalse((self.backups / '.microduck-direct-pending.json').exists())
+
+    def test_corrupt_install_record_does_not_prevent_repair(self):
+        pending = self.backups / '.microduck-direct-pending.json'
+        pending.write_bytes(b'{')
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual(pending.with_name(pending.name + '.previous').read_bytes(), b'{')
+        self.assertFalse(pending.exists())
+
+    def test_quick_restart_failure_rolls_back_and_allows_retry(self):
+        self.states['robotd.service'] = 'active'
+        self.wait_robot.side_effect = [installer.PolicyUnavailable('unloadable model'), None]
+        with self.assertRaisesRegex(RuntimeError, 'unloadable model.*Restored'):
+            installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'old robotd')
+        self.assertIn(self.config, self.locks)
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'new robotd')
+
+    def test_local_policy_retained_or_falls_back_only_after_load_failure(self):
+        self.install_default_models()
+        self.states['robotd.service'] = 'active'
+        custom = self.root / 'local' / '自训 模型.onnx'
+        self.write(custom, 'customer model')
+        original = f'[policy]\nwalk = "{custom}"\n'
+        package = f'[policy]\nwalk = "{self.current}/policies/custom.onnx"\n'
+        self.write(self.config, original)
+        self.write(self.upload / 'deploy/robotd.toml', package)
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual(self.config.read_text(), original)
+        self.wait_robot.side_effect = [installer.PolicyUnavailable('bad ONNX'), None]
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual(self.config.read_text(), package)
+        self.assertIn('Retrying packaged policy', installer.LOG_FILE.read_text())
+        self.assertEqual((installer.LOG_FILE.parent / self.config.relative_to('/')).read_text(), original)
+        self.assertEqual(custom.read_text(), 'customer model')
+        self.assertIn(self.config, self.locks)
+
+    def test_missing_configured_policy_stops_before_service_changes(self):
+        self.write(self.upload / 'deploy/robotd.toml', f'[policy]\nwalk = "{self.current}/policies/missing.onnx"\n')
+        with self.assertRaisesRegex(RuntimeError, 'policy.walk'):
+            installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+
+    def test_named_policy_failure_preserves_unrelated_customer_bindings(self):
+        self.install_default_models()
+        custom = self.root / 'customer' / 'walk.onnx'
+        stand = custom.with_name('customer stand.onnx')
+        self.write(custom, 'bad walk')
+        self.write(stand, 'good stand')
+        self.write(self.config, f'[policy]\nwalk = "{custom}"\nstand = "{stand}"\n')
+        default = self.current / 'policies/custom.onnx'
+        self.write(self.upload / 'deploy/robotd.toml', f'[policy]\nwalk = "{default}"\nstand = "none"\n')
+        self.states['robotd.service'] = 'active'
+        self.wait_robot.side_effect = [installer.PolicyUnavailable(f'loading {custom}: failed'), None]
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual(self.config.read_text(), f'[policy]\nwalk = "{default}"\nstand = "{stand}"\n')
+        self.assertEqual(self.wait_robot.call_count, 2)
+
+    def test_omitted_policy_binding_checks_the_shipped_default(self):
+        self.write(self.upload / 'deploy/robotd.toml', '[policy]\nenabled = true\n')
+        with self.assertRaisesRegex(RuntimeError, 'policy.walk'):
+            installer.apply(self.quick_upload(), {}, quick=True)
+        self.install_default_models()
+        installer.apply(self.quick_upload(), {}, quick=True)
+
+    def test_known_app_runtime_overrides_are_migrated_with_args_and_immutable_protection(self):
+        robot = self.unit_dir / 'robotd.service.d/90-duck-app-runtime.conf'
+        media = self.unit_dir / 'mediad.service.d/90-duck-app-runtime.conf'
+        old = '[Service]\nExecStart=\nExecStart=/opt/duck-app/bin/robotd --socket /run/robotd.sock\n'
+        self.write(robot, old)
+        self.write(media, '[Service]\nExecStart=\nExecStart=/opt/duck-app/bin/mediad\n'
+                   'StateDirectory=duck-audio\nStateDirectoryMode=0750\n')
+        self.locks.add(robot)
+        self.services.side_effect = lambda *args: ('path=/opt/duck-app/bin/robotd ;'
+                                                   if 'ExecStart' in args else self.systemctl(*args))
+        installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertEqual(robot.read_text(), old.replace('/opt/duck-app', str(self.current)))
+        self.assertIn('StateDirectoryMode=0750', media.read_text())
+        self.assertIn(robot, self.locks)
+        self.assertEqual((installer.LOG_FILE.parent / robot.relative_to('/')).read_text(), old)
+        self.write(robot, old + 'Environment=CUSTOM=1\n')
+        with self.assertRaisesRegex(RuntimeError, 'Custom APP service override'):
+            installer.apply(self.quick_upload(), {}, quick=True)
+        self.assertTrue(robot.read_text().endswith('Environment=CUSTOM=1\n'))
+
+    def test_ota_can_migrate_app_runtime_without_reacquiring_update_lock(self):
+        robot = self.unit_dir / 'robotd.service.d/90-duck-app-runtime.conf'
+        self.write(robot, '[Service]\nExecStart=\nExecStart=/opt/duck-app/bin/robotd\n')
+        args = ['installer', '--migrate-app-runtime', str(self.unit_dir)]
+        with patch.object(installer.sys, 'argv', args), patch.object(installer.signal, 'signal'):
+            installer.main()
+        self.assertIn(f'ExecStart={self.current}/bin/robotd', robot.read_text())
+        self.assertFalse(any(c.args[0] in ('start', 'stop') for c in self.services.call_args_list))
+
+    def test_no_space_preflight_and_full_log_do_not_strand_services(self):
+        self.states['configd.service'] = 'active'
+        with patch.object(installer.shutil, 'disk_usage') as disk:
+            disk.return_value.free = 0
+            with self.assertRaisesRegex(RuntimeError, 'Insufficient space'):
+                installer.apply(self.upload, {})
+        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+        original = Path.open
+        def full_log(path, *args, **kwargs):
+            if path.name == 'update.log':
+                raise OSError(errno.ENOSPC, 'simulated log full')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'open', full_log), patch.object(installer, 'verify_installed',
+                side_effect=OSError(errno.ENOSPC, 'simulated disk full')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated disk full.*Restored'):
+                installer.apply(self.upload, {})
+        self.assertIn(('systemctl', 'start', '--job-mode=ignore-requirements', 'configd.service'), self.events)
+        self.assertEqual((self.release / 'bin/robotd').read_text(), 'old robotd')
+
+    def test_personal_and_factory_use_ota_and_model_locks(self):
+        updater = self.root / 'etc/updater.toml'
+        self.write(updater, f'state_dir = "{self.root}"\n[component.daemon]\ninstall_dir = "{self.current.parent}"\n')
+        for personal in (True, False):
+            for path, expected in [(self.root / 'update.lock', 'Another update'),
+                                   (self.config.parent / '.duck-model.lock', 'model update')]:
+                with self.subTest(personal=personal, path=path), path.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    args = ['installer', str(self.upload)] + (['--personal'] if personal else [])
+                    with patch.object(installer, 'UPDATER', updater), patch.object(installer.sys, 'argv', args), \
+                            patch.object(installer.signal, 'signal'), self.assertRaisesRegex(RuntimeError, expected):
+                        installer.main()
+        self.assertFalse(self.services.called)
 
     def test_copy_failure_restores_content_and_original_locks(self):
         original = installer.copy_atomic
@@ -413,7 +606,7 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), (quick / 'deploy/robotd.toml').read_bytes())
         self.assertEqual((self.unit_dir / 'configd.service').read_text(), 'new configd unit')
         self.assertEqual(self.locks, before_locks)
-        calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
+        calls = [call.args for call in self.services.call_args_list if call.args[0] not in ('show', 'is-active')]
         self.assertEqual(calls, [
             ('stop', 'padd.service', 'mediad.service', 'configd.service'), ('stop', 'robotd.service'),
             ('daemon-reload',),
@@ -448,7 +641,8 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.locks, before_locks)
         calls = [call.args for call in self.services.call_args_list if call.args[0] != 'show']
         self.assertEqual(calls, [('stop', installer.SERVO_WEB), ('daemon-reload',),
-                                 ('start', '--job-mode=ignore-requirements', installer.SERVO_WEB)])
+                             ('start', '--job-mode=ignore-requirements', installer.SERVO_WEB),
+                             ('is-active', installer.SERVO_WEB)])
         self.assertLess(self.events.index(('systemctl', 'stop', installer.SERVO_WEB)),
                         self.events.index(('copy', self.installed_web / 'server.py')))
 
@@ -527,13 +721,13 @@ class FactoryTests(unittest.TestCase):
         unit_text = '[Service]\nExecStart=/opt/robot/daemon/current/bin/configd --allow-user btd,mediad\n'
         self.write(self.upload / 'systemd/configd.service', unit_text)
         self.write(self.upload / 'systemd/sysusers.d/robot.conf', 'g robot -\n')
-        self.write(self.upload / 'scripts/robot-sync-config', '#!/bin/sh\nexit 0\n')
+        self.write(self.upload / 'scripts/robot-sync-config', 'def merge_policy_bindings(before, after): return after\n')
         before_locks = set(self.locks)
         installer.apply(self.upload, {})
         self.assertEqual(unit.read_text(), unit_text)
         self.assertEqual((self.release / 'systemd/configd.service').read_text(), unit_text)
         self.assertEqual((self.sysusers_dir / 'robot.conf').read_text(), 'g robot -\n')
-        self.assertEqual((self.sbin_dir / 'robot-sync-config').read_text(), '#!/bin/sh\nexit 0\n')
+        self.assertEqual((self.sbin_dir / 'robot-sync-config').read_bytes(), (self.upload / 'scripts/robot-sync-config').read_bytes())
         self.assertEqual(self.config.read_text(), 'value = "manually edited"\n')
         self.assertEqual(self.locks, before_locks)
         events = self.events
@@ -636,6 +830,10 @@ class PackageTests(unittest.TestCase):
                                     env=dict(os.environ, HOME=directory), capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertIn(b'fixture installer completed', result.stdout)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            result = subprocess.run(['sh', '-c', remote], input=b'\nfixture-password\nshort',
+                                    env=dict(os.environ, HOME=directory), capture_output=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_tar_traversal_is_rejected(self):

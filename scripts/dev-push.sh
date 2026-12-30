@@ -545,7 +545,7 @@ cargo run -p xtask -- package \
     --include "btd/systemd/sysusers.d/btd.conf=systemd/sysusers.d/btd.conf" \
     --include "padd/systemd/padd.service=systemd/padd.service" \
     --include "padd/systemd/sysusers.d/padd.conf=systemd/sysusers.d/padd.conf" \
-    --include "voiced/systemd/voiced.service=systemd/voiced.service" \
+    --include "voiced/systemd/voiced.service=systemd/auxiliary/voiced.service" \
     --include "tools/factory-update/Install-Board.py=scripts/setup-voiced.py" \
     --include "docs/robot/app-xiaozhi-protocol.md=docs/robot/app-xiaozhi-protocol.md" \
     --include "mediad/systemd/mediad.service=systemd/mediad.service" \

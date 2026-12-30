@@ -35,6 +35,43 @@ UNIT_DIR=/etc/systemd/system
 SYSUSERS_DIR=/usr/lib/sysusers.d
 SBIN_DIR=/usr/local/sbin
 
+install_unit() (
+    src=$1
+    dest=$2
+    mode=${3:-644}
+    stage_file() {
+        if [ "$src" = "-" ]; then
+            cat > "$staged" && chmod "$mode" "$staged"
+        else
+            install -m "$mode" "$src" "$staged"
+        fi
+    }
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        attrs=$(lsattr -d -- "$dest")
+        case ${attrs%% *} in
+            *i*)
+                staged=$(mktemp "${dest}.XXXXXX")
+                restore_unit() {
+                    status=$?
+                    chattr +i -- "$dest" || status=1
+                    rm -f -- "$staged" || status=1
+                    exit "$status"
+                }
+                trap restore_unit EXIT
+                trap 'exit 1' HUP INT TERM
+                stage_file || exit 1
+                chattr -i -- "$dest" || exit 1
+                mv -f -- "$staged" "$dest" || exit 1
+                exit 0
+                ;;
+        esac
+    fi
+    staged=$(mktemp "${dest}.XXXXXX")
+    trap 'rm -f -- "$staged"' EXIT
+    stage_file || exit 1
+    mv -f -- "$staged" "$dest"
+)
+
 # Hooks run with the release directory as their working directory.
 
 if [ -f scripts/setup-servo-web-ota.py ]; then
@@ -43,24 +80,21 @@ fi
 
 if [ -f deploy/robotd.toml ] && [ -f scripts/robot-sync-config ]; then
     mkdir -p "$SBIN_DIR"
-    install -m 755 scripts/robot-sync-config "$SBIN_DIR/.robot-sync-config.new"
-    mv -f "$SBIN_DIR/.robot-sync-config.new" "$SBIN_DIR/robot-sync-config"
+    install_unit scripts/robot-sync-config "$SBIN_DIR/robot-sync-config" 755
     # Both daemons read robotd.toml. Persistent drop-ins also restore it when an old
     # updater rolls back to a release that predates configuration delivery.
     for service in robotd mediad; do
         mkdir -p "$UNIT_DIR/$service.service.d"
         # Only this root-owned preparation command needs to escape mediad's user/filesystem sandbox.
-        printf '[Service]\nExecStartPre=+/usr/local/sbin/robot-sync-config\n' \
-            > "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf.new"
-        mv -f "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf.new" \
-            "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf"
+        printf '[Service]\nExecStartPre=+/usr/local/sbin/robot-sync-config\n' |
+            install_unit - "$UNIT_DIR/$service.service.d/50-ota-robotd-config.conf"
     done
     "$SBIN_DIR/robot-sync-config"
 fi
 
 if [ -f scripts/robot-vision ]; then
     mkdir -p "$SBIN_DIR"
-    install -m 755 scripts/robot-vision "$SBIN_DIR/robot-vision"
+    install_unit scripts/robot-vision "$SBIN_DIR/robot-vision" 755
 fi
 
 # The recovery scripts, copied out for the same reason as the units below and one more: they are what
@@ -70,7 +104,7 @@ fi
 for script in robot-rescue robot-boot-check; do
     [ -f "scripts/${script}" ] || continue
     mkdir -p "$SBIN_DIR"
-    install -m 755 "scripts/${script}" "${SBIN_DIR}/${script}" \
+    install_unit "scripts/${script}" "${SBIN_DIR}/${script}" 755 \
         || echo "postinstall: cannot install ${script}; the board keeps the previous copy" >&2
 done
 
@@ -105,7 +139,7 @@ if [ -d systemd/sysusers.d ]; then
     for conf in systemd/sysusers.d/*.conf; do
         [ -f "$conf" ] || continue
         mkdir -p "$SYSUSERS_DIR"
-        install -m 644 "$conf" "${SYSUSERS_DIR}/$(basename "$conf")" \
+        install_unit "$conf" "${SYSUSERS_DIR}/$(basename "$conf")" \
             || { echo "postinstall: cannot install $(basename "$conf")" >&2; exit 1; }
     done
     if command -v systemd-sysusers >/dev/null 2>&1; then
@@ -115,10 +149,19 @@ if [ -d systemd/sysusers.d ]; then
     fi
 fi
 
+if [ -f "$UNIT_DIR/robotd.service.d/90-duck-app-runtime.conf" ] ||
+   [ -f "$UNIT_DIR/mediad.service.d/90-duck-app-runtime.conf" ]; then
+    python3 -I scripts/setup-voiced.py --migrate-app-runtime "$UNIT_DIR"
+fi
+
 # The voice installer handles the account, per-board identity, immutable files,
 # restart and local status check. It must run after mediad's group is created.
-if [ -f bin/voiced ] || [ -f systemd/voiced.service ]; then
-    python3 -I scripts/setup-voiced.py --voice-only bin/voiced systemd/voiced.service
+# Legacy updaters restart all top-level systemd/*.service files with [Install].
+# Keep the optional unit under its dedicated installer's control on those boards too.
+voice_unit=systemd/auxiliary/voiced.service
+[ -f "$voice_unit" ] || voice_unit=systemd/voiced.service
+if [ -f bin/voiced ] || [ -f "$voice_unit" ]; then
+    python3 -I scripts/setup-voiced.py --voice-only bin/voiced "$voice_unit"
 fi
 
 # The unit files themselves.
@@ -126,32 +169,6 @@ fi
 # Overwritten rather than merged, matching what `install.sh` does: the unit file belongs to the
 # release, and the supported way to customise one is a drop-in under
 # /etc/systemd/system/<unit>.d/, which this does not touch.
-install_unit() (
-    src=$1
-    dest=$2
-    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
-        attrs=$(lsattr -d -- "$dest")
-        case ${attrs%% *} in
-            *i*)
-                staged=$(mktemp "${dest}.XXXXXX")
-                restore_unit() {
-                    status=$?
-                    chattr +i -- "$dest" || status=1
-                    rm -f -- "$staged" || status=1
-                    exit "$status"
-                }
-                trap restore_unit EXIT
-                trap 'exit 1' HUP INT TERM
-                install -m 644 "$src" "$staged"
-                chattr -i -- "$dest"
-                mv -f -- "$staged" "$dest"
-                exit 0
-                ;;
-        esac
-    fi
-    install -m 644 "$src" "$dest"
-)
-
 units=""
 companion=/opt/duck-app/duck_app_server.py
 if [ -f scripts/duck_app_server.py ] && [ -f "$companion" ] && [ ! -L "$companion" ]; then

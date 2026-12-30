@@ -386,7 +386,7 @@ public final class MainActivity extends Activity {
                     final boolean stopOnly = method.equals("POST") && isControl && command != null && Arrays.asList("stop", "release").contains(command.optString("kind"));
                     if (!method.equals("GET") && !stopOnly && !foreground) throw new IllegalStateException("控制已暂停，请回到前台重新操作");
                     if (isPower) {
-                        if (!method.equals("POST") || command == null || !Arrays.asList("reboot", "shutdown").contains(command.optString("action"))) throw new IllegalArgumentException("电源操作无效");
+                        if (!method.equals("POST") || command == null || !Arrays.asList("reboot", "shutdown", "confirm_idle").contains(command.optString("action"))) throw new IllegalArgumentException("电源操作无效");
                         if (!foreground) throw new IllegalStateException("请回到前台重新确认电源操作");
                         cancelPhoneSpeech("正在执行电源操作，已取消本次语音");
                         motionEpoch++; manualHeld = false;
@@ -413,7 +413,7 @@ public final class MainActivity extends Activity {
                     getPreferences(MODE_PRIVATE).edit().putString("settings-" + serial, r.getJSONObject("value").toString()).apply();
                     answer(r, DuckBle.obj("ok", true), null); break;
                 case "loadSettings": answer(r, new JSONObject(getPreferences(MODE_PRIVATE).getString("settings-" + serial, "{}")), null); break;
-                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.39", "android", Build.VERSION.RELEASE), null); break;
+                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.40", "android", Build.VERSION.RELEASE), null); break;
                 case "pickUpload": {
                     if (uploadRequest != null) throw new IllegalStateException("已有文件正在选择或上传");
                     String kind = r.getString("kind");
@@ -495,7 +495,8 @@ public final class MainActivity extends Activity {
         try { connection = selectedRoute.open(url); }
         catch (Exception error) { throw selectedRoute.failure(operation + "网络连接", url.toString(), error); }
         connection.setConnectTimeout(5000);
-        connection.setReadTimeout(diagnostics ? 3000 : webLibrary && method.equals("GET") ? 5000
+        connection.setReadTimeout(diagnostics ? 3000 : webModels && method.equals("GET") ? 18000
+                : webLibrary && method.equals("GET") ? 5000
                 : path.equals("/api/models/apply") ? (webModels ? 210000 : 120000) : path.equals("/api/control") ? 1500 : 30000);
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod(method);

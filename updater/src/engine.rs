@@ -357,6 +357,10 @@ impl Engine {
         faults: Faults,
     ) -> Result<Self, Error> {
         let journal = Journal::open(&config.state_dir, LOG_CAPACITY)?;
+        if let Err(error) = UpdateLock::open(&config.state_dir) {
+            // Read-only diagnostics still have to work on a full or read-only filesystem.
+            tracing::error!(%error, "could not prepare the shared update lock");
+        }
         let boot_counter = BootCounter::open(&config.state_dir);
         let pins = Pins::open(&config.state_dir);
         Ok(Self {
@@ -1437,20 +1441,17 @@ impl Engine {
             rec.finish(&failed);
             return failed;
         }
+        // Once the link moved, a restart failure requires the same recovery as a failed probe.
         rec.phase(Phase::Applying, None);
-        if let Err(e) = self
-            .run_apply_action(&cfg.on_apply, &store.release_dir(to), rec)
-            .await
-        {
-            let _ = self.boot_counter.confirm(component);
-            let failed = Err(e);
-            rec.finish(&failed);
-            return failed;
+        let gate = async {
+            self.run_apply_action(&cfg.on_apply, &store.release_dir(to), rec)
+                .await?;
+            rec.phase(Phase::HealthGate, None);
+            let verdict = self.health_gate(cfg).await;
+            record_gate(rec, &verdict);
+            verdict
         }
-
-        rec.phase(Phase::HealthGate, None);
-        let gate = self.health_gate(cfg).await;
-        record_gate(rec, &gate);
+        .await;
 
         let outcome = match gate {
             Ok(_) => {
@@ -1617,6 +1618,10 @@ impl Engine {
     /// logged rather than returned, for the same reason the scheduling is: this must never be a
     /// reason to refuse to serve.
     pub async fn reconcile_running_units(&self) -> Vec<crate::reconcile::Finding> {
+        let Ok(Some(_lock)) = UpdateLock::try_acquire(&self.config.state_dir) else {
+            tracing::warn!("update lock unavailable, skipping startup restarts");
+            return Vec::new();
+        };
         let mut findings = Vec::new();
 
         for name in self.config.components.keys() {
@@ -1646,6 +1651,7 @@ impl Engine {
     }
 
     pub async fn recover_on_start(&mut self) -> Result<Vec<ApplyResult>, Error> {
+        let _lock = UpdateLock::try_acquire(&self.config.state_dir)?.ok_or(Error::Busy)?;
         for name in self.config.components.keys().cloned().collect::<Vec<_>>() {
             if let Ok(store) = self.store(&name) {
                 let _ = store.clean_staging();
@@ -1684,6 +1690,17 @@ impl Engine {
                 self.boot_counter.confirm(&pending.component)?;
                 continue;
             };
+
+            // A crash between arming and swapping can leave a trial for a version
+            // that never went live. A recovered copy can also predate a manual repair.
+            let store = self.store(&pending.component)?;
+            if let Some(current) = store.current()?
+                && current != pending.version
+            {
+                tracing::warn!(%current, trial = %pending.version, "clearing a superseded update trial");
+                self.boot_counter.confirm(&pending.component)?;
+                continue;
+            }
 
             // **The budget decides when to ask; the robot decides whether to revert.**
             //
@@ -1743,8 +1760,6 @@ impl Engine {
                 "pending update never confirmed healthy; reverting"
             );
 
-            let store = self.store(&pending.component)?;
-
             // Its own run, and not a continuation of the apply that armed the trial — because it
             // is one. That apply ended when `updaterd` restarted itself, minutes and a reboot ago,
             // and its transcript says so by having no ending. This is the verdict arriving, and it
@@ -1795,7 +1810,10 @@ impl Engine {
                 .rollback_to(&pending.component, &cfg, &store, target.as_ref(), &rec)
                 .await?;
 
-            let reason = format!("never reported healthy across {} boots", pending.boots);
+            let reason = format!(
+                "{} never reported healthy across {} boots",
+                pending.version, pending.boots
+            );
 
             let outcome = match reverted {
                 Some(reverted) => ApplyResult::RolledBack {
@@ -1814,29 +1832,9 @@ impl Engine {
                 },
             };
 
-            rec.finish(&Ok(outcome.clone()));
-
-            let logged = LogEntry {
-                at: now_unix(),
-                component: ComponentId::new(pending.component.clone()),
-                from: Some(pending.version.clone()),
-                to: match &outcome {
-                    ApplyResult::RolledBack { reverted_to, .. } => reverted_to.clone(),
-                    _ => None,
-                },
-                outcome: match &outcome {
-                    ApplyResult::Stuck { reason, .. } => Outcome::Aborted {
-                        reason: reason.clone(),
-                    },
-                    _ => Outcome::RolledBack {
-                        reason: reason.clone(),
-                    },
-                },
-                run: rec.run(),
-            };
-            if let Err(e) = self.journal.append(&logged) {
-                tracing::error!(error = %e, "could not write the update log");
-            }
+            let result = Ok(outcome.clone());
+            rec.finish(&result);
+            self.record(&pending.component, pending.previous, &result, rec.run());
 
             outcomes.push(outcome);
         }
@@ -2882,6 +2880,9 @@ fn units_shipped(release_dir: &Path, configured: &[String]) -> Vec<String> {
     }
 
     units.extend(configured.iter().cloned());
+    // The voice installer manages /opt/robot/voice independently, including a quarantined
+    // identity. Retrying here would also start voice during rollback or startup reconciliation.
+    units.retain(|unit| !matches!(unit.as_str(), "voiced" | "voiced.service"));
 
     // Sorted so the restart order is the same on every board and in every test, and deduplicated
     // because the config and the release will usually name the same daemons.
@@ -2968,7 +2969,7 @@ async fn restart_one(systemctl: &str, unit: &str) -> Result<(), Error> {
 /// Named, because the caller restarts up to six of them and the bare message — systemd's own
 /// "Job for X.service failed because the control process exited" wrapped in "restart failed" —
 /// reached the update log without ever saying which unit the job was for.
-async fn try_restart(systemctl: &str, unit: &str) -> Result<(), Error> {
+pub(crate) async fn try_restart(systemctl: &str, unit: &str) -> Result<(), Error> {
     let mut c = tokio::process::Command::new(systemctl);
     c.arg("restart").arg(unit);
     run_systemctl(c, &format!("restarting {unit}")).await
@@ -3299,6 +3300,13 @@ esac
             vec!["configd".to_owned(), "robotd".to_owned()],
             "the exclusions must hold against both sources"
         );
+    }
+
+    #[test]
+    fn independently_managed_voice_is_not_restarted_even_if_configured() {
+        let release = release_shipping(&["robotd", "voiced"]);
+        let named = vec!["voiced".to_owned(), "voiced.service".to_owned()];
+        assert_eq!(units_shipped(release.path(), &named), ["robotd"]);
     }
 
     /// A rollback to a release predating the `systemd/` directory has to keep working, and the

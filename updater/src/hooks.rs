@@ -174,7 +174,11 @@ pub async fn run(
 
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    text.truncate(MAX_OUTPUT);
+    let mut end = MAX_OUTPUT.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 
     if !output.status.success() {
         return Err(Error::Hook {
@@ -252,6 +256,25 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_partial_multibyte_character_at_the_output_limit_does_not_abort_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        write_hook(
+            dir.path(),
+            HookKind::PostInstall,
+            &format!("#!/bin/sh\nprintf '%{}s中' ''\n", MAX_OUTPUT - 1),
+        );
+        let result = run(
+            dir.path(),
+            HookKind::PostInstall,
+            &ctx(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.output.len(), MAX_OUTPUT - 1);
     }
 
     /// Most releases have no hook; that must be success, not a failure.

@@ -30,6 +30,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whole-request timeout for small JSON/metadata fetches.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Also bound the gap between a successful connect and the first response headers.
+/// The per-chunk timer cannot run until send() has returned.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Longest gap between two chunks of a download before we call it stalled.
 ///
 /// Deliberately not a total deadline: a legitimately slow download of a large model
@@ -140,6 +144,17 @@ pub async fn download_to(
     accept: Option<&str>,
     progress: &ProgressSink,
 ) -> Result<u64, Error> {
+    download_with_header_timeout(client, url, dest, accept, progress, HEADER_TIMEOUT).await
+}
+
+async fn download_with_header_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    accept: Option<&str>,
+    progress: &ProgressSink,
+    header_timeout: Duration,
+) -> Result<u64, Error> {
     let mut last_error = None;
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
@@ -149,7 +164,7 @@ pub async fn download_to(
             tracing::info!(url, already, attempt, "resuming download");
         }
 
-        match attempt_download(client, url, dest, already, accept, progress).await {
+        match attempt_download(client, url, dest, already, accept, progress, header_timeout).await {
             Ok(total) => return Ok(total),
             Err(e) => {
                 let retry = e.retry;
@@ -198,6 +213,7 @@ async fn attempt_download(
     resume_from: u64,
     accept: Option<&str>,
     progress: &ProgressSink,
+    header_timeout: Duration,
 ) -> Result<u64, AttemptError> {
     let mut request = client.get(url);
     if resume_from > 0 {
@@ -207,9 +223,16 @@ async fn attempt_download(
         request = request.header(reqwest::header::ACCEPT, accept);
     }
 
-    let response = request.send().await.map_err(|e| {
-        AttemptError::transient(Error::Network(format!("GET {url}: {}", e.without_url())))
-    })?;
+    let response = tokio::time::timeout(header_timeout, request.send())
+        .await
+        .map_err(|_| {
+            AttemptError::transient(Error::Network(format!(
+                "GET {url}: no response headers within {header_timeout:?}"
+            )))
+        })?
+        .map_err(|e| {
+            AttemptError::transient(Error::Network(format!("GET {url}: {}", e.without_url())))
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -380,6 +403,50 @@ mod tests {
     #[test]
     fn client_builds() {
         assert!(client().is_ok());
+    }
+
+    #[tokio::test]
+    async fn retries_a_connection_that_never_sends_headers() {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let attempt = requests.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if attempt == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    "complete"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("artifact");
+        let (progress, _rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            download_with_header_timeout(
+                &client().unwrap(),
+                &url,
+                &dest,
+                None,
+                &progress,
+                Duration::from_millis(250),
+            ),
+        )
+        .await
+        .expect("header timeout did not fire")
+        .unwrap();
+        task.abort();
+        assert_eq!(std::fs::read(dest).unwrap(), b"complete");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
     #[test]

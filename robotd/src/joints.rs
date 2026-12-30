@@ -154,6 +154,14 @@ impl Joints {
             ));
         }
     }
+    /// A timeout while the bus is still opening drops the receiver. Cancel
+    /// only that abandoned request, never a calibration already touching IO.
+    pub fn discard_abandoned_calibration(&self) {
+        let mut s = self.inner.lock().unwrap();
+        if matches!(&s.calibration, Some(Calibration::Pending(reply)) if reply.is_closed()) {
+            s.calibration = None;
+        }
+    }
     pub fn calibrating(&self) -> bool {
         self.inner.lock().unwrap().calibration.is_some()
     }

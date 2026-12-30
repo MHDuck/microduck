@@ -1,8 +1,9 @@
 //! Local-only model maintenance. mediad supplies a bounded JSON body after the
 //! READY handshake; PINs and model bytes never pass through the generic RPC logger.
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
+use std::io;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::UCred;
-use tokio::sync::Semaphore;
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use super::Service;
@@ -34,6 +36,8 @@ struct Header {
 pub(super) struct ModelRequests {
     mediad_uid: Option<u32>,
     permit: Arc<Semaphore>,
+    admission: AsyncMutex<(String, Instant)>,
+    stopping: AtomicBool,
     failed_pins: Mutex<VecDeque<Instant>>,
 }
 
@@ -62,8 +66,59 @@ impl ModelRequests {
         Self {
             mediad_uid,
             permit: Arc::new(Semaphore::new(1)),
+            admission: AsyncMutex::new((String::new(), Instant::now())),
+            stopping: AtomicBool::new(false),
             failed_pins: Mutex::new(VecDeque::new()),
         }
+    }
+
+    // The IPC listener may have gone away while a detached worker owns a
+    // stopped robotd. Keep the runtime alive until it finishes or rolls back.
+    pub(super) async fn drain(&self) -> bool {
+        self.stopping.store(true, Ordering::Release);
+        // Worker deadline 220 s plus 3 s for kill, systemd TimeoutStopSec 240 s.
+        matches!(
+            timeout(Duration::from_secs(228), self.permit.acquire()).await,
+            Ok(Ok(_))
+        )
+    }
+
+    async fn admit(&self, op: &str) -> Result<OwnedSemaphorePermit, Value> {
+        // Allow one waiter behind a list query. Never queue a second mutation
+        // behind a write: it might execute after the operator left the screen.
+        let mut active = self
+            .admission
+            .try_lock()
+            .map_err(|_| error(409, "模型库正在处理排队请求，请稍后刷新"))?;
+        let permit = match self.permit.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) if active.0 == "list" => {
+                // mediad allows five seconds for READY.
+                timeout(Duration::from_secs(2), self.permit.clone().acquire_owned())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| error(409, "模型库正在读取列表，请稍后刷新"))?
+            }
+            Err(_) => {
+                let activity = match active.0.as_str() {
+                    "apply" => "切换模型或恢复配置",
+                    "upload" => "接收或校验模型",
+                    "delete" => "删除模型",
+                    _ => "处理其他请求",
+                };
+                let seconds = active.1.elapsed().as_secs();
+                return Err(error(
+                    409,
+                    &format!("模型库正在{activity}，已用 {seconds} 秒。请稍后刷新，无需重复提交"),
+                ));
+            }
+        };
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(error(503, "配置服务正在停止"));
+        }
+        *active = (op.to_owned(), Instant::now());
+        Ok(permit)
     }
 
     fn authorize(
@@ -131,23 +186,31 @@ impl ModelRequests {
         if let Err(refusal) = self.authorize(service, peer, &header) {
             return Ok(refusal);
         }
-        let Ok(permit) = self.permit.clone().try_acquire_owned() else {
-            return Ok(error(409, "模型维护正在进行"));
+        let permit = match self.admit(&header.op).await {
+            Ok(permit) => permit,
+            Err(refusal) => return Ok(refusal),
         };
-        writer.write_all(b"READY\n").await?;
-        writer.flush().await?;
+        timeout(Duration::from_secs(5), async {
+            writer.write_all(b"READY\n").await?;
+            writer.flush().await
+        })
+        .await??;
         let mut body = vec![0; header.length];
-        match timeout(Duration::from_secs(30), reader.read_exact(&mut body)).await {
+        let seconds = if header.op == "upload" { 30 } else { 5 };
+        match timeout(Duration::from_secs(seconds), reader.read_exact(&mut body)).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => return Ok(error(400, "模型请求数据不完整")),
             Err(_) => return Ok(error(408, "接收模型请求超时")),
         }
 
+        if self.stopping.load(Ordering::Acquire) {
+            return Ok(error(503, "配置服务正在停止"));
+        }
         // The worker owns the permit until Python exits. A disconnected client or an
         // expired reply deadline must never cancel a stopped-robot transaction.
-        let work = tokio::task::spawn_blocking(move || {
+        let work = tokio::spawn(async move {
             let _permit = permit;
-            run_worker(&header.op, &body)
+            run_worker(&header.op, &body).await
         });
         Ok(match timeout(Duration::from_secs(180), work).await {
             Ok(Ok(Ok(result))) => result,
@@ -161,21 +224,34 @@ impl ModelRequests {
     }
 }
 
-fn run_worker(op: &str, body: &[u8]) -> io::Result<Value> {
+async fn run_worker(op: &str, body: &[u8]) -> io::Result<Value> {
+    // A stuck child must not own the only permit forever. Give rollback longer
+    // than the client's 180 s reply deadline, within systemd's 240 s stop budget.
+    let seconds = match op {
+        "apply" => 220,
+        "list" => 12,
+        _ => 25,
+    };
+    run_script(SCRIPT, op, body, Duration::from_secs(seconds)).await
+}
+
+async fn run_script(script: &str, op: &str, body: &[u8], limit: Duration) -> io::Result<Value> {
     let mut child = Command::new("/usr/bin/python3")
-        .args(["-I", "-B", "-c", SCRIPT, "--model-request", op])
+        .args(["-I", "-B", "-c", script, "--model-request", op])
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let result = (|| {
-        child.stdin.take().unwrap().write_all(body)?;
+    let result = timeout(limit, async {
+        child.stdin.take().unwrap().write_all(body).await?;
         let mut output = Vec::new();
         child
             .stdout
             .take()
             .unwrap()
             .take(RESPONSE_LIMIT as u64 + 1)
-            .read_to_end(&mut output)?;
+            .read_to_end(&mut output)
+            .await?;
         if output.len() > RESPONSE_LIMIT {
             return Err(io::Error::other("model reply exceeded size limit"));
         }
@@ -187,23 +263,111 @@ fn run_worker(op: &str, body: &[u8]) -> io::Result<Value> {
         {
             return Err(io::Error::other("invalid model worker reply"));
         }
+        if !child.wait().await?.success() {
+            return Err(io::Error::other("model worker exited unsuccessfully"));
+        }
         Ok(result)
-    })();
-    if !child.wait()?.success() {
-        return Err(io::Error::other("model worker exited unsuccessfully"));
+    })
+    .await;
+    // A pipe error or an oversized reply can also leave a child blocked on I/O.
+    if !matches!(result, Ok(Ok(_))) {
+        let _ = timeout(Duration::from_secs(3), child.kill()).await;
     }
-    result
+    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "model worker deadline exceeded"))?
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn bundled_worker_rejects_malformed_json_without_accessing_model_files() {
+    #[tokio::test]
+    async fn settings_refresh_allows_one_waiter_and_never_replays_writes() {
+        let requests = ModelRequests::new(None);
+        let list = requests.admit("list").await.unwrap();
+        let mut waiting = Box::pin(requests.admit("apply"));
+        let short = Duration::from_millis(15);
+        assert!(timeout(short, &mut waiting).await.is_err());
+        assert_eq!(requests.admit("delete").await.unwrap_err()["status"], 409);
+        drop(list);
+        let apply = timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        for op in ["list", "apply", "upload", "delete"] {
+            let busy = requests.admit(op).await.unwrap_err();
+            assert_eq!(busy["status"], 409);
+            assert!(busy["body"]["error"].as_str().unwrap().contains("切换模型"));
+        }
+        drop(apply);
+        let upload = requests.admit("upload").await.unwrap();
+        let busy = requests.admit("apply").await.unwrap_err();
+        assert!(busy["body"]["error"].as_str().unwrap().contains("校验模型"));
+        drop(upload);
+        assert!(requests.drain().await);
+        assert_eq!(requests.admit("list").await.unwrap_err()["status"], 503);
+    }
+
+    #[tokio::test]
+    async fn abandoned_waiter_cannot_delay_another_request() {
+        let requests = ModelRequests::new(None);
+        let list = requests.admit("list").await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(10), requests.admit("apply"))
+                .await
+                .is_err()
+        );
+        drop(list);
+        assert!(requests.admit("list").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_detached_transaction() {
+        let requests = ModelRequests::new(None);
+        let permit = requests.permit.clone().try_acquire_owned().unwrap();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _permit = permit;
+            wait.await.unwrap();
+        });
+        let mut drain = Box::pin(requests.drain());
+        assert!(
+            timeout(Duration::from_millis(20), &mut drain)
+                .await
+                .is_err()
+        );
+        assert!(requests.stopping.load(Ordering::Acquire));
+        finish.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(2), drain).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stalled_worker_times_out_and_releases_permit() {
+        let requests = ModelRequests::new(None);
+        let permit = requests.permit.clone().try_acquire_owned().unwrap();
+        let work = tokio::spawn(async move {
+            let _permit = permit;
+            run_script(
+                "import time; time.sleep(30)",
+                "list",
+                b"{}",
+                Duration::from_millis(120),
+            )
+            .await
+        });
+        let error = timeout(Duration::from_secs(5), work)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(requests.permit.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn bundled_worker_rejects_malformed_json_without_accessing_model_files() {
         // Parsing happens before opening any board paths. Exercise the exact embedded
         // program, exec flags, stdin and stdout used on the board.
-        let reply = run_worker("list", b"not JSON").unwrap();
+        let reply = run_worker("list", b"not JSON").await.unwrap();
         assert_eq!(reply["status"], 400);
         assert_eq!(reply["body"]["ok"], false);
     }

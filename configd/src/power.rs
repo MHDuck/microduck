@@ -9,7 +9,14 @@
 //! root. It is a narrow, sandboxed root (see `systemd/configd.service`), and the alternative was
 //! installing a JS policy engine to authorise a single call.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static REBOOT_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn pending() -> bool {
+    REBOOT_PENDING.load(Ordering::Acquire)
+}
 
 /// Gap between answering and rebooting.
 ///
@@ -21,10 +28,14 @@ pub const REBOOT_DELAY: Duration = Duration::from_secs(3);
 
 /// Answer now, reboot shortly.
 pub fn schedule() {
+    if REBOOT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
     tokio::spawn(async {
         tokio::time::sleep(REBOOT_DELAY).await;
         tracing::warn!("rebooting now, as requested over IPC");
         if let Err(e) = reboot().await {
+            REBOOT_PENDING.store(false, Ordering::Release);
             // Nothing else to try: a failed reboot leaves the robot running, which is the safe
             // direction, but the reason must reach the journal or this looks like a call that was
             // silently ignored.

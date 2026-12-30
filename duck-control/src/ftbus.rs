@@ -2,15 +2,9 @@
 //!
 //! The `HD1910` speaks the vendor's `FT-HLS` framing, a Dynamixel-v1-style layout:
 //! `FF FF ID LEN INST PARAMS CHK` with `CHK = ~(ID + LEN + INST + PARAMS) & 0xFF` and
-//! multi-byte values little-endian. We reuse `rustypot`'s `Sts3215Controller` **purely as a
-//! transport layer** (`with_protocol_v1()`); its named register table differs from the
-//! HLS at 34/35/36, so **every address is a constant defined here** and only the raw-data
-//! methods (`sync_read_raw_data` / `sync_write_raw_data` / `read_raw_data` /
-//! `write_raw_data` / `ping`) are used. rustypot's proto-1 `sync_read` is exactly "send the
-//! 0x82 packet, then collect each id's reply frame in order", its `StatusPacketV1` checksum
-//! is `~(ID+LEN+ERR+DATA) == CHK` and its params slice is `data[5..3+LEN]` — all aligned
-//! with the FT-HLS spec, and a non-zero status byte is surfaced via `errors()` rather than
-//! treated as a frame failure.
+//! multi-byte values little-endian. Use rustypot v1 for individual transactions and group
+//! writes. The HD1910s can reply in a different order than requested, so `feedback` handles
+//! group reads and maps each verified status packet to its actual joint.
 //!
 //! The register addresses, units and conversion factors below are frozen against the
 //! vendor memory table (`feetech_hls_memtable.md`) and the RL-side analysis
@@ -31,11 +25,12 @@ use rustypot::DynamixelProtocolHandler;
 use serialport::{ClearBuffer, SerialPort};
 
 use crate::hardware::HD1910_FIRMWARE;
-use crate::imu::ImuData;
-use crate::io::{IoError, JointTargets, Result, RobotIo, Sensors, SlowSensors};
+use crate::io::{IoError, JointTargets, Result, RobotIo, Sensors, ServoReadFailure, SlowSensors};
 use crate::model::{
     BAUD_RATE, JOINT_IDS, JOINT_NAMES, MOUTH_CLOSED, MOUTH_INDEX, MOUTH_OPEN, NUM_JOINTS,
 };
+
+mod feedback;
 
 /// HLS register addresses (DEC), from the vendor memory table. The HLS's *named* register
 /// table differs from rustypot's STS3215 at 34/35/36, so these are the single source of
@@ -116,8 +111,7 @@ const MA_PER_CURRENT_COUNT: f64 = 6.5;
 /// Volts per voltage LSB (the byte is 0.1 V per count).
 const VOLTS_PER_VOLTAGE_COUNT: f64 = 0.1;
 
-/// Single-turn position range, 0..=4095. A count above this means BIT15 (the direction bit)
-/// is set and the servo is reporting a multi-turn value, which this build does not use.
+/// Single-turn position range. Larger magnitudes and signed values are both invalid.
 const MAX_POSITION_COUNT: u16 = 4095;
 
 /// BIT15 = direction bit for the signed (speed/current) registers; low 15 bits are magnitude.
@@ -284,9 +278,7 @@ fn decode_joint_block(block: &[u8]) -> Result<JointFeedback> {
     // Opposite current/PWM directions return power to the supply.
     let regenerating = (current & BIT15 != 0) != (load & (1 << 10) != 0);
 
-    let position_rad = position_to_rad(position).ok_or(IoError::Bus(format!(
-        "present position {position} out of single-turn range (multi-turn reported)"
-    )))?;
+    let position_rad = checked_position(position)?;
 
     Ok(JointFeedback {
         position_rad,
@@ -303,6 +295,26 @@ fn decode_joint_block(block: &[u8]) -> Result<JointFeedback> {
     })
 }
 
+fn checked_position(raw: u16) -> Result<f64> {
+    position_to_rad(raw).ok_or_else(|| {
+        // Match servo-web's sign/magnitude display. Never wrap or clamp feedback.
+        let signed = if raw & BIT15 != 0 {
+            -i32::from(raw & !BIT15)
+        } else {
+            i32::from(raw)
+        };
+        IoError::Bus(format!("位置 {signed}（原始值 {raw}）超出单圈范围 0–4095"))
+    })
+}
+
+fn servo_error(id: u8, error: IoError) -> IoError {
+    let detail = match error {
+        IoError::Bus(detail) => detail,
+        e => e.to_string(),
+    };
+    IoError::Servo { id, detail }
+}
+
 // ── startup / EEPROM assertion table ────────────────────────────────────────
 
 /// A register the bus asserts (and corrects) at startup.
@@ -317,9 +329,8 @@ pub struct RegisterExpectation {
 /// EEPROM registers asserted (and corrected) by [`FeetechIo::check_registers`].
 ///
 /// These live in the EEPROM range; correcting them requires opening the write lock
-/// (`reg::LOCK` = 0) and re-locking afterward. The SRAM registers that must be re-applied on
-/// every boot (mode/accel/goal_speed/torque_limit) are written by [`FeetechIo::apply_startup`]
-/// and are not listed here.
+/// (`reg::LOCK` = 0) and re-locking afterward. [`FeetechIo::apply_startup`] also
+/// checks the EEPROM mode before setting the volatile torque limit.
 ///
 /// **Voltage window is the HD1910 spec (4.0–8.4 V), not the 12 V HLS placeholders.**
 /// A 2S pack at 7.4 V would trip a 10 V minimum.
@@ -391,33 +402,43 @@ pub const HLS_EEPROM_EXPECTED: &[RegisterExpectation] = &[
 #[derive(Default)]
 struct ReadDiagnostics {
     next: usize,
+    group_error: Option<ServoReadFailure>,
     failures: [Option<String>; NUM_JOINTS],
 }
 
 impl ReadDiagnostics {
-    fn failures(&self) -> Vec<crate::io::ServoReadFailure> {
-        self.failures
+    fn failures(&self) -> Vec<ServoReadFailure> {
+        let probes = self
+            .failures
             .iter()
             .enumerate()
             .filter_map(|(joint, error)| {
-                error.as_ref().map(|detail| crate::io::ServoReadFailure {
+                error.as_ref().map(|detail| ServoReadFailure {
                     id: JOINT_IDS[joint],
                     detail: detail.clone(),
                 })
-            })
+            });
+        self.group_error
+            .iter()
+            .cloned()
+            .chain(probes.filter(|f| self.group_error.as_ref().is_none_or(|e| e.id != f.id)))
             .collect()
     }
 
     fn recovered(&mut self) {
         // Clear old faults, but keep the cursor so intermittent errors probe every joint.
+        self.group_error = None;
         self.failures.fill(None);
     }
 
-    fn diagnose(&mut self, mut probe: impl FnMut(u8) -> Result<()>) -> String {
-        // One read-only probe per failed tick bounds the extra delay to one transaction.
+    fn probe_next(&mut self, mut probe: impl FnMut(u8) -> Result<()>) {
         let joint = self.next;
         self.next = (joint + 1) % NUM_JOINTS;
         self.failures[joint] = probe(JOINT_IDS[joint]).err().map(|e| e.to_string());
+    }
+
+    fn diagnose(&mut self, probe: impl FnMut(u8) -> Result<()>) -> String {
+        self.probe_next(probe);
         let faults: Vec<_> = self
             .failures
             .iter()
@@ -436,20 +457,20 @@ impl ReadDiagnostics {
     }
 }
 
-fn sync_read_layout() -> ([u8; NUM_JOINTS], [usize; NUM_JOINTS]) {
-    let mut joints = std::array::from_fn(|joint| joint);
+fn sorted_ids() -> [u8; NUM_JOINTS] {
+    let mut ids = JOINT_IDS;
     // This HD1910 bus corrupts occasional ID 12 replies in policy order; ascending
     // requests passed the same read-only A/B test. Map replies back to policy order.
-    joints.sort_unstable_by_key(|&joint| JOINT_IDS[joint]);
-    (joints.map(|joint| JOINT_IDS[joint]), joints)
+    ids.sort_unstable();
+    ids
 }
 
 pub struct FeetechIo {
     protocol: DynamixelProtocolHandler,
     port: Box<dyn SerialPort>,
     read_ids: [u8; NUM_JOINTS],
-    /// Policy joint index for each block in a sorted sync-read response.
-    read_joints: [usize; NUM_JOINTS],
+    /// Full diagnostic sweeps are only allowed before the first good tick.
+    startup_failures: Option<u32>,
     /// Supply voltage per joint captured in the last tick's block. Zero until a read happens.
     last_volts: [f64; NUM_JOINTS],
     /// Case temperature per joint from the last tick's block.
@@ -480,12 +501,11 @@ impl FeetechIo {
     }
 
     fn with_port(port: Box<dyn SerialPort>) -> Self {
-        let (read_ids, read_joints) = sync_read_layout();
         Self {
             protocol: DynamixelProtocolHandler::v1(),
             port,
-            read_ids,
-            read_joints,
+            read_ids: sorted_ids(),
+            startup_failures: Some(0),
             last_volts: [0.0; NUM_JOINTS],
             last_temps_c: [0.0; NUM_JOINTS],
             read_diagnostics: ReadDiagnostics::default(),
@@ -494,42 +514,177 @@ impl FeetechIo {
         }
     }
 
+    fn read_feedback(&mut self) -> Result<Sensors> {
+        let blocks =
+            feedback::read::<{ TICK_READ_LEN as usize }>(self.port.as_mut(), &self.read_ids)?;
+        let mut sensors = Sensors::default();
+        let mut input_current_a = 0.0;
+        let mut input_current_abs_a = 0.0;
+        let mut volts = [0.0; NUM_JOINTS];
+        let mut temps = [0.0; NUM_JOINTS];
+        for (joint, block) in blocks.iter().enumerate() {
+            let fb = decode_joint_block(block).map_err(|e| servo_error(JOINT_IDS[joint], e))?;
+            sensors.positions[joint] = fb.position_rad;
+            sensors.velocities[joint] = fb.velocity_rad_s;
+            sensors.currents_ma[joint] = fb.current_ma;
+            input_current_a += fb.input_current_a;
+            input_current_abs_a +=
+                fb.current_ma / 1000.0 * (fb.load_percent / 100.0).min(1.0) + 0.021;
+            volts[joint] = fb.volts;
+            temps[joint] = fb.temp_c;
+        }
+        // Publish slow sensors only after the entire group has passed position checks.
+        self.last_volts = volts;
+        self.last_temps_c = temps;
+        sensors.input_current_a = Some(input_current_a);
+        sensors.input_current_abs_a = Some(input_current_abs_a);
+        Ok(sensors)
+    }
+
+    fn diagnose_feedback(&mut self, error: &IoError) {
+        // A failed group is never patched with individual or old samples. While waiting
+        // for the first frame, sweep the bus periodically, within one extra read budget.
+        // Once running, keep the existing one-probe limit on a dropped tick.
+        let sweep = self.startup_failures.as_mut().is_some_and(|n| {
+            *n = n.saturating_add(1);
+            n.is_multiple_of(3)
+        });
+        // Don't carry a previous probe failure into a new, identified fault.
+        // Keep the round-robin cursor, including when refreshing a full sweep.
+        if sweep || matches!(error, IoError::Servo { .. }) {
+            self.read_diagnostics.recovered();
+        }
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let mut probe = |id| feedback::probe(self.port.as_mut(), id, deadline);
+        let detail = self.read_diagnostics.diagnose(&mut probe);
+        tracing::debug!(%detail, "hls servo sync_read");
+        if sweep {
+            for _ in 1..NUM_JOINTS {
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(2) {
+                    break;
+                }
+                self.read_diagnostics.probe_next(&mut probe);
+            }
+        }
+        // A previous group error must not implicate an ID in the next failed frame.
+        self.read_diagnostics.group_error = match error {
+            IoError::Servo { id, detail } => Some(ServoReadFailure {
+                id: *id,
+                detail: detail.clone(),
+            }),
+            _ => None,
+        };
+    }
+
     /// Confirm every servo is present. One missing servo means a `sync_read` below would fail
     /// the whole transaction anyway, so it is better to say so at open.
     ///
     /// Only [`JOINT_IDS`]. [`crate::model::IMU_DXL_ID`] (200) is reserved for a later
     /// Feetech IMU node and is not pinged yet.
     fn ping_all(&mut self) -> Result<()> {
-        for &id in &JOINT_IDS {
-            let alive = self
-                .protocol
-                .ping(self.port.as_mut(), id)
-                .map_err(|e| IoError::Servo {
-                    id,
-                    detail: format!("ping: {e}"),
-                })?;
-            if !alive {
-                return Err(IoError::Servo {
-                    id,
-                    detail: "did not answer ping".into(),
-                });
+        let mut missing = Vec::new();
+        for id in self.read_ids {
+            match self.protocol.ping(self.port.as_mut(), id) {
+                Ok(true) => {}
+                Ok(false) => missing.push(id),
+                Err(e) => {
+                    tracing::debug!(id, error = %e, "servo ping failed");
+                    missing.push(id);
+                }
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // A service restart can inherit powered joints. Release only the devices
+        // that answered. Never unlock EEPROM on an incomplete bus.
+        for id in self.read_ids {
+            if !missing.contains(&id)
+                && let Err(e) = self.write_register(id, reg::TORQUE_ENABLE, &[0])
+            {
+                tracing::warn!(id, error = %e, "could not confirm torque off on incomplete bus");
+            }
+        }
+        Err(match missing.as_slice() {
+            &[id] => IoError::Servo {
+                id,
+                detail: "did not answer ping".into(),
+            },
+            ids if ids.len() == NUM_JOINTS => {
+                IoError::Bus(format!("{NUM_JOINTS} 颗舵机均未返回有效应答"))
+            }
+            ids => IoError::Bus(format!("未收到舵机 ID {ids:?} 的有效应答")),
+        })
     }
 
-    /// Write the operational registers this session needs. EEPROM persistence (angle limits,
-    /// voltages, baud, **mode**) is [`FeetechIo::check_registers`]; mode is also forced here
-    /// because a servo left in electric mode by `hls_control` must be a position servo
-    /// before the first tick, and register 33 is in the EEPROM window — writing it while
-    /// locked is a silent no-op.
-    fn apply_startup(&mut self) -> Result<()> {
-        for &id in &JOINT_IDS {
-            // Torque off before touching mode, matching `hls_control::set_mode`.
+    /// Response level 0 suppresses write ACKs. Only enter recovery after reading that
+    /// exact level and verifying torque is off. Normal missing ACKs still fail startup.
+    fn startup_torque_off(&mut self, id: u8) -> Result<()> {
+        let result = self.write_register(id, reg::TORQUE_ENABLE, &[0]);
+        if let Err(error) = result {
+            if !matches!(
+                self.read_register(id, reg::RESPONSE_LEVEL, 1).as_deref(),
+                Ok([0])
+            ) {
+                return Err(error);
+            }
+            self.expect_byte(id, reg::TORQUE_ENABLE, 0)?;
+            self.correct_eeprom(id, reg::RESPONSE_LEVEL, &[1], true)?;
+            // Demonstrate that normal acknowledged writes work again.
             self.write_register(id, reg::TORQUE_ENABLE, &[0])?;
-            self.write_register(id, reg::LOCK, &[0])?;
-            self.write_register(id, reg::MODE, &[MODE_SERVO])?;
-            self.write_register(id, reg::LOCK, &[1])?;
+            tracing::warn!(id, "restored HD1910 write acknowledgements");
+        }
+        self.expect_byte(id, reg::TORQUE_ENABLE, 0)
+    }
+
+    /// Always attempt to re-lock, even if the unlock ACK or verification was lost.
+    /// During response-level recovery readback is the only available confirmation.
+    fn correct_eeprom(&mut self, id: u8, addr: u8, want: &[u8], restoring_ack: bool) -> Result<()> {
+        let recovering = restoring_ack && addr == reg::RESPONSE_LEVEL && want == [1];
+        let change = (|| {
+            let unlock = self.write_register(id, reg::LOCK, &[0]);
+            if !recovering {
+                unlock?;
+            }
+            self.expect_byte(id, reg::LOCK, 0)?;
+            let write = self.write_register(id, addr, want);
+            if !recovering {
+                write?;
+            }
+            let got = self.read_register(id, addr, want.len() as u8)?;
+            if got != want {
+                return Err(IoError::Servo {
+                    id,
+                    detail: format!("寄存器 {addr} 写入未生效，读回 {got:?}，预期 {want:?}"),
+                });
+            }
+            Ok(())
+        })();
+        let lock = self.write_register(id, reg::LOCK, &[1]);
+        self.expect_byte(id, reg::LOCK, 1)?;
+        change?;
+        lock
+    }
+
+    /// Do not rewrite unchanged EEPROM mode on every startup retry.
+    fn apply_startup(&mut self) -> Result<()> {
+        let mut failure = None;
+        for &id in &JOINT_IDS {
+            if let Err(error) = self.startup_torque_off(id) {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        for &id in &JOINT_IDS {
+            if self.read_register(id, reg::LOCK, 1)? != [1] {
+                self.write_register(id, reg::LOCK, &[1])?;
+                self.expect_byte(id, reg::LOCK, 1)?;
+            }
+            if self.read_register(id, reg::MODE, 1)? != [MODE_SERVO] {
+                self.correct_eeprom(id, reg::MODE, &[MODE_SERVO], false)?;
+            }
             self.write_register(id, reg::TORQUE_LIMIT, &TORQUE_LIMIT_LSB.to_le_bytes())?;
         }
         Ok(())
@@ -537,12 +692,10 @@ impl FeetechIo {
 
     /// Assert — and correct — the EEPROM registers the control loop depends on.
     ///
-    /// Each corrected register requires the write lock to be open: unlock (`reg::LOCK` = 0),
-    /// compare/correct, then re-lock (`reg::LOCK` = 1). Returns how many needed fixing.
+    /// Open the write lock only around a correction. Returns how many needed fixing.
     pub fn check_registers(&mut self) -> Result<usize> {
         let mut fixed = 0;
         for &id in &JOINT_IDS {
-            self.write_register(id, reg::LOCK, &[0])?;
             for exp in HLS_EEPROM_EXPECTED {
                 let got = self.read_register(id, exp.addr, exp.len)?;
                 if got == exp.want {
@@ -555,41 +708,20 @@ impl FeetechIo {
                     want = ?exp.want,
                     "correcting HLS EEPROM register"
                 );
-                self.write_register(id, exp.addr, exp.want)?;
+                self.correct_eeprom(id, exp.addr, exp.want, false)?;
                 fixed += 1;
             }
-            self.write_register(id, reg::LOCK, &[1])?;
         }
         Ok(fixed)
     }
 
-    /// Present positions only — a lighter read than [`RobotIo::read`], used once at startup
-    /// to adopt the pose the robot is already in.
+    /// Position-only sample for the explicit init ramp, with the same ID checks as a tick.
     pub fn present_positions(&mut self) -> Result<[f64; NUM_JOINTS]> {
-        let blocks = self
-            .protocol
-            .sync_read(self.port.as_mut(), &self.read_ids, reg::PRESENT_POSITION, 2)
-            .map_err(|e| IoError::Bus(format!("read present positions: {e}")))?;
-        if blocks.len() != NUM_JOINTS {
-            return Err(IoError::ShortRead {
-                what: "present positions",
-                expected: NUM_JOINTS,
-                got: blocks.len(),
-            });
-        }
+        let blocks = feedback::read::<2>(self.port.as_mut(), &self.read_ids)?;
         let mut out = [0.0; NUM_JOINTS];
-        for (&joint, block) in self.read_joints.iter().zip(&blocks) {
-            if block.len() != 2 {
-                return Err(IoError::ShortRead {
-                    what: "present position block",
-                    expected: 2,
-                    got: block.len(),
-                });
-            }
-            let count = u16::from_le_bytes([block[0], block[1]]);
-            out[joint] = position_to_rad(count).ok_or(IoError::Bus(format!(
-                "present position {count} out of single-turn range"
-            )))?;
+        for (joint, block) in blocks.into_iter().enumerate() {
+            out[joint] = checked_position(u16::from_le_bytes(block))
+                .map_err(|e| servo_error(JOINT_IDS[joint], e))?;
         }
         Ok(out)
     }
@@ -693,12 +825,23 @@ impl FeetechIo {
     }
 
     fn read_register(&mut self, id: u8, addr: u8, len: u8) -> Result<Vec<u8>> {
-        self.protocol
+        let value = self
+            .protocol
             .read(self.port.as_mut(), id, addr, len)
             .map_err(|e| IoError::Servo {
                 id,
                 detail: format!("read reg {addr}: {e}"),
-            })
+            })?;
+        if value.len() != usize::from(len) {
+            return Err(IoError::Servo {
+                id,
+                detail: format!(
+                    "寄存器 {addr} 读回长度异常，期望 {len} 字节，收到 {} 字节",
+                    value.len()
+                ),
+            });
+        }
+        Ok(value)
     }
 
     fn write_register(&mut self, id: u8, addr: u8, data: &[u8]) -> Result<()> {
@@ -773,87 +916,17 @@ impl RobotIo for FeetechIo {
     }
 
     fn read(&mut self) -> Result<Sensors> {
-        let blocks = match self.protocol.sync_read(
-            self.port.as_mut(),
-            &self.read_ids,
-            TICK_READ_ADDR,
-            TICK_READ_LEN,
-        ) {
-            Ok(blocks) => {
+        match self.read_feedback() {
+            Ok(sample) => {
+                self.startup_failures = None;
                 self.read_diagnostics.recovered();
-                blocks
+                Ok(sample)
             }
             Err(error) => {
-                let detail = self.read_diagnostics.diagnose(|id| {
-                    let block = self
-                        .protocol
-                        .read(self.port.as_mut(), id, TICK_READ_ADDR, TICK_READ_LEN)
-                        .map_err(|e| IoError::Bus(e.to_string()))?;
-                    if block.len() != TICK_READ_LEN as usize {
-                        return Err(IoError::ShortRead {
-                            what: "individual feedback block",
-                            expected: TICK_READ_LEN as usize,
-                            got: block.len(),
-                        });
-                    }
-                    Ok(())
-                });
-                let detail = format!("hls servo sync_read: {error}; {detail}");
-                return Err(
-                    match error.downcast_ref::<rustypot::CommunicationErrorKind>() {
-                        Some(rustypot::CommunicationErrorKind::IncorrectId(expected, _)) => {
-                            IoError::Servo {
-                                id: *expected,
-                                detail,
-                            }
-                        }
-                        _ => IoError::Bus(detail),
-                    },
-                );
+                self.diagnose_feedback(&error);
+                Err(error)
             }
-        };
-
-        if blocks.len() != NUM_JOINTS {
-            return Err(IoError::ShortRead {
-                what: "hls sync_read blocks",
-                expected: NUM_JOINTS,
-                got: blocks.len(),
-            });
         }
-
-        let mut sensors = Sensors::default();
-        let mut input_current_a = 0.0;
-        let mut input_current_abs_a = 0.0;
-        for (&joint, block) in self.read_joints.iter().zip(&blocks) {
-            let id = JOINT_IDS[joint];
-            if block.len() != TICK_READ_LEN as usize {
-                return Err(IoError::Servo {
-                    id,
-                    detail: format!(
-                        "hls motor block: expected {TICK_READ_LEN}, got {}",
-                        block.len()
-                    ),
-                });
-            }
-            let fb = decode_joint_block(block).map_err(|error| IoError::Servo {
-                id,
-                detail: error.to_string(),
-            })?;
-            sensors.positions[joint] = fb.position_rad;
-            sensors.velocities[joint] = fb.velocity_rad_s;
-            sensors.currents_ma[joint] = fb.current_ma;
-            input_current_a += fb.input_current_a;
-            input_current_abs_a +=
-                fb.current_ma / 1000.0 * (fb.load_percent / 100.0).min(1.0) + 0.021;
-            self.last_volts[joint] = fb.volts;
-            self.last_temps_c[joint] = fb.temp_c;
-        }
-
-        // The IMU no longer rides this bus; the caller fuses the separate ImuIo sample.
-        sensors.imu = ImuData::default();
-        sensors.input_current_a = Some(input_current_a);
-        sensors.input_current_abs_a = Some(input_current_abs_a);
-        Ok(sensors)
     }
 
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
@@ -964,18 +1037,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sorted_feedback_maps_to_every_original_joint_including_the_mouth() {
-        let (read_ids, read_joints) = sync_read_layout();
+    fn requests_are_sorted_and_include_the_mouth() {
         assert_eq!(
-            read_ids,
+            sorted_ids(),
             [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34]
         );
-        let mut feedback = [0; NUM_JOINTS];
-        for (&joint, &id) in read_joints.iter().zip(&read_ids) {
-            feedback[joint] = id;
-        }
-        assert_eq!(feedback, JOINT_IDS);
-        assert_eq!(feedback[crate::model::MOUTH_INDEX], 34);
+        assert_eq!(JOINT_IDS[crate::model::MOUTH_INDEX], 34);
     }
 
     #[test]
@@ -1149,7 +1216,7 @@ mod tests {
                 let mut torque_reads = Vec::new();
                 let mut calibrated = Vec::new();
                 let mut unlocked = None;
-                let ids = sync_read_layout().0;
+                let ids = sorted_ids();
                 let mut header = [0; 4];
                 while device.read_exact(&mut header).is_ok() {
                     let [0xFF, 0xFF, id, len] = header else {

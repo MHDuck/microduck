@@ -149,12 +149,19 @@ fn robot_diagnostics(health: Value) -> Value {
             .as_str()
             .filter(|reason| !reason.trim().is_empty())
             .unwrap_or("控制服务报告不健康，未提供原因");
-        diagnostics.push(diagnostic(
-            "robot_health_unhealthy",
-            "warning",
-            "robotd",
-            &format!("robotd 健康检查异常：{reason}"),
-        ));
+        // The phone and web console count each row as a separate fault. A startup
+        // error already reported by robotd contains the ID, recovery advice and retry count.
+        let already_reported = diagnostics
+            .iter()
+            .any(|item| item["severity"] == "error" && item["message"].as_str() == Some(reason));
+        if !already_reported {
+            diagnostics.push(diagnostic(
+                "robot_health_unhealthy",
+                "warning",
+                "robotd",
+                &format!("robotd 健康检查异常：{reason}"),
+            ));
+        }
     }
     json!({
         "available": true,
@@ -415,6 +422,23 @@ mod tests {
         assert_eq!(result["robot"]["available"], false);
         assert!(result["robot"]["error"].as_str().unwrap().contains("过大"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn servo_startup_reason_is_displayed_once_and_independent_faults_survive() {
+        let detail = "舵机 ID22 位置 -1 超出单圈范围 0–4095，自动重试中";
+        let mut health = json!({
+            "healthy": false, "degraded": true, "reason": detail,
+            "diagnostics": [
+                {"code":"servo_unavailable","device":"servo","severity":"error","servo_id":22,"message":detail},
+                {"code":"servo_unavailable","device":"servo","severity":"error","servo_id":34,"message":"舵机 ID34 未应答"}
+            ]
+        });
+        let result = robot_diagnostics(health.clone());
+        assert_eq!(result["diagnostics"], health["diagnostics"]);
+        health["reason"] = json!("control loop stalled");
+        let result = robot_diagnostics(health);
+        assert_eq!(result["diagnostics"][2]["code"], "robot_health_unhealthy");
     }
 
     #[test]

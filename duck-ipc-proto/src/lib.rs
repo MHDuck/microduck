@@ -3120,6 +3120,9 @@ pub struct SystemInfoResult {
     /// to its hostname for a name.
     pub serial: Option<String>,
     pub uptime_seconds: u64,
+    /// Absent on older configd versions, which cannot confirm an idle power queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reboot_pending: Option<bool>,
 }
 
 /// Answer to [`Call::SystemSetName`].

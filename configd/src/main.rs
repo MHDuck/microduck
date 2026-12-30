@@ -256,8 +256,8 @@ async fn main() -> ExitCode {
         },
     });
 
-    tokio::select! {
-        result = serve(service, args.socket) => match result {
+    let result = tokio::select! {
+        result = serve(service.clone(), args.socket) => match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 tracing::error!(error = %e, "IPC server failed");
@@ -268,7 +268,12 @@ async fn main() -> ExitCode {
             tracing::info!("shutting down");
             ExitCode::SUCCESS
         }
+    };
+    if !service.models.drain().await {
+        tracing::error!("timed out waiting for model worker during shutdown");
+        return ExitCode::FAILURE;
     }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -500,6 +505,7 @@ async fn dispatch(
                 name: service.store.name(),
                 serial: service.serial.clone(),
                 uptime_seconds: uptime_seconds(),
+                reboot_pending: Some(power::pending()),
             },
         ),
         proto::Call::SystemSetName(params) => match service.store.set_name(&params.name) {

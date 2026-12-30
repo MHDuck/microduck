@@ -44,6 +44,7 @@
       this.modelLibrary = null;
       this.modelLibraryReason = UNSUPPORTED.models;
       this.modelLibraryVersion = 0;
+      this.modelLibraryRefresh = null;
       this.audioLibrary = { items: [], overrides: {}, uploads: false, library_reason: UNSUPPORTED.files };
       this.libraryVersion = 0;
       this.info = {}; this.health = {}; this.mode = {}; this.network = {}; this.models = {};
@@ -360,22 +361,42 @@
 
     async refreshModelLibrary() {
       if (!this.modelLibraryRequest) return this.modelStatus();
+      if (this.modelLibraryRefresh) return this.modelLibraryRefresh;
       const version = ++this.modelLibraryVersion;
-      try {
-        const value = await this.modelLibraryRequest('GET', '/api/models');
-        if (version !== this.modelLibraryVersion) return this.modelStatus();
-        requireValue(value?.models_manage === true && Array.isArray(value.items) && value.slots
-          && typeof value.slots === 'object' && !Array.isArray(value.slots) && typeof value.training === 'string'
-          && value.training.length > 0, value?.error || UNSUPPORTED.models);
-        this.modelLibrary = value;
-        this.capabilities.modelsManage = true;
-      } catch (error) {
-        if (version !== this.modelLibraryVersion) return this.modelStatus();
-        this.modelLibrary = null;
-        this.capabilities.modelsManage = false;
-        this.modelLibraryReason = error.message || '模型库暂时不可用，请刷新重试。';
+      const refresh = this.readModelLibrary(version);
+      this.modelLibraryRefresh = refresh;
+      try { return await refresh; }
+      finally { if (this.modelLibraryRefresh === refresh) this.modelLibraryRefresh = null; }
+    }
+
+    async readModelLibrary(version) {
+      // Older boards share one permit for listing and mutating models. Retry reads only.
+      const delays = [150, 350];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const value = await this.modelLibraryRequest('GET', '/api/models');
+          if (version !== this.modelLibraryVersion) return this.modelStatus();
+          requireValue(value?.models_manage === true && Array.isArray(value.items) && value.slots
+            && typeof value.slots === 'object' && !Array.isArray(value.slots) && typeof value.training === 'string'
+            && value.training.length > 0, value?.error || UNSUPPORTED.models);
+          this.modelLibrary = value;
+          this.capabilities.modelsManage = true;
+        } catch (error) {
+          if (version !== this.modelLibraryVersion) return this.modelStatus();
+          // WifiNetwork.failure prefixes the board response with route details.
+          const busy = /(?:^|。)(?:模型维护正在进行|模型库正在)/.test(error.message);
+          if (busy && attempt < delays.length && !documentHidden()) {
+            await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+            if (version !== this.modelLibraryVersion || documentHidden() || this.rtc.isOpen?.() === false) return this.modelStatus();
+            continue;
+          }
+          if (busy && this.modelLibrary) throw error;
+          this.modelLibrary = null;
+          this.capabilities.modelsManage = false;
+          this.modelLibraryReason = error.message || '模型库暂时不可用，请刷新重试。';
+        }
+        return this.modelStatus();
       }
-      return this.modelStatus();
     }
 
     audioStatus() {
@@ -553,11 +574,15 @@
         const items = this.modelLibrary.items;
         if (method === 'POST' && path === '/api/models/apply') {
           requireValue(body.rollback === true ? this.modelLibrary.rollback_available === true
-            : items.some(item => item.id === body.id && item.slot === body.slot && (!item.in_use || item.needs_named_path === true)), '请选择可应用的模型或有效的回滚配置。');
+            : items.some(item => item.id === body.id && item.slot === body.slot && (!item.in_use || item.needs_named_path === true
+              || Boolean(this.modelLibrary.recovery))), '请选择可应用的模型或有效的回滚配置。');
         } else {
           const file = /^\/api\/models\/([0-9a-f]{24})$/.exec(path);
           requireValue(method === 'DELETE' && file && items.some(item => item.id === file[1] && !item.in_use && !item.rollback_protected), '当前模型不可删除。');
         }
+        // A refresh after a mutation must not join a pre-mutation read.
+        this.modelLibraryVersion++;
+        this.modelLibraryRefresh = null;
         return this.modelLibraryRequest(method, path, body);
       }
       if (path === '/api/audio' || path.startsWith('/api/audio/')) unsupported(UNSUPPORTED.files);
@@ -706,7 +731,7 @@
         await this.call('robot.stop');
         requireValue(epoch === this.motionEpoch && !this.powerPending, '模式切换已取消');
         const result = await this.call('robot.setMode', { mode: body.mode });
-        requireValue(result.accepted === true, '板端未确认接受模式切换；不会自动重发');
+        requireValue(result.accepted === true, result.reason || '板端未确认接受模式切换，不会自动重发');
         return { ok: true, mode_switch: { accepted: true, target: body.mode }, control: { ...this.controlState } };
       } else if (kind === 'enable') {
         await this.standUp();
@@ -755,7 +780,7 @@
     cancelMouth() { this.mouthVersion++; }
     cancelPendingAudio() { this.audioVersion++; }
     cancelStandUp() { this.standUpVersion++; this.standUpActive = false; }
-    dispose() { this.stopSkill(); this.cancelStandUp(); this.cancelManual(); this.audioVersion++; this.libraryVersion++; this.modelLibraryVersion++; this.mouthVersion++; this.voiceVersion++; if (this.unsubscribe) this.unsubscribe(); this.unsubscribe = null; }
+    dispose() { this.stopSkill(); this.cancelStandUp(); this.cancelManual(); this.audioVersion++; this.libraryVersion++; this.modelLibraryVersion++; this.modelLibraryRefresh = null; this.mouthVersion++; this.voiceVersion++; if (this.unsubscribe) this.unsubscribe(); this.unsubscribe = null; }
     close() { this.dispose(); }
   }
   return { DuckWebBackend };

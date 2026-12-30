@@ -22,15 +22,15 @@ while [ "$#" -gt 0 ]; do
                 'Usage: sh xh_push.sh [--build] [--testlog] [user@host]' \
                 '       sh xh_push.sh --keyboard-only [user@host]' \
                 '       sh xh_push.sh --servo-web [--install] [[user@]host]' \
-                'Default: upload robotd, mediad, padd, configd, voiced, policies/*.onnx, config and control/test scripts.' \
-                '--build: rebuild all five daemons offline and deploy without policy recording.' \
+                'Default: upload robotd, mediad, padd, configd, voiced, updaterd, robotctl, policies/*.onnx, config and control/test scripts.' \
+                '--build: rebuild all six daemons and robotctl offline and deploy without policy recording.' \
                 '--build --testlog: full build and deployment, with automatic APP and keyboard logs in ~/log.' \
                 '--testlog alone: back up and replace only robotd and keyboard-control.py. Takes effect on the next robotd restart.' \
                 '--keyboard-only: back up and replace only keyboard-control.py. Exit and relaunch keyboard control.' \
                 '--servo-web: upload only servo-web. Default board: radxa@192.168.2.248.' \
                 '--install: with --servo-web, install or refresh its dependencies and service.' \
                 'Reuses the board login password for sudo when SSH asks for it.' \
-                'Restarts configd, robotd and previously running mediad/padd; stopped clients stay stopped.' \
+                'Restarts configd, robotd, updaterd and previously running mediad/padd; stopped clients stay stopped.' \
                 'Temporarily unlocks immutable upload targets and restores their +i protection on exit.' \
                 'Installs configd.service and the mediad audio-library StateDirectory drop-in; reloads systemd.' \
                 'XH_BIN_DIR overrides target/native/aarch64-unknown-linux-gnu/release.'
@@ -115,7 +115,7 @@ if [ "$install" = yes ]; then
     exit 2
 fi
 
-daemons="robotd mediad padd configd voiced"
+daemons="robotd mediad padd configd voiced updaterd robotctl"
 if [ "$scope" = keyboard ]; then
     daemons=""
 elif [ "$testlog" = yes ]; then
@@ -147,7 +147,7 @@ if [ "$scope" = keyboard ]; then
 elif [ "$scope" = testlog ]; then
     set -- "$bin_dir/robotd" scripts/keyboard-control.py
 else
-    for file in voiced/systemd/voiced.service tools/factory-update/Install-Board.py; do
+    for file in scripts/robot-sync-config APP/board/duck_app_server.py voiced/systemd/voiced.service tools/factory-update/Install-Board.py; do
         [ -s "$file" ] || { echo "Missing $file" >&2; exit 1; }
     done
     [ -f deploy/robotd.toml ] || { echo 'Missing deploy/robotd.toml' >&2; exit 1; }
@@ -159,11 +159,9 @@ else
     set -- policies/*.onnx
     [ -f "$1" ] || { echo 'No policies/*.onnx files' >&2; exit 1; }
 
-    config_sha=$(sha256sum deploy/robotd.toml)
-    config_sha=${config_sha%% *}
     configd_unit_sha=$(sha256sum configd/systemd/configd.service)
     configd_unit_sha=${configd_unit_sha%% *}
-    set -- "$bin_dir/voiced" voiced/systemd/voiced.service tools/factory-update/Install-Board.py "$@"
+    set -- "$bin_dir/voiced" "$bin_dir/updaterd" "$bin_dir/robotctl" scripts/robot-sync-config voiced/systemd/voiced.service tools/factory-update/Install-Board.py "$@"
     set -- "$bin_dir/robotd" "$bin_dir/mediad" "$bin_dir/padd" "$bin_dir/configd" deploy/robotd.toml \
         configd/systemd/configd.service mediad/systemd/60-duck-audio.conf \
         scripts/keyboard-control.py scripts/duck-voice.py scripts/camera-detect-test.py \
@@ -185,13 +183,18 @@ case "${board#*@}" in
 esac
 incoming=".cache/xh-push/upload-$(date +%Y%m%d-%H%M%S)-$$"
 ssh "$board" "mkdir -p .cache/xh-push && mkdir '$incoming'"
+cleanup_upload() {
+    ssh "$board" "rm -f -- '$incoming/'* && rmdir -- '$incoming'" || echo "Could not clean $incoming on $board" >&2
+}
+trap 'cleanup_upload; close_connection' EXIT
 scp -o "ControlPath=$connection/ssh" -o ControlMaster=no -o BatchMode=yes \
     "$@" "$destination:$incoming/" 3>&-
 
 if [ "$scope" = full ]; then
-    # Verify the helper, unit and binary before running any voice installation steps.
-    voice_hashes=$(sha256sum "$bin_dir/voiced" voiced/systemd/voiced.service tools/factory-update/Install-Board.py | sed 's|  .*/|  |')
-    printf '%s\n' "$voice_hashes" | ssh "$board" "cd '$incoming' && sha256sum -c -"
+    # Verify every scp input before invoking the shared installer as root.
+    sums=$(sha256sum -- "$@")
+    upload_hashes=$(printf '%s\n' "$sums" | sed 's|  .*/|  |')
+    printf '%s\n' "$upload_hashes" | ssh "$board" "cd '$incoming' && sha256sum -c -"
 fi
 
 echo "==> installing on $board"
@@ -200,7 +203,6 @@ install_remote() {
 "'
 set -eu
 incoming="$HOME/$incoming"
-release=$(readlink -e /opt/robot/daemon/current)
 
 if [ "$use_login_password" = yes ]; then
     set +x
@@ -209,6 +211,28 @@ if [ "$use_login_password" = yes ]; then
 fi
 echo "==> authenticating sudo for installation"
 sudo -v
+if [ "$scope" = full ]; then
+    sudo python3 -I "$incoming/Install-Board.py" --personal "$incoming"
+    exit 0
+fi
+# The two small uploads must resolve current under the same lock as a full
+# deployment. Hold the descriptor through the exit trap that restores +i.
+sudo sh -eu -c "$(cat <<\PARTIAL_UPLOAD
+incoming=$1
+keyboard_sha=$2
+scope=$3
+update_lock=$(python3 -I -c "
+import tomllib
+from pathlib import Path
+state = Path(tomllib.loads(Path(\"/etc/robot/updater.toml\").read_text())[\"state_dir\"])
+if not state.is_absolute():
+    raise ValueError(\"updater state_dir must be absolute\")
+path = state / \"update.lock\"
+print(path)
+")
+exec 9>>"$update_lock"
+flock -n 9 || { echo "Another update is running." >&2; exit 1; }
+release=$(readlink -e /opt/robot/daemon/current)
 if [ "$scope" = keyboard ]; then
     set -- "$release/scripts/keyboard-control.py"
     [ -f "$release/scripts/duck-voice.py" ] || {
@@ -222,29 +246,6 @@ if [ "$scope" = keyboard ]; then
     }
 elif [ "$scope" = testlog ]; then
     set -- "$release/bin/robotd" "$release/scripts/keyboard-control.py"
-else
-    audio_dropin_dir=/etc/systemd/system/mediad.service.d
-    audio_dropin="$audio_dropin_dir/60-duck-audio.conf"
-    configd_unit=/etc/systemd/system/configd.service
-    for directory in "$audio_dropin_dir" /var/lib/duck-audio; do
-        if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
-            echo "Refusing invalid audio-library deployment directory: $directory" >&2
-            exit 1
-        fi
-    done
-    # Direct Update protects individual files in the resolved release, not the boot config.
-    set -- /etc/robot/robotd.toml "$audio_dropin" "$configd_unit"
-    companion=/opt/duck-app/duck_app_server.py
-    if [ -f "$companion" ]; then set -- "$@" "$companion"; fi
-    for daemon in robotd mediad padd configd voiced; do
-        set -- "$@" "$release/bin/$daemon"
-    done
-    for model in "$incoming"/*.onnx; do
-        set -- "$@" "$release/policies/${model##*/}"
-    done
-    for script in keyboard-control.py duck-voice.py camera-detect-test.py standup-test.py capture-stand-calibration.py; do
-        set -- "$@" "$release/scripts/$script"
-    done
 fi
 protected_targets=""
 newline="
@@ -256,25 +257,19 @@ for target do
         exit 1
     fi
     if [ -f "$target" ]; then
-        attrs=$(sudo lsattr -d "$target")
+        attrs=$(lsattr -d "$target")
         case "${attrs%% *}" in
             *i*) protected_targets="${protected_targets}${target}${newline}" ;;
         esac
     fi
 done
-if [ "$scope" = full ]; then
-    # Same identity, audio dependencies, backup and startup checks as factory and OTA.
-    sudo python3 -I "$incoming/Install-Board.py" --voice-only "$incoming/voiced" "$incoming/voiced.service"
-    sudo cmp "$incoming/voiced" /opt/robot/voice/bin/voiced
-    sudo cmp "$incoming/voiced.service" /etc/systemd/system/voiced.service
-fi
 restore_file_locks() {
     status=$?
     trap - 0 HUP INT TERM
     while IFS= read -r target; do
         [ -n "$target" ] || continue
         echo "==> restoring immutable protection: $target"
-        if ! sudo chattr +i "$target"; then
+        if ! chattr +i "$target"; then
             echo "Failed to restore +i on $target; restore it manually before leaving the board" >&2
             status=1
         fi
@@ -291,106 +286,33 @@ trap "exit 143" TERM
 while IFS= read -r target; do
     [ -n "$target" ] || continue
     echo "==> temporarily unlocking: $target"
-    sudo chattr -i "$target"
+    chattr -i "$target"
 done <<EOF
 $protected_targets
 EOF
-if [ "$scope" != full ]; then
-    backup=$(sudo mktemp -d "$release/.xh-$scope-backup.XXXXXXXX")
-    sudo cp -p "$release/scripts/keyboard-control.py" "$backup/keyboard-control.py"
-    if [ "$scope" = testlog ]; then
-        sudo cp -p "$release/bin/robotd" "$backup/robotd"
-        sudo install -m 755 "$incoming/robotd" "$backup/robotd.new"
-    else
-        previous=$(sudo sha256sum "$backup/keyboard-control.py")
-        printf "==> 更新前板端脚本 SHA256=%.12s\n" "$previous"
-        if command -v pgrep >/dev/null && pids=$(pgrep -f "^([^ ]*/)?python[0-9.]*[[:space:]]+.*keyboard-control[.]py([[:space:]]|$)"); then
-            echo "==> 检测到键盘控制进程 PID=$pids，替换文件不会让这些进程加载新代码。"
-        fi
+backup=$(mktemp -d "$release/.xh-$scope-backup.XXXXXXXX")
+cp -p "$release/scripts/keyboard-control.py" "$backup/keyboard-control.py"
+if [ "$scope" = testlog ]; then
+    cp -p "$release/bin/robotd" "$backup/robotd"
+    install -m 755 "$incoming/robotd" "$backup/robotd.new"
+else
+    previous=$(sha256sum "$backup/keyboard-control.py")
+    printf "==> 更新前板端脚本 SHA256=%.12s\n" "$previous"
+    if command -v pgrep >/dev/null && pids=$(pgrep -f "^([^ ]*/)?python[0-9.]*[[:space:]]+.*keyboard-control[.]py([[:space:]]|$)"); then
+        echo "==> 检测到键盘控制进程 PID=$pids，替换文件不会让这些进程加载新代码。"
     fi
-    sudo install -m 644 "$incoming/keyboard-control.py" "$backup/keyboard.new"
-    sudo mv -f "$backup/keyboard.new" "$release/scripts/keyboard-control.py"
-    if [ "$scope" = testlog ] && ! sudo mv -f "$backup/robotd.new" "$release/bin/robotd"; then
-        sudo cp -p "$backup/keyboard-control.py" "$release/scripts/keyboard-control.py"
-        exit 1
-    fi
-    echo "==> installed $release/scripts/keyboard-control.py"
-    echo "==> originals in $backup"
-    exit 0
 fi
-for daemon in robotd mediad padd configd voiced; do
-    sudo install -m 755 "$incoming/$daemon" "$release/bin/$daemon.xh-new"
-done
-for model in "$incoming"/*.onnx; do
-    name=${model##*/}
-    sudo install -m 644 "$model" "$release/policies/$name.xh-new"
-done
-sudo install -m 644 "$incoming/robotd.toml" /etc/robot/robotd.toml.xh-new
-sudo install -D -m 644 "$incoming/configd.service" "$configd_unit.xh-new"
-if [ -f "$companion" ]; then
-    sudo cp -p "$companion" "$companion.xh-backup"
-    sudo install -m 644 "$incoming/duck_app_server.py" "$companion.xh-new"
-    sudo mv -f "$companion.xh-new" "$companion"
-    sudo cmp "$incoming/duck_app_server.py" "$companion"
+install -m 644 "$incoming/keyboard-control.py" "$backup/keyboard.new"
+mv -f "$backup/keyboard.new" "$release/scripts/keyboard-control.py"
+if [ "$scope" = testlog ] && ! mv -f "$backup/robotd.new" "$release/bin/robotd"; then
+    cp -p "$backup/keyboard-control.py" "$release/scripts/keyboard-control.py"
+    exit 1
 fi
-echo "==> installing mediad audio-library write permissions"
-sudo install -D -m 644 "$incoming/60-duck-audio.conf" "$audio_dropin.xh-new"
-sudo install -D -m 644 "$incoming/keyboard-control.py" "$release/scripts/keyboard-control.py.xh-new"
-sudo install -D -m 755 "$incoming/duck-voice.py" "$release/scripts/duck-voice.py.xh-new"
-sudo install -D -m 755 "$incoming/camera-detect-test.py" "$release/scripts/camera-detect-test.py.xh-new"
-sudo install -D -m 755 "$incoming/standup-test.py" "$release/scripts/standup-test.py.xh-new"
-sudo install -D -m 755 "$incoming/capture-stand-calibration.py" "$release/scripts/capture-stand-calibration.py.xh-new"
-if [ -f /etc/robot/robotd.toml ]; then
-    sudo cp -p /etc/robot/robotd.toml /etc/robot/robotd.toml.xh-backup
-fi
-if [ -f "$configd_unit" ]; then
-    sudo cp -p "$configd_unit" "$configd_unit.xh-backup"
-fi
+echo "==> installed $release/scripts/keyboard-control.py"
+echo "==> originals in $backup"
+PARTIAL_UPLOAD
+)" sh "$incoming" "$keyboard_sha" "$scope"
 
-# Stop intent clients before replacing robotd; preserve deliberate keyboard-only operation.
-restart_clients=""
-for daemon in mediad padd; do
-    if systemctl is-active --quiet "$daemon"; then
-        restart_clients="$restart_clients $daemon"
-    else
-        echo "==> $daemon was not running; its binary will be updated and it will stay stopped"
-    fi
-done
-sudo systemctl stop padd mediad robotd
-for daemon in robotd mediad padd configd voiced; do
-    sudo mv -f "$release/bin/$daemon.xh-new" "$release/bin/$daemon"
-done
-for model in "$incoming"/*.onnx; do
-    name=${model##*/}
-    sudo mv -f "$release/policies/$name.xh-new" "$release/policies/$name"
-done
-sudo mv -f /etc/robot/robotd.toml.xh-new /etc/robot/robotd.toml
-sudo mv -f "$configd_unit.xh-new" "$configd_unit"
-sudo mv -f "$audio_dropin.xh-new" "$audio_dropin"
-sudo mv -f "$release/scripts/keyboard-control.py.xh-new" "$release/scripts/keyboard-control.py"
-sudo mv -f "$release/scripts/duck-voice.py.xh-new" "$release/scripts/duck-voice.py"
-sudo mv -f "$release/scripts/camera-detect-test.py.xh-new" "$release/scripts/camera-detect-test.py"
-sudo mv -f "$release/scripts/standup-test.py.xh-new" "$release/scripts/standup-test.py"
-sudo mv -f "$release/scripts/capture-stand-calibration.py.xh-new" "$release/scripts/capture-stand-calibration.py"
-if systemctl is-active --quiet servo-web.service; then
-    echo "==> stopping servo-web so robotd can own the servo bus"
-    sudo systemctl stop servo-web.service
-fi
-sudo systemctl daemon-reload
-echo "==> audio-library configuration loaded; mediad will manage /var/lib/duck-audio on startup"
-# Load the restart RPC and its mediad authorization before restoring control clients.
-sudo systemctl restart configd
-systemctl is-active --quiet configd
-sudo systemctl start robotd
-systemctl is-active --quiet robotd
-if [ -f "$companion" ] && systemctl is-active --quiet duck-app.service; then
-    sudo systemctl restart duck-app.service
-    systemctl is-active --quiet duck-app.service
-fi
-for daemon in $restart_clients; do
-    sudo systemctl start "$daemon"
-    systemctl is-active --quiet "$daemon"
-done
 '
 }
 if [ -f "$connection/used" ]; then
@@ -408,11 +330,8 @@ if [ -n "$daemons" ]; then
     }
 fi
 if [ "$scope" = full ]; then
-    remote_config_sha=$(ssh "$board" 'sha256sum /etc/robot/robotd.toml')
-    [ "${remote_config_sha%% *}" = "$config_sha" ] || {
-        echo 'Config verification failed: /etc/robot/robotd.toml differs from local deploy/robotd.toml' >&2
-        exit 1
-    }
+    # Install-Board verifies the merged config under the update lock. Board-local
+    # model bindings may legitimately differ from the local template.
     remote_configd_unit_sha=$(ssh "$board" 'sha256sum /etc/systemd/system/configd.service')
     [ "${remote_configd_unit_sha%% *}" = "$configd_unit_sha" ] || {
         echo 'Service verification failed: installed configd.service differs from the local file' >&2
@@ -455,7 +374,8 @@ for attempt in range(20):
 sys.exit("Automatic testlog verification failed. Check ~/log, free space and journalctl -u robotd.")
 PY
 fi
-ssh "$board" "rm -f -- '$incoming/'* && rmdir -- '$incoming'"
+cleanup_upload
+trap close_connection EXIT
 [ "$recording_status" = 0 ] || exit "$recording_status"
 if [ "$scope" = keyboard ]; then
     printf '==> verified keyboard-control.py SHA256=%.12s. Services unchanged.\n' "$keyboard_sha"
@@ -468,8 +388,8 @@ if [ "$scope" = testlog ]; then
     echo '==> APP and keyboard logging starts on the next robotd restart (Enter in keyboard-control.py).'
     exit 0
 fi
-echo '==> verified: board config, robotd, mediad, padd, configd, voiced, configd.service and keyboard script SHA-256 match local files'
-echo "==> uploaded robotd/mediad/padd/configd/voiced on $board; restarted configd, robotd and previously running clients"
+echo '==> verified merged board config; robotd, mediad, padd, configd, voiced, updaterd, robotctl, configd.service and keyboard script SHA-256 match local files'
+echo "==> uploaded robotd/mediad/padd/configd/voiced/updaterd/robotctl on $board; restarted configd, robotd, updaterd and previously running clients"
 if [ "$testlog" = yes ]; then
     echo '==> robotd records APP and keyboard telemetry automatically. No keyboard --testlog needed.'
     echo "==> download: sh Get-Walk-TestLog.sh $board"

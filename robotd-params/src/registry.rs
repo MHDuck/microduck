@@ -165,7 +165,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "policy.roller",
         Kind::OptionalPath,
-        "Roller policy; unset = the release's roller.onnx; independent of walking",
+        "Roller policy; unset = the release's roller model; independent of walking",
     ),
     entry(
         "policy.stand",

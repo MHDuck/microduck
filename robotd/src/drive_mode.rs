@@ -6,23 +6,19 @@ use std::time::Duration;
 use duck_control::{DEFAULT_POSITION, NUM_JOINTS, model};
 use robotd_params::{DEFAULT_PATH, Mode, PolicyParams};
 
-pub fn restore(
-    policy: &mut PolicyParams,
-    config: &Path,
-    fake: bool,
-) -> io::Result<Option<PathBuf>> {
+pub fn saved_path(policy: &PolicyParams, config: &Path, fake: bool) -> Option<PathBuf> {
     if !policy.remember_mode {
-        return Ok(None);
+        return None;
     }
-    let path = if config == Path::new(DEFAULT_PATH) {
-        if fake {
-            return Ok(None);
-        }
-        PathBuf::from("/var/lib/robot/robotd-config/drive-mode")
+    if config == Path::new(DEFAULT_PATH) {
+        (!fake).then(|| PathBuf::from("/var/lib/robot/robotd-config/drive-mode"))
     } else {
-        config.with_extension("drive-mode")
-    };
-    match std::fs::read_to_string(&path) {
+        Some(config.with_extension("drive-mode"))
+    }
+}
+
+pub fn restore(policy: &mut PolicyParams, path: &Path) -> io::Result<()> {
+    match std::fs::read_to_string(path) {
         Ok(saved) => {
             policy.mode = match saved.trim() {
                 "walk" => Mode::Walk,
@@ -38,7 +34,7 @@ pub fn restore(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok(Some(path))
+    Ok(())
 }
 
 pub fn save(path: &Path, mode: Mode) -> io::Result<()> {
@@ -106,18 +102,19 @@ mod tests {
         let config = dir.path().join("robotd.toml");
         std::fs::write(&config, "[policy]").unwrap();
         let mut policy = PolicyParams::default();
-        let path = restore(&mut policy, &config, true).unwrap().unwrap();
+        let path = saved_path(&policy, &config, true).unwrap();
+        restore(&mut policy, &path).unwrap();
         assert_eq!(policy.mode, Mode::Walk);
         for mode in [Mode::Roller, Mode::Walk] {
             save(&path, mode).unwrap();
-            restore(&mut policy, &config, true).unwrap();
+            restore(&mut policy, &path).unwrap();
             assert_eq!(policy.mode, mode);
         }
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "[policy]");
-        std::fs::write(path, "unknown").unwrap();
-        assert!(restore(&mut policy, &config, true).is_err());
+        std::fs::write(&path, "unknown").unwrap();
+        assert!(restore(&mut policy, &path).is_err());
         policy.remember_mode = false;
-        assert!(restore(&mut policy, &config, true).unwrap().is_none());
+        assert!(saved_path(&policy, &config, true).is_none());
     }
 
     #[test]

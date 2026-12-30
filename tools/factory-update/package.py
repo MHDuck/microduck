@@ -1,6 +1,5 @@
 """Unpack the full release as an editable Windows factory kit, with no signed manifest."""
 import argparse
-from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -68,17 +67,21 @@ def check_output(output, archive_path, replace):
 
 def publish(stage, temporary_zip, output, archive_path, replace):
     check_output(output, archive_path, replace)
-    backup = None
+    # A replacement discards the old ZIP. Never discard an unrelated archive.
+    if archive_path.exists():
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                for name in ('version.toml', 'Update-MicroDuck.cmd'):
+                    archive.getinfo(f'{output.name}/{name}')
+        except (KeyError, zipfile.BadZipFile) as exc:
+            raise ValueError(f'Refusing to replace a ZIP without factory-kit markers: {archive_path}') from exc
     moved, installed = [], []
-    if output.exists() or archive_path.exists():
-        backups = checked_target(output.with_name(output.name + '-backups'))
-        backups.mkdir(exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f-')
-        backup = Path(tempfile.mkdtemp(prefix=stamp, dir=backups))
+    # Keep the rollback area outside staging so a failed restore preserves the originals.
+    previous = Path(tempfile.mkdtemp(prefix='.factory-previous-', dir=output.parent))
     try:
         for target in (output, archive_path):
             if target.exists():
-                saved = backup / target.name
+                saved = previous / target.name
                 target.rename(saved)
                 moved.append((target, saved))
         for source, target in ((stage, output), (temporary_zip, archive_path)):
@@ -98,11 +101,11 @@ def publish(stage, temporary_zip, output, archive_path, replace):
             except OSError as rollback_error:
                 rollback_errors.append(str(rollback_error))
         if rollback_errors:
-            raise RuntimeError(f'Factory replacement failed; previous files remain in {backup}; '
+            raise RuntimeError(f'Factory replacement failed; check originals in {previous}; '
                                f'restore errors: {rollback_errors}') from error
+        previous.rmdir()
         raise
-    if backup:
-        print(f'Previous factory kit backup: {backup}')
+    shutil.rmtree(previous)
 
 
 def package(artifact, apk, output, *, replace=False):
@@ -123,10 +126,15 @@ def package(artifact, apk, output, *, replace=False):
         stage = Path(temporary) / output.name
         stage.mkdir()
         unpack(artifact, stage)
+        # OTA keeps this optional unit out of legacy updaterd's generic restart list.
+        voice_unit = stage / 'systemd/auxiliary/voiced.service'
+        if voice_unit.is_file():
+            voice_unit.replace(stage / 'systemd/voiced.service')
         version = tomllib.loads((stage / 'version.toml').read_text(encoding='utf-8'))['version']
         if not re.fullmatch(r'\d+\.\d+\.\d+', version):
             raise ValueError(f'Expected a stable release version, got {version}')
-        for name in ('bin/mediad', 'bin/configd', 'systemd/configd.service',
+        for name in ('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service',
+                     'bin/updaterd', 'bin/robotctl', 'scripts/robot-sync-config', 'scripts/duck_app_server.py',
                      'bin/voiced', 'systemd/voiced.service'):
             source = stage / name
             if not source.is_file() or not source.stat().st_size:
@@ -155,7 +163,7 @@ def main():
     parser.add_argument('--apk', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--replace', action='store_true',
-                        help='Refresh an existing kit after staging; retain the old directory and ZIP in backups')
+                        help='Replace the old factory directory and ZIP after staging without keeping backups')
     args = parser.parse_args()
     package(args.artifact, args.apk, args.output, replace=args.replace)
 

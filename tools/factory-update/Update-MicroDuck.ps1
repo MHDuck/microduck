@@ -30,7 +30,7 @@ try {
         if ($Quick) {
             Write-Host '精简更新模式会跳过小智服务。首次安装或升级小智，请使用 Update-MicroDuck.cmd 全量更新。' -ForegroundColor Yellow
             foreach ($name in @('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service', 'deploy/robotd.toml',
-                'scripts/keyboard-control.py')) {
+                'scripts/keyboard-control.py', 'scripts/robot-sync-config')) {
                 $path = Join-Path $PSScriptRoot $name
                 if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少精简更新文件 $name。" }
                 Get-Item -LiteralPath $path
@@ -77,7 +77,7 @@ try {
         }
         Write-Host '将安装并启动小智服务，重启后自动运行。对话由 App 开启。'
     }
-    Write-Host '请确认机器人已停稳、解除使能并保持供电。更新会断开控制连接，包内的 robotd.toml 会覆盖板端同名配置。'
+    Write-Host '请确认机器人已停稳、解除使能并保持供电。更新会断开控制连接，使用包内配置并保留可用的 App 自训模型绑定。'
     if ([string]::IsNullOrWhiteSpace($Board)) {
         $Board = Read-Host "主板地址（IP 或 用户名@主机名，回车使用 $defaultBoard）"
         if ([string]::IsNullOrWhiteSpace($Board)) { $Board = $defaultBoard }
@@ -107,6 +107,11 @@ try {
 set -eu
 umask 077
 upload_dir=$(mktemp -d -p "$HOME" duck-direct.XXXXXXXX)
+cleanup_upload() {
+    rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_dir" >&2
+}
+trap cleanup_upload EXIT
+trap 'exit 1' HUP INT TERM
 echo "Uploading replacement files to $upload_dir"
 IFS= read -r framing
 IFS= read -r update_password
@@ -129,7 +134,6 @@ fi
 echo 'Upload complete; installing files and restoring permissions/services'
 printf '%s\n' "$update_password" | sudo -S -p '' /usr/bin/python3 -I "$upload_dir/Install-Board.py" "$upload_dir"__INSTALL_ARGS__
 unset update_password
-rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_dir" >&2
 '@
     $installArgs = if ($Quick) { ' --quick' } else { '' }
     $command = $remote.Replace("`r", '').Replace('__INSTALL_ARGS__', $installArgs).Replace('__RECEIVE__', ($receive -join "`n"))
@@ -148,7 +152,7 @@ rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_d
     if ($Quick) {
         Write-Host '本次精简更新未安装或升级小智服务（voiced）。' -ForegroundColor Yellow
     } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin/voiced')) {
-        Write-Host '小智服务已通过本机状态检查。请重新连接 App，在「功能 → 小智对话」开启，首次使用按提示绑定设备。'
+        Write-Host '请核对上方 XiaoZhi ready。若提示 XiaoZhi skipped，原绑定已保留，需修复本机身份后再安装小智。'
     }
     exit 0
 } catch {

@@ -373,43 +373,43 @@ impl Server {
         let mut engine = self.engine.try_lock().map_err(|_| crate::Error::Busy)?;
 
         let (tx, rx) = mpsc::unbounded_channel::<Progress>();
-        let pump = self.spawn_progress_pump(rx);
-
-        let result = engine
-            .apply(
+        let (result, ()) = tokio::join!(
+            engine.apply(
                 component,
                 proto::Target::Latest,
                 ApplyOptions::default(),
-                tx,
-            )
-            .await;
-
-        pump.abort();
+                tx
+            ),
+            self.forward_progress(rx, None)
+        );
         result
     }
 
     /// Forward engine progress to `latest` and the broadcast.
-    fn spawn_progress_pump(
+    async fn forward_progress(
         &self,
         mut rx: mpsc::UnboundedReceiver<Progress>,
-    ) -> tokio::task::JoinHandle<()> {
-        let broadcast_tx = self.progress_tx.clone();
-        let latest = Arc::clone(&self.latest);
-        tokio::spawn(async move {
-            while let Some(progress) = rx.recv().await {
+        local: Option<mpsc::Sender<Progress>>,
+    ) {
+        while let Some(progress) = rx.recv().await {
+            {
+                let mut latest = self.latest.lock().await;
+                match latest
+                    .iter_mut()
+                    .find(|e| e.component == progress.component)
                 {
-                    let mut latest = latest.lock().await;
-                    match latest
-                        .iter_mut()
-                        .find(|e| e.component == progress.component)
-                    {
-                        Some(slot) => *slot = progress.clone(),
-                        None => latest.push(progress.clone()),
-                    }
+                    Some(slot) => *slot = progress.clone(),
+                    None => latest.push(progress.clone()),
                 }
-                let _ = broadcast_tx.send(progress);
             }
-        })
+            if let Some(local) = &local {
+                // Progress may skip ahead on a slow connection. The final result is sent separately.
+                let _ = local.try_send(progress.clone());
+            }
+            let _ = self.progress_tx.send(progress);
+        }
+        // Still under the engine lock. A later check must not replay a completed operation.
+        self.latest.lock().await.clear();
     }
 
     /// Read requests, dispatch, write responses, until the peer disconnects.
@@ -796,53 +796,30 @@ impl Server {
             }
         };
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Progress>();
-
-        // Fan progress out to subscribers and remember the latest, so a client that
-        // reconnects mid-update still sees where things are.
-        let broadcast_tx = self.progress_tx.clone();
-        let latest = Arc::clone(&self.latest);
-        let (local_tx, mut local_rx) = mpsc::unbounded_channel::<Progress>();
-        let pump = tokio::spawn(async move {
-            while let Some(progress) = rx.recv().await {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (local_tx, mut local_rx) = mpsc::channel(PROGRESS_BUFFER);
+        // Keep polling the operation even when a client stops reading. Only the operation
+        // and the in-memory broadcast own the lock, never the socket writer.
+        let run = async move {
+            let (result, ()) = tokio::join!(
+                op(&mut engine, tx),
+                self.forward_progress(rx, Some(local_tx))
+            );
+            result
+        };
+        let writer = async {
+            while let Some(progress) = local_rx.recv().await {
+                if write_line(out, &Request::notify_progress(&progress))
+                    .await
+                    .is_err()
                 {
-                    let mut latest = latest.lock().await;
-                    match latest
-                        .iter_mut()
-                        .find(|e| e.component == progress.component)
-                    {
-                        Some(slot) => *slot = progress.clone(),
-                        None => latest.push(progress.clone()),
-                    }
+                    // A timeout can leave a partial JSON frame. Do not append a reply to it.
+                    let _ = out.shutdown().await;
+                    break;
                 }
-                let _ = broadcast_tx.send(progress.clone());
-                let _ = local_tx.send(progress);
-            }
-        });
-
-        let mut operation = op(&mut engine, tx);
-        // Once the client has gone we stop writing but keep awaiting: the update runs
-        // to completion regardless of who is watching (`architecture.md` §1.1).
-        let mut client_gone = false;
-        let result = loop {
-            tokio::select! {
-                // Prefer draining progress so the client sees ordered phases.
-                biased;
-                Some(progress) = local_rx.recv(), if !client_gone => {
-                    let note = Request::notify_progress(&progress);
-                    if write_line(out, &note).await.is_err() {
-                        client_gone = true;
-                    }
-                }
-                outcome = &mut operation => break outcome,
             }
         };
-
-        pump.abort();
-        // Anything the pump already queued is still worth sending.
-        while let Ok(progress) = local_rx.try_recv() {
-            let _ = write_line(out, &Request::notify_progress(&progress)).await;
-        }
+        let (result, ()) = tokio::join!(run, writer);
 
         match result {
             Ok(outcome) => Response::ok(Some(id), &outcome),
@@ -858,8 +835,9 @@ impl Server {
     ) -> std::io::Result<()> {
         let mut rx = self.progress_tx.subscribe();
 
-        for progress in self.latest.lock().await.iter() {
-            write_line(out, &Request::notify_progress(progress)).await?;
+        let snapshot = self.latest.lock().await.clone();
+        for progress in snapshot {
+            write_line(out, &Request::notify_progress(&progress)).await?;
         }
 
         loop {
@@ -969,6 +947,75 @@ async fn write_line<T: serde::Serialize>(
     let mut line = serde_json::to_vec(message)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push(b'\n');
-    out.write_all(&line).await?;
-    out.flush().await
+    tokio::time::timeout(Duration::from_secs(5), out.write_all(&line))
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, faults::Faults, robot::AbsentRobot, verify::KeyRing};
+
+    #[tokio::test]
+    async fn a_peer_not_reading_progress_cannot_hold_the_engine_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::from_toml(&format!(
+            r#"
+trusted_keys_dir = "{0}/keys"
+state_dir = "{0}/state"
+hw_rev = 1
+[component.daemon]
+install_dir = "{0}/daemon"
+source = {{ type = "local_dir", path = "{0}/published" }}
+on_apply = {{ action = "none" }}
+health = {{ probe = "socket", timeout = "2s" }}
+"#,
+            dir.path().display()
+        ))
+        .unwrap();
+        let server = Arc::new(Server::new(
+            Engine::new(
+                cfg,
+                KeyRing::from_keys(vec![], false),
+                Box::new(AbsentRobot),
+                Faults::none(),
+            )
+            .unwrap(),
+        ));
+        let (socket, _unread) = UnixStream::pair().unwrap();
+        let (_read, mut out) = socket.into_split();
+        // Fill the socket before the request, so even the first progress write must wait.
+        while let Ok(n) = out.as_ref().try_write(&[0; 8192]) {
+            assert_ne!(n, 0);
+        }
+        let (signal, done) = tokio::sync::oneshot::channel();
+        let runner = server.clone();
+        let task = tokio::spawn(async move {
+            runner
+                .run_mutating(Id::Number(1), &mut out, move |_, tx| {
+                    Box::pin(async move {
+                        tx.send(Progress {
+                            component: proto::ComponentId::new("daemon"),
+                            phase: proto::Phase::Downloading,
+                            percent: None,
+                            detail: None,
+                        })
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        signal.send(()).unwrap();
+                        Err(crate::Error::Busy)
+                    })
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            done.await.unwrap();
+            drop(server.engine.lock().await);
+        })
+        .await
+        .expect("slow progress reader held the engine");
+        assert!(server.latest.lock().await.is_empty());
+        task.abort();
+    }
 }

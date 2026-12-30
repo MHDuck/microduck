@@ -30,14 +30,14 @@ KEYBOARD_SCRIPT = "keyboard-control.py"
 DAEMON_SERVICES = ("robotd", "mediad", "padd", "vision-follow")
 RUNNING_STATES = ("active", "activating", "reloading", "refreshing")
 DEFAULT_MODELS = {
-    "walk": ("alpha_walking.onnx",),
-    "roller": ("roller.onnx",),
-    "stand": ("alpha_stand.onnx",),
-    "sitstand": ("alpha_sitstand.onnx",),
-    "ground_pick": ("alpha_ground_pick.onnx", "roller_crouch.onnx"),
-    "kick_left": ("ball_kick_left.onnx",),
-    "kick_right": ("ball_kick_right.onnx",),
-    "roulade": ("roulade.onnx",),
+    "walk": ("walk_v2.14.onnx",),
+    "roller": ("rollerswalk_v2.8.onnx",),
+    "stand": ("standup_v4.4.onnx",),
+    "sitstand": ("sitstand_v3.1.onnx",),
+    "ground_pick": ("ground_pick_v3.2.onnx",),
+    "kick_left": ("kick_left_v2.9.onnx",),
+    "kick_right": ("kick_right_v2.9.onnx",),
+    "roulade": ("roulade_v3.22.onnx",),
 }
 
 
