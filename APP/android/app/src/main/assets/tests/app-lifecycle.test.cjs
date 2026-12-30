@@ -23,7 +23,7 @@ test('model refresh cannot overlap a file operation or release a newer session',
   const state = { online: true }, calls = [];
   const context = { state, sessionEpoch: 1, renderEnabled() {}, renderModels() {}, renderActions() {}, renderStatus() {},
     request: async () => { calls.push('list'); return { items: [] }; } };
-  vm.runInNewContext(fragment('  function modelLibraryBusy()', '  async function applyModel(model) {'), context);
+  vm.runInNewContext(fragment('  function modelLibraryBusy()', '  async function applyModel('), context);
   const first = deferred(), second = deferred();
   const upload = context.libraryOperation(() => first.promise);
   await context.refreshModels();

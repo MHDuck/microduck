@@ -88,15 +88,30 @@ class AppTests(unittest.TestCase):
         self.temp.cleanup()
 
     def upload(self, slot="walk", data=None, name="walking.onnx"):
-        return self.app.upload_model({"slot": slot, "name": name, "data_base64": base64.b64encode(data or model()).decode(),
-                                      "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}})["item"]
+        return self.app.upload_model({"slot": slot, "name": name,
+                                      "data_base64": base64.b64encode(data or model()).decode()})["item"]
+
+    def stored(self, slot="walk", name="walking.onnx", directory=None):
+        """Seed an existing library without restarting the controller."""
+        root = directory or self.app.directory
+        path = root / "models" / slot / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(model())
+        item = {"slot": slot, "name": name, "id": appmod.secrets.token_hex(12), "layout": "slot",
+                "bytes": len(model()), "contract": {"training": "old"}, "sha256": "0" * 64}
+        if directory is None:
+            self.app.index["models"].append(item)
+            self.app._store_index(self.app.index)
+        else:
+            appmod.json_write(root / "index.json", {"models": [item], "audio": []})
+        return item
 
     def legacy_model(self, name="旧步行 v2.14.onnx"):
         # A real pre-filename library has no layout marker in its index entry.
         data = model()
         item = {"id": "c" * 24, "name": name, "slot": "walk", "bytes": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
-                "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+                "contract": {"obs": 61, "actions": 14, "training": "a" * 64}}
         old_path = self.app.directory / "models" / (item["id"] + ".onnx")
         old_path.write_bytes(data)
         self.app.index["models"].append(item)
@@ -232,33 +247,24 @@ class AppTests(unittest.TestCase):
         self.app.tick()
         self.assertEqual(self.backend.velocity, [0., 0., 0.])
 
-    def test_upload_validates_shape_and_external_weights(self):
-        for data in (model(obs=60), model(actions=15), model(external=True), b"bad", model()[:-1]):
+    def test_upload_rejects_wrong_dimensions_and_bad_names_before_control(self):
+        for data in (model(obs=60), model(actions=15), b"bad", model()[:-1]):
             with self.subTest(data=data), self.assertRaises(appmod.ApiError):
                 self.upload(data=data)
-        item = self.upload()
-        self.assertEqual(item["bytes"], len(model()))
-        self.assertEqual(self.config.read_text().count("/old/walk.onnx"), 1)
+        with self.assertRaises(appmod.ApiError):
+            self.upload(name="../../bad.onnx")
+        self.assertFalse(self.backend.calls)
+        self.assertFalse(self.app.index["models"])
 
-    def test_external_weights_in_constants_sparse_and_functions_are_rejected(self):
-        graph = appmod.field_bytes(model(), 7)[0]
-        external_tensor = pb(14, 1)
-        constant = pb(5, pb(5, external_tensor))
-        variants = (
-            pb(7, graph + pb(1, constant)),
-            pb(7, graph + pb(15, pb(1, external_tensor))),
-            model() + pb(25, pb(7, constant)),
-            model() + pb(20, pb(1, pb(5, external_tensor))),
-        )
-        for data in variants:
-            with self.subTest(data=data), self.assertRaisesRegex(appmod.ApiError, "外部权重"):
-                self.upload(data=data)
-
-    def test_training_declaration_and_file_name_required(self):
-        for name, contract in (("../../bad.onnx", {"obs": 61, "actions": 14, "training": self.app.training()[0]}),
-                               ("model.onnx", {"obs": 61, "actions": 14, "training": "other"})):
-            with self.assertRaises(appmod.ApiError):
-                self.app.upload_model({"slot": "walk", "name": name, "data_base64": base64.b64encode(model()).decode(), "contract": contract})
+    def test_upload_uses_actual_widths_and_ignores_cached_declarations(self):
+        data = model().replace(b"obs", b"xyz").replace(b"\x08\x01\x12", b"\x08\x0a\x12")
+        result = self.app.upload_model({"slot": "walk", "name": "任意模型.onnx",
+            "data_base64": base64.b64encode(data).decode(),
+            "contract": {"obs": 51, "actions": 15, "training": "obsolete"}})
+        self.assertEqual(self.app._model_source(result["item"]).read_bytes(), data)
+        self.assertTrue(result["models"]["items"][0]["in_use"])
+        self.assertEqual(self.app.config_data()["policy"]["gain"], 5)
+        self.assertEqual([p["verb"] for op, p in self.backend.calls if op == "unit"], ["stop", "start"])
 
     def test_app_can_apply_and_roll_back_with_false_or_missing_torque_telemetry(self):
         self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"roller": "/old/roller_v1.0.onnx"}))
@@ -272,7 +278,7 @@ class AppTests(unittest.TestCase):
                     return rpc(method, params, service)
 
                 body = {"slot": slot, "name": f"{slot}_v2.1.onnx", "data_base64": base64.b64encode(model()).decode(),
-                        "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+                        "contract": {"obs": 61, "actions": 14}}
                 with patch.object(self.backend, "rpc", side_effect=no_feedback):
                     data = self.root / "web"
                     item = appmod.model_request("upload", body, data, self.config, self.backend)["item"]
@@ -285,7 +291,7 @@ class AppTests(unittest.TestCase):
 
     def test_failed_apply_on_default_configuration_restores_absent_file(self):
         self.config.unlink()
-        item = self.upload()
+        item = self.stored()
         with patch.object(self.app, "_verify_model", side_effect=[appmod.ApiError("unavailable", 409), True]):
             with self.assertRaisesRegex(appmod.ApiError, "已恢复旧配置"):
                 self.app.apply_model({"slot": "walk", "id": item["id"]})
@@ -294,7 +300,7 @@ class AppTests(unittest.TestCase):
         self.assertFalse(self.app.maintenance)
 
     def test_apply_restart_and_rollback_preserve_tuning_and_never_enable(self):
-        item = self.upload()
+        item = self.stored()
         original = self.config.read_bytes()
         self.app.apply_model({"slot": "walk", "id": item["id"]})
         configured = tomllib.loads(self.config.read_text())
@@ -311,7 +317,7 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.app.model_status()["items"][0]["rollback_protected"])
 
     def test_failed_model_start_recovers_old_config(self):
-        item = self.upload()
+        item = self.stored()
         original = self.config.read_bytes()
         unit = self.backend.unit
         def fail_new_start(verb, name):
@@ -326,42 +332,72 @@ class AppTests(unittest.TestCase):
         starts = [params for method, params in self.backend.calls if method == "unit" and params["verb"] == "start"]
         self.assertEqual(len(starts), 2)
 
-    def test_same_name_retraining_preserves_both_models_and_rollback(self):
+    def test_same_name_replaces_in_place_and_restarts_even_when_path_matches(self):
         first = self.upload()
-        self.app.apply_model(first)
-        first_path = self.app._model_source(first)
-        second = self.upload(data=model() + pb(2, b"another training run"))
-        self.assertNotEqual(first["id"], second["id"])
-        self.assertNotEqual(first_path, self.app._model_source(second))
-        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], first["id"])
+        path = self.app._model_source(first)
+        self.assertEqual(path, self.app.directory / "models/walk/walking.onnx")
+        before = self.config.read_bytes()
+        self.backend.calls.clear()
+        data = model() + pb(2, b"new")
+        second = self.upload(data=data)
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.app.index["models"], [second])
+        self.assertEqual(list((self.app.directory / "models").rglob("*.onnx")), [path])
+        self.assertEqual([p["verb"] for op, p in self.backend.calls if op == "unit"], ["stop", "start"])
         self.app.apply_model(second)
-        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], second["id"])
-        with self.assertRaises(appmod.ApiError):
-            self.app.delete_file("models", first["id"])
+        self.assertEqual(sum(op == "unit" for op, _ in self.backend.calls), 2)
         self.app.apply_model({"rollback": True})
-        self.assertEqual(self.app.model_status()["slots"]["walk"]["id"], first["id"])
-        self.assertEqual(first_path.read_bytes(), model())
+        self.assertEqual(self.app.config_data()["policy"]["walk"], "/old/walk.onnx")
 
-    def test_missing_bound_alias_recovers_on_reupload_and_orphan_can_be_removed(self):
+    def test_failed_same_name_restart_restores_bytes_index_and_config(self):
+        item = self.upload()
+        before = self.config.read_bytes()
+        with patch.object(self.app, "_verify_model", side_effect=[appmod.ApiError("invalid ONNX", 409), True]):
+            with self.assertRaisesRegex(appmod.ApiError, "已恢复"):
+                self.upload(data=model() + pb(2, b"new"))
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.app._model_source(item).read_bytes(), model())
+        self.assertEqual(self.app._load_index()["models"], [item])
+        self.assertFalse(self.app.maintenance)
+
+    def test_upload_consolidates_old_duplicates_only_in_selected_slot(self):
+        first = self.stored(name="v2.onnx")
+        other = self.stored("stand", "v2.onnx")
+        variant = {**first, "id": "f" * 24, "layout": "variant"}
+        self.app.index["models"].append(variant)
+        old_path = self.app.directory / "models" / variant["id"] / variant["name"]
+        old_path.parent.mkdir()
+        old_path.write_bytes(model() + pb(2, b"old variant"))
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(old_path)}))
+        updated = model() + pb(2, b"new upload")
+        item = self.upload(name="v2.onnx", data=updated)
+        self.assertEqual(item["id"], variant["id"])
+        self.assertEqual(len(self.app._load_index()["models"]), 2)
+        path = self.app.directory / "models/walk/v2.onnx"
+        self.assertEqual(self.app.config_data()["policy"]["walk"], str(path))
+        self.assertEqual(path.read_bytes(), updated)
+        self.assertEqual(self.app._model_source(other).read_bytes(), model())
+        self.assertTrue(self.app.model_status()["rollback_available"])
+        self.app.apply_model({"rollback": True})
+        self.assertEqual(path.read_bytes(), old_path.read_bytes())
+
+    def test_missing_bound_alias_is_replaced_with_original_name(self):
         item, path = self.legacy_model()
         self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(path)}))
         path.unlink()
         with self.assertRaises(appmod.ApiError):
             self.app.delete_file("models", item["id"])
-        self.assertEqual(self.upload(name=item["name"])["id"], item["id"])
-        self.assertEqual(path.read_bytes(), model())
-        orphan = self.upload(name="orphan.onnx")
-        self.app._model_source(orphan).unlink()
-        self.assertEqual(self.upload(name="orphan.onnx")["id"], orphan["id"])
-        self.app._model_source(orphan).unlink()
-        self.app.delete_file("models", orphan["id"])
-        self.assertEqual(self.app.index["models"], [item])
-        self.assertFalse(self.backend.calls)
+        uploaded = self.upload(name=item["name"])
+        self.assertEqual(uploaded["id"], item["id"])
+        self.assertEqual(Path(self.app.config_data()["policy"]["walk"]), self.app.directory / "models/walk" / item["name"])
+        self.assertEqual(self.app._model_source(uploaded).read_bytes(), model())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux board uses flock")
     def test_ota_lock_prevents_writes_before_service_stop(self):
         self.config.with_name("updater.toml").write_text(f'state_dir = "{self.root}"\n')
-        item = self.upload()
+        item = self.stored()
         with appmod.model_lock(self.root / "update.lock"):
             for operation in (lambda: self.app.apply_model(item), lambda: self.app.set_detection(True),
                               lambda: self.app.delete_file("models", item["id"])):
@@ -372,10 +408,10 @@ class AppTests(unittest.TestCase):
         self.app.apply_model(item)
 
     def test_corrupt_staged_model_never_stops_robotd(self):
-        item = self.upload()
+        item = self.stored()
         (self.app.directory / "models" / "walk" / item["name"]).write_bytes(b"tampered")
         self.backend.calls.clear()
-        with self.assertRaisesRegex(appmod.ApiError, "校验失败"):
+        with self.assertRaises(appmod.ApiError):
             self.app.apply_model({"slot": "walk", "id": item["id"]})
         self.assertFalse(self.backend.calls)
 
@@ -538,7 +574,7 @@ class AppTests(unittest.TestCase):
         first = request("upload", body)["item"]
         self.assertEqual(request("upload", body)["item"], first)
         self.assertEqual(len(request("list")["items"]), 1)
-        self.assertEqual([op for op, _ in self.backend.calls], ["robot.mode", "robot.health", "robot.subscribe"] * 2)
+        self.assertEqual([p["verb"] for op, p in self.backend.calls if op == "unit"], ["stop", "start"] * 2)
         select = {"slot": "roller", "id": first["id"]}
         request("apply", select)
         calls = self.backend.calls.copy()
@@ -577,26 +613,57 @@ class AppTests(unittest.TestCase):
                 request("delete", {"id": item["id"]})
         self.assertEqual([op for op, _ in self.backend.calls], ["robot.mode", "robot.health", "robot.subscribe"])
 
-    def test_calibrated_stand_and_changed_training_are_rejected_before_control(self):
+    def test_stand_upload_does_not_compare_model_against_calibration(self):
         calibration = self.root / "stand.json"
         calibration.write_text('{"model_sha256":"different"}')
         self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"stand_calibration": str(calibration)}))
-        item = self.upload("stand")
-        with self.assertRaisesRegex(appmod.ApiError, "站姿标定"):
-            self.app.apply_model({"slot": "stand", "id": item["id"]})
-        self.assertFalse(self.backend.calls)
-        item = self.upload("walk")
-        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"gain": 7}))
-        with self.assertRaisesRegex(appmod.ApiError, "训练配置"):
-            self.app.apply_model({"slot": "walk", "id": item["id"]})
-        self.assertFalse(self.backend.calls)
+        self.upload("stand")
+        self.assertEqual(self.app.config_data()["policy"]["stand_calibration"], str(calibration))
+        self.assertEqual([p["verb"] for op, p in self.backend.calls if op == "unit"], ["stop", "start"])
+
+    def test_web_model_survives_mode_offset_and_gain_changes_and_legacy_metadata(self):
+        directory = self.root / "web"
+        def call(op, body=None):
+            return appmod.model_request(op, body or {}, directory, self.config, self.backend)
+
+        before = call("list")
+        self.assertTrue(before["training"])  # Required by existing Android clients.
+        body = {"slot": "kick_right", "name": "kick_right_v2.9.onnx",
+                "data_base64": base64.b64encode(model()).decode(),
+                "contract": {"obs": 61, "actions": 14, "training": "a" * 64}}
+        item = self.stored("kick_right", body["name"], directory)
+        # An existing installation has already saved the old config fingerprint.
+        index = directory / "index.json"
+        saved = json.loads(index.read_bytes())
+        saved["models"][0]["contract"]["training"] = "b" * 64
+        appmod.json_write(index, saved)
+
+        tuning = {"mode": "roller", "joint_offset": [0.01] * 14, "gain": 7}
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", tuning))
+        self.backend.mode = "roller"
+        self.assertEqual(call("list")["training"], before["training"])
+        applied = call("apply", {"slot": item["slot"], "id": item["id"]})
+        self.assertIn("尚未加载", applied["message"])
+        self.assertTrue(applied["models"]["items"][0]["in_use"])
+        self.assertEqual(call("upload", body)["item"]["id"], item["id"])
+        self.assertEqual(len(call("list")["items"]), 1)
+
+        rollback = directory / "model-rollback.json"
+        record = json.loads(rollback.read_bytes())
+        self.assertNotIn("training", record)
+        appmod.json_write(rollback, {**record, "training": "c" * 64})
+        tuning.update(mode="walk", joint_offset=[-0.02] * 14, gain=6)
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", tuning))
+        self.backend.mode = "walk"
+        call("apply", {"rollback": True})
+        self.assertEqual(tomllib.loads(self.config.read_text())["policy"], {**tuning, "walk": "/old/walk.onnx"})
 
     def test_model_update_automatically_stops_speech_and_relaxes_before_restart(self):
         self.backend.native_speech_enabled = True
         self.backend.torque_off = False
         data = self.root / "web"
         body = {"name": "walk.onnx", "slot": "walk", "data_base64": base64.b64encode(model()).decode(),
-                "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+                "contract": {"obs": 61, "actions": 14}}
         item = appmod.model_request("upload", body, data, self.config, self.backend)["item"]
         appmod.model_request("apply", {"slot": "walk", "id": item["id"]}, data, self.config, self.backend)
         methods = [op for op, _ in self.backend.calls]
@@ -688,26 +755,22 @@ class AppTests(unittest.TestCase):
             with self.assertRaisesRegex(appmod.ApiError, "invalid ONNX"):
                 self.app._verify_model("walk", {}, "/data/chosen.onnx")
 
-    def test_existing_companion_model_fingerprint_with_roller_setting(self):
-        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"roller": "/existing/roller.onnx"}))
-        item = self.upload()
-        current = self.app.training()[0]
-        old = self.app.training(legacy=True)[0]
-        self.assertNotEqual(old, current)
-        self.app.index["models"][0]["contract"]["training"] = old
-        result = self.app.apply_model({"slot": "walk", "id": item["id"]})
-        self.assertTrue(result["models"]["items"][0]["in_use"])
+    def test_companion_can_roll_back_to_old_library_item_after_config_change(self):
+        old, _ = self.legacy_model()
+        self.app.apply_model(old)
+        prior = self.config.read_bytes()
+        item = self.stored()
+        self.app.apply_model(item)
+        self.config.write_bytes(appmod.edit_toml(self.config.read_bytes(), "policy", {"gain": 7}))
+        self.app.apply_model({"rollback": True})
+        self.assertEqual(self.config.read_bytes(), appmod.edit_toml(prior, "policy", {"gain": 7}))
 
-    def test_web_worker_capacity_failure_preserves_index_and_files(self):
-        body = {"name": "fresh.onnx", "slot": "walk", "data_base64": base64.b64encode(model()).decode(),
-                "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
+    def test_web_upload_has_no_model_count_or_library_size_gate(self):
         self.app.models_only = True
-        for entry_list in ([{"name": "old"}] * 128, [{"name": "old", "bytes": 512 * 1024 * 1024}]):
-            self.app.index["models"] = entry_list
-            with self.assertRaisesRegex(appmod.ApiError, "库已满"):
-                self.app.upload_model(body)
-            self.assertEqual(list((self.app.directory / "models").iterdir()), [])
-        self.assertFalse(self.backend.calls)
+        self.app.index["models"] = [{"name": f"{i}.onnx", "id": f"{i:024x}", "bytes": 5000000,
+                                     "slot": "walk", "layout": "slot"} for i in range(128)]
+        self.upload(name="x" * 145 + ".onnx")
+        self.assertEqual(len(self.app.index["models"]), 129)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "board flock")
     def test_concurrent_worker_reports_conflict_before_reading_index(self):
@@ -741,10 +804,7 @@ class AppTests(unittest.TestCase):
                 original = self.config.read_bytes()
                 def call(op, body):
                     return appmod.model_request(op, body, directory, self.config, self.backend)
-                upload = {"name": "my own.onnx", "slot": "stand",
-                          "data_base64": base64.b64encode(model()).decode(),
-                          "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}}
-                item = call("upload", upload)["item"]
+                item = self.stored("stand", "my own.onnx", directory)
                 stopped, interrupted = False, False
                 rpc = self.backend.rpc
                 def robot_call(*args, **kwargs):
@@ -764,8 +824,12 @@ class AppTests(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt):
                         call("apply", item)
                     self.assertTrue(stopped)
+                    journal = directory / "transaction.json"
+                    record = json.loads(journal.read_bytes())
+                    record["rollback"]["training"] = "d" * 64
+                    appmod.json_write(journal, record)
                     self.assertIn("recovery", call("list", {}))
-                    self.assertEqual(call("upload", upload)["item"]["id"], item["id"])
+                    self.assertEqual(call("list", {})["items"][0]["id"], item["id"])
                     self.assertTrue(stopped)
                     with self.assertRaisesRegex(appmod.ApiError, "offline"):
                         call("apply", item)
@@ -790,9 +854,7 @@ class AppTests(unittest.TestCase):
                 original = self.config.read_bytes()
                 def call(op, body):
                     return appmod.model_request(op, body, directory, self.config, self.backend)
-                item = call("upload", {"name": "stand_v7.onnx", "slot": "stand",
-                    "data_base64": base64.b64encode(model()).decode(),
-                    "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}})["item"]
+                item = self.stored("stand", "stand_v7.onnx", directory)
                 unit, write = self.backend.unit, appmod.json_write
                 def interrupt_unit(verb, name):
                     if verb == boundary:
@@ -821,7 +883,7 @@ class AppTests(unittest.TestCase):
                     call("apply", {"rollback": True})
                 self.assertEqual(self.config.read_bytes(), original)
 
-    def test_pending_model_upload_without_motion_then_explicit_repair(self):
+    def test_pending_model_upload_only_replaces_after_safe_stop(self):
         directory = self.root / "web"
         directory.mkdir()
         marker = directory / "transaction.json"
@@ -831,20 +893,19 @@ class AppTests(unittest.TestCase):
         self.backend.torque_off = False
         self.assertIn("recovery", call("list", {}))
         original = self.config.read_bytes()
-        item = call("upload", {"name": "stand_v7.onnx", "slot": "stand",
-            "data_base64": base64.b64encode(model()).decode(),
-            "contract": {"obs": 61, "actions": 14, "training": self.app.training()[0]}})["item"]
+        item = self.stored("stand", "stand_v7.onnx", directory)
+        body = {"slot": "stand", "name": item["name"], "data_base64": base64.b64encode(model()).decode()}
         with self.assertRaisesRegex(appmod.ApiError, "卸力"):
             call("delete", item)
         self.assertTrue(marker.exists())
         self.assertFalse(any(op in ("unit", "robot.relax", "robot.enable") for op, _ in self.backend.calls))
         with patch.object(appmod.Application, "_prepare_model_restart", side_effect=appmod.ApiError("busy", 409)):
             with self.assertRaisesRegex(appmod.ApiError, "busy"):
-                call("apply", item)
+                call("upload", body)
         self.assertTrue(marker.exists())
         self.assertEqual(self.config.read_bytes(), original)
         self.assertFalse(any(op == "unit" for op, _ in self.backend.calls))
-        call("apply", item)
+        call("upload", body)
         self.assertFalse(marker.exists())
         operations = [op for op, _ in self.backend.calls]
         self.assertLess(operations.index("robot.safeToRestart"), operations.index("unit"))
@@ -881,8 +942,8 @@ class AppTests(unittest.TestCase):
         other.mkdir()
         marker = other / "transaction.json"
         marker.write_bytes(b"damaged")
-        first = self.upload(name="first.onnx")
-        second = self.upload(name="second.onnx")
+        first = self.stored(name="first.onnx")
+        second = self.stored(name="second.onnx")
         target = self.app._model_source(first)
         (other / "model-before-apply.toml").write_bytes(
             appmod.edit_toml(self.config.read_bytes(), "policy", {"walk": str(target)}))
@@ -900,8 +961,10 @@ class AppTests(unittest.TestCase):
         marker.write_bytes(b"live")
         with appmod.model_lock(self.config.parent / ".duck-model.lock"):
             for op in ("list", "upload", "apply", "delete"):
+                body = ({"slot": "walk", "name": "test.onnx", "data_base64": base64.b64encode(model()).decode()}
+                        if op == "upload" else {"id": "c" * 24})
                 with self.assertRaisesRegex(appmod.ApiError, "另一项"):
-                    appmod.model_request(op, {"id": "c" * 24}, self.app.directory, self.config, self.backend)
+                    appmod.model_request(op, body, self.app.directory, self.config, self.backend)
         self.assertEqual(marker.read_bytes(), b"live")
         self.assertFalse(self.backend.calls)
         self.assertNotIn("recovery", appmod.model_request("list", {}, self.app.directory, self.config, self.backend))
@@ -934,7 +997,7 @@ class AppTests(unittest.TestCase):
                 attr.reset_mock()
 
     def test_corrupt_index_recovers_mirror_and_bad_rollback_does_not_block_listing(self):
-        item = self.upload()
+        item = self.stored()
         directory = self.app.directory
         (directory / "index.json").write_bytes(b'{"models": [null],"audio":[]}')
         (directory / "model-rollback.json").write_bytes(b"\xff")
@@ -946,22 +1009,23 @@ class AppTests(unittest.TestCase):
         appmod.model_request("apply", item, directory, self.config, self.backend)
         self.assertTrue(self.app.model_status()["items"][0]["in_use"])
 
-    def test_reimport_after_loss_of_both_indexes_preserves_bytes_and_contract(self):
-        item = self.upload()
+    def test_reimport_after_loss_of_both_indexes_replaces_named_file(self):
+        item = self.stored()
         directory = self.app.directory
         source = self.app._model_source(item)
         (directory / "index.json").write_bytes(b"\xff")
         (directory / "index.mirror.json").write_bytes(b"[]")
-        body = {"slot": "walk", "name": item["name"], "contract": item["contract"]}
-        for data in (model(60), model() + pb(2, b"changed")):
-            with self.assertRaises(appmod.ApiError):
-                appmod.model_request("upload", dict(body, data_base64=base64.b64encode(data).decode()),
-                                     directory, self.config, self.backend)
-            self.assertEqual(source.read_bytes(), model())
-        result = appmod.model_request("upload", dict(body, data_base64=base64.b64encode(model()).decode()),
-                                      directory, self.config, self.backend)
-        self.assertEqual(result["item"]["sha256"], item["sha256"])
+        body = {"slot": "walk", "name": item["name"]}
+        def upload(data):
+            return appmod.model_request("upload", dict(body, data_base64=base64.b64encode(data).decode()),
+                                        directory, self.config, self.backend)
+        with self.assertRaises(appmod.ApiError):
+            upload(model(60))
+        self.assertEqual(source.read_bytes(), model())
         self.assertFalse(self.backend.calls)
+        changed = model() + pb(2, b"changed")
+        self.assertTrue(upload(changed)["models"]["items"][0]["in_use"])
+        self.assertEqual(source.read_bytes(), changed)
 
     def test_embedded_worker_cli_exposes_only_status_and_body(self):
         args = [sys.executable, "-I", "-B", "-c", Path(appmod.__file__).read_text(encoding="utf-8"),
@@ -1307,6 +1371,30 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("/api/rpc", {"method": "system.reboot"}, token)[0], 404)
         self.assertEqual(self.request("/api/audio", {"name": "a.wav", "data_base64": base64.b64encode(wav()).decode()}, token)[0], 200)
         self.assertFalse(any(method == "system.reboot" for method, _ in self.backend.calls))
+
+    def test_old_client_list_upload_then_apply_only_restarts_once_per_upload(self):
+        token = self.request("/api/session", {"pin": "000000"})[1]["token"]
+        previous = self.request("/api/models", token=token)[1]
+        slot, name = "kick_right", "右踢腿 v2.9.onnx"
+        for revision in (1, 2):
+            data = model() + pb(2, str(revision).encode())
+            body = {"slot": slot, "name": name, "data_base64": base64.b64encode(data).decode(),
+                    "contract": {"obs": 61, "actions": 14, "training": previous["training"]}}
+            status, result = self.request("/api/models", body, token)
+            self.assertEqual(status, 200, result)
+            item = result["item"]
+            self.assertEqual(item["name"], name)
+            self.assertEqual(item["bytes"], len(data))
+            self.assertRegex(item["id"], "^[0-9a-f]{24}$")
+            self.assertEqual(result["models"]["slots"][slot]["id"], item["id"])
+            path = self.app.directory / "models" / slot / name
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(self.app.config_data()["policy"][slot], str(path))
+            status, applied = self.request("/api/models/apply", {"slot": slot, "id": item["id"]}, token)
+            self.assertEqual(status, 200, applied)
+            self.assertEqual(len(applied["models"]["items"]), 1)
+            self.assertEqual([p["verb"] for op, p in self.backend.calls if op == "unit"],
+                             ["stop", "start"] * revision)
 
     def test_unauthenticated_upload_rejected_before_body_read(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)

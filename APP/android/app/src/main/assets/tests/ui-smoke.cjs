@@ -160,6 +160,11 @@ if(r.op==='connect'){window.__nativeSerial=window.__deviceSerial;result={host:'1
 if(r.op==='wifiInfo')result={ssid:'Duck Home'};
 if(r.op==='login'){window.__loginTimes.push(performance.now());window.__mode=r.mode||'web';if(window.__mode==='service')window.__voice=true;result={host:'192.168.1.2',mode:window.__mode,signallingPort:8443,networkGeneration:window.__generation=(window.__generation||0)+1};if(window.__loginHold){window.__finishLogin=()=>window.duckNativeResult({id:r.id,result});return;}}
 if(r.op==='setIdentity'){window.__nativeSerial=r.serial;result={ok:true,serial:r.serial};}
+if(r.op==='pickUpload'&&r.kind==='model'){
+const item={id:'123456789abcdef012345678',slot:r.slot,name:'roller_v3.onnx',in_use:true};
+window.__models.items=[item];window.__models.slots[r.slot]={id:item.id,path:'/models/'+r.slot+'/'+item.name};
+result={ok:true,slot:r.slot,item,message:'已应用 roller_v3.onnx'};
+}
 if(r.op==='pickUpload'&&r.kind==='audio'){
 const finish=()=>{if(window.__uploadError){window.duckNativeResult({id:r.id,error:window.__uploadError});return;}
 const item={id:r.replace_id||'aaaaaaaaaaaaaaaaaaaaaaaa',name:window.__uploadName,bytes:48044,duration_s:1};
@@ -508,6 +513,9 @@ async function modelLibraryCases() {
   assert.equal(await evaluate("document.querySelector('#loadedModelFile').textContent"), '切换到轮滑模式时加载');
   await click('#uploadModel');
   assert.equal(await evaluate(`window.__calls.some(r=>r.op==='pickUpload'&&r.kind==='model'&&r.slot==='roller'&&r.modelPin==='000000')`), true);
+  await waitFor("document.querySelector('#configuredModelFile').textContent==='roller_v3.onnx'", 'Upload applies immediately');
+  assert.equal(await evaluate("document.querySelector('#modelResult').textContent"), '已应用 roller_v3.onnx');
+  assert.equal(await evaluate("window.__calls.filter(r=>r.path==='/api/models/apply').length"), 0);
   await evaluate(`window.__models.items=[{id:'0123456789abcdef01234567',slot:'roller',name:'test.onnx'}];document.querySelector('#modelPin').value='021234'`);
   await click('#refreshModels');
   await evaluate("window.__holdModelApply=true;window.__modelConfirms=[];window.confirm=text=>{window.__modelConfirms.push(text);return false;}");

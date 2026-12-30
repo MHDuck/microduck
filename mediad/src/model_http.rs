@@ -227,7 +227,11 @@ impl Gateway {
         })
         .await
         .map_err(timed_out)??;
-        let wait = Duration::from_secs(if op == "apply" { 195 } else { 30 });
+        let wait = Duration::from_secs(if matches!(op, "apply" | "upload") {
+            195
+        } else {
+            30
+        });
         reply(
             &timeout(wait, read_line(&mut stream))
                 .await

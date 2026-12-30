@@ -1860,7 +1860,7 @@
   async function refreshModels() {
     await libraryOperation(readModels);
   }
-  async function applyModel(model) {
+  async function applyModel(model, importing = false) {
     if (state.modelTask || modelLibraryBusy()) return;
     if (!state.online || !state.foreground || state.loginEpoch !== null || state.driveModeTask || state.powerBusy || updater?.applying || servos.calibrating)
       throw new Error('请等待当前操作结束后再更新模型配置。');
@@ -1874,14 +1874,33 @@
       renderEnabled(); renderActions();
       if (model) $('modelSlot').value = model.slot;
       renderModelFiles();
-      $('modelResult').textContent = model ? `正在应用 ${model.name}，请托稳鸭子。` : '正在回滚上次模型配置，请托稳鸭子。';
+      $('modelResult').textContent = importing ? '选择模型后将自动应用，请托稳鸭子。' : model ? `正在应用 ${model.name}，请托稳鸭子。` : '正在回滚上次模型配置，请托稳鸭子。';
       if (servos.locked) await servos.release();
       if (manual.pending) await manual.pending.catch(() => {});
       while (manual.releasing && current()) await new Promise(resolve => setTimeout(resolve, 20));
       if (!current() || !state.foreground) return;
-      const result = await post('/api/models/apply', model ? { slot: model.slot, id: model.id } : { rollback: true });
+      let result;
+      if (importing) {
+        const slot = $('modelSlot').value;
+        cancelPhoneInput('正在更新模型，手机语音已取消。');
+        result = await native('pickUpload', { kind: 'model', slot, training: state.models.training,
+          ...(state.mode === 'web' ? { modelPin: modelWritePin() } : {}) });
+        if (!current()) return;
+        // Older boards only stage uploads. Do not send a second apply on newer boards.
+        if (!result?.slot && result?.item?.id) {
+          await readModels();
+          if (!current() || !state.foreground) return;
+          const item = state.models.items?.find(entry => entry.id === result.item.id && entry.slot === slot);
+          if (!item) throw new Error('文件已上传，暂时无法确认配置，请刷新模型库。');
+          if (!item.in_use) result = await post('/api/models/apply', { slot, id: item.id });
+        } else if (!result?.slot) {
+          throw new Error('请刷新模型库确认上传结果。');
+        }
+      } else {
+        result = await post('/api/models/apply', model ? { slot: model.slot, id: model.id } : { rollback: true });
+      }
       if (current() && result.slot) $('modelSlot').value = result.slot;
-      message = result.message || (model ? '板端已应用模型配置。' : '板端已回滚模型配置。');
+      message = result.message || (model || importing ? '已应用模型。' : '已回滚模型配置。');
     } catch (error) {
       failed = true; message = explain(error);
     } finally {
@@ -1891,7 +1910,7 @@
           if (state.mode === 'web' && !webBackend?.capabilities.modelsManage) message += ` ${state.models.reason || '无法刷新模型库。'}`;
           await refreshStatus();
         }
-        catch (error) { message += ` 状态刷新失败：${explain(error)}`; }
+        catch { if (!failed) message += ' 请稍后刷新查看运行状态。'; }
         if (current()) {
           $('modelResult').textContent = message;
           if (message) toast(message, failed);
@@ -1927,18 +1946,15 @@
     if (!hasRoller && $('modelSlot').value === 'roller') $('modelSlot').value = 'walk';
     renderModelFiles();
     const contract = state.models.training_details;
-    $('trainingInfo').textContent = contract?.obs && contract?.actions ? `训练配置 · ${contract.obs} 维观测 / ${contract.actions} 维动作`
-      : state.models.training ? '已读取板端训练配置' : '尚未读取训练配置';
+    $('trainingInfo').textContent = contract?.obs && contract?.actions ? `模型尺寸 · ${contract.obs} 维输入 / ${contract.actions} 维输出` : '';
     const recovering = Boolean(state.models.recovery);
     for (const note of [state.models.recovery, state.models.index_notice]) {
       if (note) $('trainingInfo').textContent += ' · ' + note;
     }
     if (!(state.models.items || []).length) empty(list, state.mode === 'web' && !webBackend?.capabilities.modelsManage
-      ? '可继续使用鸭子已配置的动作。' : '模型库为空，可导入匹配训练配置的模型。');
+      ? '可继续使用鸭子已配置的动作。' : '模型库为空，请选择文件。');
     for (const model of state.models.items || []) {
-      const repeated = state.models.items.some(other => other.id !== model.id && other.slot === model.slot && other.name === model.name);
-      const suffix = repeated ? ' · ' + (model.sha256 || model.id).slice(0, 8) : '';
-      const row = infoRow(list, (model.name || '未记录文件名') + suffix, `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? (recovering ? ' · 已配置' : ' · 已应用') : ''}`);
+      const row = infoRow(list, model.name || '未记录文件名', `${C.SLOTS[model.slot] || model.slot} · ${bytes(model.bytes)}${model.in_use ? (recovering ? ' · 已配置' : ' · 已应用') : ''}`);
       const useOriginalName = model.in_use && model.needs_named_path === true;
       const label = useOriginalName ? '使用原文件名' : !model.in_use ? '应用' : recovering ? '重新应用' : '已应用';
       const apply = button(row, label, '', () => applyModel(model));
@@ -1952,16 +1968,7 @@
     }
   }
   $('refreshModels').onclick = () => busy($('refreshModels'), refreshModels);
-  $('uploadModel').onclick = () => busy($('uploadModel'), () => libraryOperation(async () => {
-    const epoch = sessionEpoch;
-    if (!state.models.training) await readModels();
-    if (sessionEpoch !== epoch || !state.online) return;
-    if (!state.models.training || (state.mode === 'web' && !webBackend?.capabilities.modelsManage)) throw new Error('无法读取模型库，请刷新后重试。');
-    await native('pickUpload', { kind: 'model', slot: $('modelSlot').value, training: state.models.training,
-      ...(state.mode === 'web' ? { modelPin: modelWritePin() } : {}) });
-    if (sessionEpoch !== epoch || !state.online) return;
-    await readModels(); toast('模型已导入，点击应用后生效');
-  }));
+  $('uploadModel').onclick = () => busy($('uploadModel'), () => applyModel(null, true));
   $('rollbackModel').onclick = () => busy($('rollbackModel'), () => applyModel(null));
 
   const audioNames = { alarm: '警报', greet: '打招呼', inquire: '好奇', peck: '啄啄', chirp: '啾啾', coo: '咕咕', laugh: '笑声', wheee: '欢呼' };

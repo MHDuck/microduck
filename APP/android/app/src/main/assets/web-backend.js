@@ -377,8 +377,7 @@
           const value = await this.modelLibraryRequest('GET', '/api/models');
           if (version !== this.modelLibraryVersion) return this.modelStatus();
           requireValue(value?.models_manage === true && Array.isArray(value.items) && value.slots
-            && typeof value.slots === 'object' && !Array.isArray(value.slots) && typeof value.training === 'string'
-            && value.training.length > 0, value?.error || UNSUPPORTED.models);
+            && typeof value.slots === 'object' && !Array.isArray(value.slots), value?.error || UNSUPPORTED.models);
           this.modelLibrary = value;
           this.capabilities.modelsManage = true;
         } catch (error) {

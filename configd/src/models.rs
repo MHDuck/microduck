@@ -103,7 +103,7 @@ impl ModelRequests {
             Err(_) => {
                 let activity = match active.0.as_str() {
                     "apply" => "切换模型或恢复配置",
-                    "upload" => "接收或校验模型",
+                    "upload" => "接收并应用模型",
                     "delete" => "删除模型",
                     _ => "处理其他请求",
                 };
@@ -228,7 +228,7 @@ async fn run_worker(op: &str, body: &[u8]) -> io::Result<Value> {
     // A stuck child must not own the only permit forever. Give rollback longer
     // than the client's 180 s reply deadline, within systemd's 240 s stop budget.
     let seconds = match op {
-        "apply" => 220,
+        "apply" | "upload" => 220,
         "list" => 12,
         _ => 25,
     };
@@ -301,7 +301,7 @@ mod tests {
         drop(apply);
         let upload = requests.admit("upload").await.unwrap();
         let busy = requests.admit("apply").await.unwrap_err();
-        assert!(busy["body"]["error"].as_str().unwrap().contains("校验模型"));
+        assert!(busy["body"]["error"].as_str().unwrap().contains("应用模型"));
         drop(upload);
         assert!(requests.drain().await);
         assert_eq!(requests.admit("list").await.unwrap_err()["status"], 503);

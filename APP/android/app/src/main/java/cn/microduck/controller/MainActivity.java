@@ -413,7 +413,7 @@ public final class MainActivity extends Activity {
                     getPreferences(MODE_PRIVATE).edit().putString("settings-" + serial, r.getJSONObject("value").toString()).apply();
                     answer(r, DuckBle.obj("ok", true), null); break;
                 case "loadSettings": answer(r, new JSONObject(getPreferences(MODE_PRIVATE).getString("settings-" + serial, "{}")), null); break;
-                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.40", "android", Build.VERSION.RELEASE), null); break;
+                case "appInfo": answer(r, DuckBle.obj("name", "MicroDuck", "version", "0.1.41", "android", Build.VERSION.RELEASE), null); break;
                 case "pickUpload": {
                     if (uploadRequest != null) throw new IllegalStateException("已有文件正在选择或上传");
                     String kind = r.getString("kind");
@@ -485,6 +485,7 @@ public final class MainActivity extends Activity {
         target = cleanHost(target, false);
         boolean diagnostics = path.equals("/api/diagnostics") && method.equals("GET");
         boolean webModels = webLibrary && path.startsWith("/api/models");
+        boolean modelRequest = path.startsWith("/api/models");
         if (webModels) validateModelLibraryRequest("web", method, path);
         else if (webLibrary) validateAudioLibraryRequest("web", method, path);
         if (!diagnostics && !webLibrary && !path.equals("/api/session") && auth.isEmpty()) throw new IllegalStateException("请先连接鸭子的板端配套服务");
@@ -493,11 +494,14 @@ public final class MainActivity extends Activity {
         String operation = webModels ? "模型库" : webLibrary ? "音频库" : diagnostics ? "硬件诊断" : "增强服务";
         HttpURLConnection connection;
         try { connection = selectedRoute.open(url); }
-        catch (Exception error) { throw selectedRoute.failure(operation + "网络连接", url.toString(), error); }
+        catch (Exception error) {
+            if (modelRequest) throw new IOException("无法连接模型服务，请检查鸭子连接。", error);
+            throw selectedRoute.failure(operation + "网络连接", url.toString(), error);
+        }
         connection.setConnectTimeout(5000);
         connection.setReadTimeout(diagnostics ? 3000 : webModels && method.equals("GET") ? 18000
                 : webLibrary && method.equals("GET") ? 5000
-                : path.equals("/api/models/apply") ? (webModels ? 210000 : 120000) : path.equals("/api/control") ? 1500 : 30000);
+                : modelRequest && method.equals("POST") ? 210000 : path.equals("/api/control") ? 1500 : 30000);
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Accept", "application/json");
@@ -538,6 +542,13 @@ public final class MainActivity extends Activity {
             }
             return result;
         } catch (Exception error) {
+            if (modelRequest) {
+                if (error instanceof java.net.SocketTimeoutException)
+                    throw new IOException("模型服务响应超时，请刷新确认结果。", error);
+                if (error instanceof java.net.SocketException || error instanceof java.net.UnknownHostException)
+                    throw new IOException("模型服务连接已断开，请重新连接后刷新。", error);
+                throw error;
+            }
             throw selectedRoute.failure(operation + "请求 " + path, url.toString(), error);
         } finally { connection.disconnect(); }
     }
@@ -581,7 +592,9 @@ public final class MainActivity extends Activity {
                 }
                 if (!audio) {
                     body.put("slot", r.getString("slot"));
-                    body.put("contract", DuckBle.obj("obs", 61, "actions", 14, "training", r.get("training")));
+                    // Only older servers require the training field.
+                    if (!r.optString("training", "").isEmpty())
+                        body.put("contract", DuckBle.obj("obs", 61, "actions", 14, "training", r.get("training")));
                 }
                 checkUpload(upload);
                 return http("POST", audio ? "/api/audio" : "/api/models", body, upload.host, upload.token, upload.route, bytes, upload.mode.equals("web"), r.optString("modelPin", ""));

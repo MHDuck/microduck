@@ -37,6 +37,10 @@ from urllib.parse import urlsplit
 
 SLOTS = ("walk", "stand", "sitstand", "ground_pick", "kick_left", "kick_right", "roulade")
 MODEL_SLOTS = (*SLOTS, "roller")
+# Existing Android clients require a nonempty "training" field. It describes
+# the ONNX interface only and never depends on robotd.toml.
+MODEL_DIMENSIONS = {"obs": 61, "actions": 14}
+MODEL_INTERFACE = "onnx-obs61-actions14"
 WEB_MODELS = Path("/var/lib/robot/config/web-models")
 COMPANION_DATA = Path("/var/lib/duck-app")
 BOARD_CONFIG = Path("/etc/robot/robotd.toml")
@@ -224,64 +228,17 @@ def field_bytes(data, field):
 
 
 def check_onnx(data):
+    """Inspect only the trailing widths. robotd loads and runs the actual graph."""
     graphs = field_bytes(data, 7)
-    require(len(graphs) == 1, "模型必须包含一个 ONNX graph")
-    graph = graphs[0]
-    inputs, outputs = field_bytes(graph, 11), field_bytes(graph, 12)
-    require(len(inputs) == 1 and len(outputs) == 1, "只接受单输入单输出运动模型")
-    for value_info, width, name in ((inputs[0], 61, b"obs"), (outputs[0], 14, None)):
-        names = field_bytes(value_info, 1)
-        require(names and (name is None or names[0] == name), "模型输入必须名为 obs")
-        types = field_bytes(value_info, 2)
-        tensors = field_bytes(types[0], 1) if types else []
-        require(len(tensors) == 1, "模型输入输出必须为 float32 tensor")
-        fields = list(protobuf_fields(tensors[0]))
-        require(any(key == 1 and wire == 0 and val == 1 for key, wire, val in fields), "只接受 float32 模型")
-        shapes = field_bytes(tensors[0], 2)
-        dims = field_bytes(shapes[0], 1) if shapes else []
-        require(len(dims) == 2, "模型维度必须为 [batch,61] → [batch,14]")
-        trailing = [val for key, wire, val in protobuf_fields(dims[1]) if key == 1 and wire == 0]
-        require(trailing == [width], f"模型维度不匹配，要求 {width}")
-        batch = [val for key, wire, val in protobuf_fields(dims[0]) if key == 1 and wire == 0]
-        require(not batch or batch == [1], "只接受 batch=1 或动态batch")
-    # ONNX TensorProto external_data=13/data_location=14 also occur in Constant
-    # attributes, sparse tensors and local functions, not just initializers.
-    def inspect_tensor(tensor):
-        require(not any(key == 13 or (key == 14 and wire == 0 and val == 1)
-                        for key, wire, val in protobuf_fields(tensor)), "不接受外部权重文件的 ONNX")
-
-    def inspect_sparse(tensor):
-        for value in field_bytes(tensor, 1) + field_bytes(tensor, 2):
-            inspect_tensor(value)
-
-    def inspect_attribute(attribute, depth):
-        for tensor in field_bytes(attribute, 5) + field_bytes(attribute, 10):
-            inspect_tensor(tensor)
-        for sparse in field_bytes(attribute, 22) + field_bytes(attribute, 23):
-            inspect_sparse(sparse)
-        for nested in field_bytes(attribute, 6) + field_bytes(attribute, 11):
-            inspect_graph(nested, depth + 1)
-
-    def inspect_nodes(nodes, depth):
-        for node in nodes:
-            for attribute in field_bytes(node, 5):
-                inspect_attribute(attribute, depth)
-
-    def inspect_graph(payload, depth=0):
-        require(depth < 32, "ONNX graph 嵌套过深")
-        for tensor in field_bytes(payload, 5):
-            inspect_tensor(tensor)
-        for sparse in field_bytes(payload, 15):
-            inspect_sparse(sparse)
-        inspect_nodes(field_bytes(payload, 1), depth)
-    inspect_graph(graph)
-    for function in field_bytes(data, 25):
-        inspect_nodes(field_bytes(function, 7), 0)
-        for attribute in field_bytes(function, 11):
-            inspect_attribute(attribute, 0)
-    for training in field_bytes(data, 20):
-        for training_graph in field_bytes(training, 1) + field_bytes(training, 2):
-            inspect_graph(training_graph)
+    require(graphs, "无法读取 ONNX 计算图")
+    for field, key, label in ((11, "obs", "输入"), (12, "actions", "输出")):
+        values = field_bytes(graphs[0], field)
+        for tag in (2, 1, 2, 1):  # ValueInfo.type → tensor_type → shape → dim
+            values = field_bytes(values[0], tag) if values else []
+        width = MODEL_DIMENSIONS[key]
+        require(values and any(k == 1 and wire == 0 and value == width
+                               for k, wire, value in protobuf_fields(values[-1])),
+                f"ONNX {label}维度必须为 {width}")
 
 
 def wav_info(data):
@@ -325,13 +282,13 @@ def wav_mouth_envelope(data):
 
 
 def valid_model_name(name):
-    return (isinstance(name, str) and 1 <= len(name) <= 128 and name.lower().endswith(".onnx")
+    return (isinstance(name, str) and name.lower().endswith(".onnx")
             and name.isprintable() and not any(c in name for c in "\\/:") and len(name.encode("utf-8")) <= 255)
 
 
 def decode_upload(body, limit, suffix):
     name = body.get("name")
-    require(isinstance(name, str) and 1 <= len(name) <= 128 and Path(name).name == name
+    require(isinstance(name, str) and (suffix == ".onnx" or len(name) <= 128) and Path(name).name == name
             and not any(c in name for c in "\\/:\x00") and name.lower().endswith(suffix), "文件名无效")
     encoded = body.get("data_base64")
     require(isinstance(encoded, str) and len(encoded) <= ((limit + 2) // 3) * 4, "上传文件过大", 413)
@@ -681,15 +638,6 @@ class Application:
             require(not path.exists() or path.is_file(), "模型路径不是普通文件", 503)
 
     @staticmethod
-    def _write_named_model(path, data):
-        if path.exists():
-            require(path.is_file() and path.read_bytes() == data, "该槽位已有同名版本，请更换模型文件名", 409)
-            return
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        sync_directory(path.parent.parent)
-        atomic_write(path, data)
-
-    @staticmethod
     def _read_index(path):
         value = json.loads(path.read_bytes())
         if (not isinstance(value, dict) or not isinstance(value.get("models"), list)
@@ -700,10 +648,7 @@ class Application:
             if (not isinstance(item, dict) or not re.fullmatch(r"[0-9a-f]{24}", str(item.get("id")))
                     or not isinstance(item.get("id"), str) or item["id"] in seen
                     or item.get("slot") not in MODEL_SLOTS or not isinstance(item.get("name"), str)
-                    or not isinstance(item.get("bytes"), int) or not 0 < item["bytes"] <= MODEL_LIMIT
-                    or not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
-                    or not isinstance(item.get("contract"), dict)
-                    or not isinstance(item["contract"].get("training"), str)):
+                    or not isinstance(item.get("bytes"), int) or not 0 < item["bytes"] <= MODEL_LIMIT):
                 raise ValueError("invalid model entry")
             seen.add(item["id"])
         return value
@@ -717,8 +662,7 @@ class Application:
             return self._read_index(path)
         except (ValueError, RecursionError, FileNotFoundError):
             pass
-        # No inferred training credentials. When both copies are lost, keep
-        # every original file and require a matching, validated re-import.
+        # When both copies are lost, keep every original file for re-import.
         try:
             result = self._read_index(mirror)
             self.index_notice = "模型索引已从副本恢复"
@@ -745,17 +689,9 @@ class Application:
     def config_data(self):
         return tomllib.loads(self.config_bytes().decode())
 
-    def training(self, *, legacy=False):
-        config = self.config_data()
-        policy = config.get("policy", {})
-        detail = {"variant": config.get("platform", {}).get("variant", "open_microduck"), "obs": 61, "actions": 14,
-                  "input": "obs", "mouth_in_policy": False,
-                  "policy": {key: value for key, value in policy.items() if key not in (SLOTS if legacy else MODEL_SLOTS)}}
-        digest = hashlib.sha256(json.dumps(detail, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        return digest, detail
-
     def model_status(self, *, with_loaded=False):
-        config = self.config_data().get("policy", {})
+        settings = self.config_data()
+        config = settings.get("policy", {})
         slots = {}
         paths = {item["id"]: tuple(map(str, self._model_paths(item))) for item in self.index["models"]}
         owners = {path: item_id for item_id, aliases in paths.items() for path in aliases}
@@ -784,11 +720,13 @@ class Application:
             aliases = paths[item["id"]]
             configured = config.get(item["slot"])
             items.append(dict(item, in_use=item["id"] in bound,
-                              needs_named_path=item.get("layout") != "variant" and valid_model_name(item["name"]) and configured in aliases and
+                              needs_named_path=valid_model_name(item["name"]) and configured in aliases and
                                   configured != str(self.directory / "models" / item["slot"] / item["name"]),
                               rollback_protected=bool(protected_paths.intersection(aliases))))
-        digest, detail = self.training()
-        listing = {"items": items, "slots": slots, "training": digest, "training_details": detail,
+        listing = {"items": items, "slots": slots, "training": MODEL_INTERFACE,
+                   "training_details": {**MODEL_DIMENSIONS, "input": "obs", "mouth_in_policy": False,
+                                        "variant": settings.get("platform", {}).get("variant", "open_microduck"),
+                                        "policy": {k: v for k, v in config.items() if k not in MODEL_SLOTS}},
                    "models_manage": True, "rollback_available": bool(rollback and config.get(rollback["slot"]) == rollback["applied"]
                        and not (self.models_only and rollback.get("rolled_back")))}
         if self.index_notice:
@@ -1173,66 +1111,31 @@ class Application:
                     pass
 
     def upload_model(self, body):
-        require(body.get("slot") in MODEL_SLOTS, "只能选择已有模型槽位")
+        slot = body.get("slot")
+        require(slot in MODEL_SLOTS, "模型用途无效")
         name, data = decode_upload(body, MODEL_LIMIT, ".onnx")
         require(valid_model_name(name), "ONNX 文件名须为可显示的文件名，且 UTF-8 长度不能超过 255 字节")
-        digest, _ = self.training()
-        contract = body.get("contract")
-        require(contract in ({"obs": 61, "actions": 14, "training": digest},
-                             {"obs": 61, "actions": 14, "training": self.training(legacy=True)[0]}),
-                "需声明模型与当前训练/关节/增益约定完全一致")
         check_onnx(data)
-        item = {"id": secrets.token_hex(12), "layout": "slot", "name": name, "slot": body["slot"], "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(), "contract": {**contract, "training": digest}}
-        with self.file_lock:
-            for prior in self.index["models"]:
-                if all(prior.get(key) == item[key] for key in ("name", "slot", "sha256", "contract")):
-                    paths = self._model_paths(prior)
-                    self._check_model_paths(paths)
-                    present = [path for path in paths if path.is_file()]
-                    for path in present:
-                        require(hashlib.sha256(path.read_bytes()).hexdigest() == item["sha256"], "已存模型文件校验失败", 409)
-                    # Repair the original binding, including an older id.onnx alias.
-                    bound = set(self.config_data().get("policy", {}).get(key) for key in MODEL_SLOTS)
-                    for library in self._model_libraries():
-                        record = self._rollback(library)
-                        if record:
-                            bound.add(record["previous"])
-                    missing = [path for path in paths if str(path) in bound and path not in present]
-                    if not present and not missing:
-                        missing.append(paths[0])
-                    if missing:
-                        require(shutil.disk_usage(self.directory).free > len(data) * len(missing) + 64 * 1024 * 1024,
-                                "板端可用存储不足", 409)
-                        for path in missing:
-                            self._write_named_model(path, data)
-                    return {"item": prior, "models": self.model_status()}
-            if any(entry.get("slot") == item["slot"] and entry.get("name") == name for entry in self.index["models"]):
-                # Customer retraining often produces the same filename. Keep the
-                # prior file live, including rollback, until an explicit apply.
-                item["layout"] = "variant"
-            if self.models_only:
-                # A retried upload reuses the exact path even if power was lost between
-                # writing the file and committing the library index.
-                key = [name, item["slot"], item["sha256"], digest]
-                item["id"] = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
-                require(len(self.index["models"]) < 128 and sum(entry["bytes"] for entry in self.index["models"]) + len(data)
-                        <= 512 * 1024 * 1024, "模型库已满，请先删除未使用的模型", 409)
-            require(shutil.disk_usage(self.directory).free > len(data) * 2 + 64 * 1024 * 1024, "板端可用存储不足", 409)
-            require(all(entry["id"] != item["id"] for entry in self.index["models"]), "模型标识冲突", 409)
-            destination = self._model_paths(item)[0]
-            self._check_model_paths((destination,))
-            existed = destination.exists()
-            self._write_named_model(destination, data)
-            replacement = {**self.index, "models": [*self.index["models"], item]}
-            try:
-                self._store_index(replacement)
-            except Exception:
-                if not existed:
-                    destination.unlink()
-                raise
-            self.index = replacement
-        return {"item": item, "models": self.model_status()}
+        with config_lock(self.config):
+            return self._apply_model({"slot": slot}, upload=(name, data))
+
+    def _upload_entry(self, slot, name, data, prior=None):
+        # Older libraries may contain several variants of the same filename.
+        # A new import replaces the named entry and retires the duplicate rows.
+        if prior is None:
+            prior = next((entry for entry in self.index["models"]
+                          if entry["slot"] == slot and entry["name"] == name), None)
+        # Preserve the response schema for existing clients. Neither field
+        # determines the filename, the model identity or admission.
+        item = {"id": prior["id"] if prior else secrets.token_hex(12), "layout": "slot",
+                "slot": slot, "name": name, "bytes": len(data),
+                "contract": {**MODEL_DIMENSIONS, "training": MODEL_INTERFACE},
+                "sha256": hashlib.sha256(data).hexdigest()}
+        entries = [item if entry is prior else entry for entry in self.index["models"]
+                   if entry is prior or entry["slot"] != slot or entry["name"] != name]
+        if prior is None:
+            entries.append(item)
+        return item, {**self.index, "models": entries}
 
     def _prepare_model_restart(self):
         deadline = time.monotonic() + 5
@@ -1286,7 +1189,7 @@ class Application:
             slot = record["slot"]
             if undo is not None:
                 if (not self._valid_rollback(undo) or undo["slot"] != slot
-                        or prior.get(slot) != undo["previous"] or undo.get("training") != self.training()[0]):
+                        or prior.get(slot) != undo["previous"]):
                     return None
                 applied = undo["applied"]
             else:
@@ -1304,7 +1207,7 @@ class Application:
         with config_lock(self.config):
             return self._apply_model(body)
 
-    def _apply_model(self, body):
+    def _apply_model(self, body, *, upload=None):
         require(self.file_lock.acquire(blocking=False), "文件维护正在进行", 409)
         try:
             journal = self.directory / "transaction.json"
@@ -1314,13 +1217,21 @@ class Application:
             rollback = body.get("rollback") is True
             old = self.config_bytes()
             policy = tomllib.loads(old.decode()).get("policy", {})
-            if rollback:
+            new_index = None
+            if upload is not None:
+                slot = body["slot"]
+                name, data = upload
+                bound = next((entry for entry in self.index["models"] if entry["slot"] == slot
+                              and entry["name"] == name and policy.get(slot) in map(str, self._model_paths(entry))), None)
+                item, new_index = self._upload_entry(slot, name, data, bound)
+                destination = self.directory / "models" / slot / name
+                self._check_model_paths((destination,))
+                desired = str(destination)
+            elif rollback:
                 record = self._rollback(self.directory)
                 require(record, "没有可回退的模型配置", 409)
                 slot, desired = record["slot"], record["previous"]
                 require(policy.get(slot) == record["applied"], "槽位已被其他更新修改，请重新读取配置", 409)
-                require(record.get("training", self.training()[0]) == self.training()[0],
-                        "训练配置已改变，请重新核对模型", 409)
                 if self.models_only and record.get("rolled_back"):
                     return {"models": self.model_status(), "message": "上次配置已回滚"}
                 destination = Path(desired) if desired and desired.lower() != "none" else None
@@ -1336,36 +1247,19 @@ class Application:
                 require(item is not None and item["slot"] == slot, "模型不存在或用途不匹配", 404)
                 require(valid_model_name(item.get("name")), "旧模型文件名无效，请以版本文件名重新导入", 409)
                 source = self._model_source(item)
-            if item:
+            if item and upload is None:
                 if valid_model_name(item["name"]):
-                    destination = (self._model_paths(item)[0] if item.get("layout") == "variant"
-                                   else self.directory / "models" / slot / item["name"])
+                    destination = self.directory / "models" / slot / item["name"]
                     desired = str(destination)
-                require(item["contract"]["training"] in (self.training()[0], self.training(legacy=True)[0]),
-                        "训练配置已变化，请重新核对模型", 409)
                 self._check_model_paths((destination, source))
                 require(source.is_file(), "模型文件不存在", 409)
                 data = source.read_bytes()
-                require(hashlib.sha256(data).hexdigest() == item["sha256"], "模型文件校验失败", 409)
                 check_onnx(data)
                 if source != destination:
-                    # Legacy paths may still be used by the current configuration or rollback.
-                    require(not any(str(destination) in map(str, self._model_paths(other)) for other in self.index["models"]
-                                    if other["id"] != item["id"]), "该槽位已有同名版本，请更换模型文件名", 409)
-                    require(shutil.disk_usage(self.directory).free > len(data) + 64 * 1024 * 1024, "板端可用存储不足", 409)
-                    self._write_named_model(destination, data)
-                    if item.get("layout") not in ("slot", "variant"):
-                        replacement_index = {**self.index, "models": [
-                            {**entry, "layout": "slot"} if entry["id"] == item["id"] else entry for entry in self.index["models"]]}
-                        self._store_index(replacement_index)
-                        self.index = replacement_index
-            calibration = policy.get("stand_calibration")
-            if slot == "stand" and calibration and str(calibration).lower() != "none":
-                target = destination or Path("/opt/robot/daemon/current/policies") / DEFAULT_MODELS["stand"]
-                expected = json.loads(Path(calibration).read_bytes())["model_sha256"]
-                require(target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == expected,
-                        "起身模型与现有站姿标定文件不匹配", 409)
-            if policy.get(slot) == desired and not pending:
+                    # Migrate old ID paths with the same replacement/rollback
+                    # logic as uploads, including old same-name variants.
+                    item, new_index = self._upload_entry(slot, item["name"], data, item)
+            if new_index is None and policy.get(slot) == desired and not pending:
                 if rollback:
                     json_write(self.directory / "model-rollback.json",
                                {**record, "applied": desired, "previous": policy.get(slot), "rolled_back": True})
@@ -1410,9 +1304,9 @@ class Application:
                 had_config = self.config.exists()
                 # Reloading the same binding must not replace a useful rollback
                 # with a record pointing from the model back to itself.
-                undo = None if policy.get(slot) == desired else {
+                undo = None if not rollback and policy.get(slot) == desired else {
                     "slot": slot, "previous": policy.get(slot), "applied": desired,
-                    "rolled_back": rollback, "training": self.training()[0]}
+                    "rolled_back": rollback}
                 json_write(journal, {"phase": "applying", "immutable": protected,
                                      "previously_present": had_config, "slot": slot,
                                      "before_sha256": hashlib.sha256(old).hexdigest(),
@@ -1420,12 +1314,28 @@ class Application:
                                      "rollback": undo})
                 if stopped:
                     require(self.backend.robot_stopped(), "运动服务状态已改变，请重新读取", 409)
+                previous_index = self.index
+                previous_file = None
+                replaced = False
                 try:
                     # Once systemd has stopped the old controller, it can no longer use this binding.
                     if not stopped:
                         self.backend.unit("stop", "robotd")
                     require(self.config_bytes() == old, "配置在停止服务期间已改变", 409)
-                    write_config(self.config, replacement, protected)
+                    if new_index is not None:
+                        # Never replace a live model until the controller is stopped.
+                        # Keep the original bytes for failed same-path restarts.
+                        destination.parent.mkdir(mode=0o700, exist_ok=True)
+                        sync_directory(destination.parent.parent)
+                        self._check_model_paths((destination,))
+                        previous_file = destination.read_bytes() if destination.exists() else None
+                        model_protected = previous_file is not None and not self.backend.simulated and immutable(destination)
+                        replaced = True
+                        write_config(destination, data, model_protected)
+                        self._store_index(new_index)
+                        self.index = new_index
+                    if replacement != old:
+                        write_config(self.config, replacement, protected)
                     loaded = self._start_model_service(slot, policy, desired)
                     require(self.config_bytes() == replacement, "应用期间配置已变化", 409)
                     if undo is not None:
@@ -1433,8 +1343,17 @@ class Application:
                 except Exception as error:
                     current = self.config_bytes()
                     require(current in (replacement, old), "配置已被其他程序修改，保留事务备份供恢复", 503)
-                    if current != old:
+                    if current != old or replaced:
                         self.backend.unit("stop", "robotd")
+                    if replaced:
+                        if previous_file is None:
+                            destination.unlink(missing_ok=True)
+                        elif not destination.is_file() or destination.read_bytes() != previous_file:
+                            write_config(destination, previous_file, model_protected)
+                        if self.index is not previous_index:
+                            self._store_index(previous_index)
+                            self.index = previous_index
+                    if current != old:
                         if had_config:
                             write_config(self.config, old, protected)
                         else:
@@ -1451,7 +1370,10 @@ class Application:
                 with self.lock:
                     self.maintenance = journal.exists()
             message = "模型配置已保存。" + ("当前模式已加载所选文件。" if loaded else "当前模式尚未加载该槽位。")
-            return {"models": self.model_status(), "slot": slot, "voice": self.voice_status(), "message": message}
+            result = {"models": self.model_status(), "slot": slot, "voice": self.voice_status(), "message": message}
+            if upload is not None:
+                result["item"] = item
+            return result
         finally:
             self.file_lock.release()
 
@@ -1991,15 +1913,12 @@ def model_request(operation, body, directory=WEB_MODELS, config=BOARD_CONFIG, ba
     # avoid replacing another process's just-committed upload or deletion.
     with model_lock(directory / ".library.lock"):
         app = Application(directory, config, Path("/"), backend, models_only=True)
-        if operation in ("list", "upload"):
+        if operation == "list":
             with config_lock(config):
-                if operation == "list":
-                    app._reconcile_model()
-                    return app.model_status(with_loaded=True)
-                # Upload only stages a validated file. It never starts robotd or
-                # changes the binding, even when a prior load is unresolved.
-                app._reconcile_model(writable=True)
-                return app.upload_model(body)
+                app._reconcile_model()
+                return app.model_status(with_loaded=True)
+        if operation == "upload":
+            return app.upload_model(body)
         if operation == "apply":
             return app.apply_model(body)
         if operation == "delete":
