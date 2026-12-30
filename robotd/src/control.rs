@@ -915,7 +915,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../policies");
         let paths = duck_control::policy::PolicyPaths {
             walk: root.join("walk_v2.14.onnx"),
-            stand: Some(root.join("standup_v3.4.onnx")),
+            stand: Some(root.join("standup_v4.4.onnx")),
             handstand: Some(root.join("handstand.onnx")),
             hop_stable: Some(root.join("hop_stable.onnx")),
             ..Default::default()

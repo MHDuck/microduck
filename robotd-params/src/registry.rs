@@ -92,7 +92,11 @@ pub const REGISTRY: &[Entry] = &[
         "Which servo driver: hd1910 (Feetech, default) or xl330 (Dynamixel fallback)",
     ),
     // ── [imu] ────────────────────────────────────────────────────────────────
-    entry("imu.driver", Kind::Choice(&["lsm6dsv16x", "bno085"]), "IMU driver"),
+    entry(
+        "imu.driver",
+        Kind::Choice(&["lsm6dsv16x", "bno085"]),
+        "IMU driver",
+    ),
     entry(
         "imu.bus",
         Kind::Text,

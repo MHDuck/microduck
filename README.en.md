@@ -80,12 +80,12 @@ The current [policy configuration](deploy/robotd.toml) references:
 | Setting | Model / value | Purpose |
 | --- | --- | --- |
 | `walk` | `walk_v2.14.onnx` | Walking |
-| `roller` | `rollerswalk_v1.18.onnx` | Roller mode |
+| `roller` | `rollerswalk_v2.8.onnx` | Roller mode |
 | `sitstand` | `sitstand_v3.1.onnx` | Sitting down and rising from a seated position |
-| `stand` | `standup_v2.11.onnx` | Getting up after a fall and holding a standing pose |
-| `ground_pick` | `ground_pick_v3.1.onnx` | Ground pickup |
+| `stand` | `standup_v4.4.onnx` | Getting up after a fall and holding a standing pose |
+| `ground_pick` | `ground_pick_v3.2.onnx` | Ground pickup |
 | `kick_left` / `kick_right` | `kick_left_v2.9.onnx` / `kick_right_v2.9.onnx` | Both kicks enabled |
-| `roulade` | `roulade_v3.12.onnx` | Forward roll |
+| `roulade` | `roulade_v3.22.onnx` | Forward roll |
 
 Models live in [policies/](policies/). Configure their board-side paths in the `[policy]` section of `/etc/robot/robotd.toml`. Restart `robotd` after changing policy paths.
 
@@ -266,7 +266,7 @@ T uses `policy.sitstand` to switch between sitting and standing without restarti
 
 After the smoothed walking command magnitude enters the zero-speed threshold (≤0.05), walk continues for one second before switching to the StandUp model in `policy.stand`. Renewed movement resets the timer. SitStand's rising phase runs for 0.5 seconds, then switches directly to StandUp at zero velocity. Sitting remains on SitStand. After a kick or roll started during normal standing or walking, automatic selection resumes with StandUp at zero velocity or walk with a movement command. Ground pickup returns to walk and uses the same one-second idle delay before StandUp. StandUp continues inference to control posture. The recovery timeout for Enter is independent of these transition timers.
 
-The shipped configuration sets the forward roll execution window to 1.0 second with `[policy].roulade_duration`. The bundled `roulade_v3.12.onnx` declares `elapsed_plane_v1`, which uses a five-second phase period and the roll-plane direction. Models declaring `roll_state_v2` receive roll progress, direction and history. Both encodings use a phase period independent of the execution window. The policy still takes 61 observations and returns 14 actions. The mouth is controlled separately.
+The forward roll uses `roulade_v3.22.onnx`. The shipped configuration sets `[policy].roulade_duration` to 3 seconds.
 
 Use `--walk-voice` to enable voice playback while walking at startup. `--voice-sound-only` disables mouth animation for automatic voice playback; manual R/F still controls the mouth. Standalone voice, camera diagnostics, and StandUp testing are documented in [local customizations (Chinese)](docs/LOCAL_CUSTOMIZATIONS.md).
 

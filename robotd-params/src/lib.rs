@@ -1147,7 +1147,9 @@ pub enum ParamsError {
     Rate { path: String, got: u32 },
     #[error("{path}: invalid safety configuration: {reason}")]
     Safety { path: String, reason: &'static str },
-    #[error("{path}: policy ground-pick mouth times must be finite, with 0 <= ground_pick_mouth_open_s < ground_pick_mouth_close_s")]
+    #[error(
+        "{path}: policy ground-pick mouth times must be finite, with 0 <= ground_pick_mouth_open_s < ground_pick_mouth_close_s"
+    )]
     GroundPickMouth { path: String },
     #[error("{path}: policy.roulade_duration must be a finite positive duration in seconds")]
     RouladeDuration { path: String },
@@ -1747,11 +1749,9 @@ mod tests {
         assert_eq!(media.bitrate_resolved(), 2_000_000);
     }
 
-    /// The shipped example must agree with the built-in defaults, or the file documents a
-    /// robot that does not exist — and an operator reading it would draw wrong conclusions
-    /// about what their board is actually doing.
+    /// Pin the factory overrides separately from the fallback values for a missing TOML.
     #[test]
-    fn the_shipped_example_matches_the_defaults() {
+    fn shipped_config_matches_the_packaged_models_and_factory_settings() {
         let shipped = include_str!("../../deploy/robotd.toml");
         let from_file: Params = toml::from_str(shipped).expect("deploy/robotd.toml must parse");
         let built_in = Params::default();
@@ -1761,8 +1761,49 @@ mod tests {
         assert_eq!(from_file.control.hz, built_in.control.hz);
         assert_eq!(from_file.control.cmd_alpha, built_in.control.cmd_alpha);
         assert_eq!(from_file.control.head_alpha, built_in.control.head_alpha);
-        assert_eq!(from_file.tof, built_in.tof);
-        assert_eq!(from_file.policy.resolved(), built_in.policy.resolved());
+        assert_eq!(
+            from_file.tof,
+            TofParams {
+                obstacle_min_zones: 4,
+                obstacle_mouth_open_ms: 2000,
+                ..built_in.tof
+            }
+        );
+        let shipped_model = |name: &str| {
+            let path = PathBuf::from("policies").join(name);
+            assert!(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join(&path)
+                    .is_file(),
+                "missing model: {name}"
+            );
+            PathBuf::from(RELEASE_DIR).join(path)
+        };
+        assert_eq!(
+            from_file.policy.roller,
+            Some(shipped_model("rollerswalk_v2.8.onnx"))
+        );
+        assert_eq!(
+            from_file.policy.resolved(),
+            ResolvedPolicy {
+                walk: shipped_model("walk_v2.14.onnx"),
+                stand: Some(shipped_model("standup_v4.4.onnx")),
+                sitstand: Some(shipped_model("sitstand_v3.1.onnx")),
+                ground_pick: Some(shipped_model("ground_pick_v3.2.onnx")),
+                kick_left: Some(shipped_model("kick_left_v2.9.onnx")),
+                kick_right: Some(shipped_model("kick_right_v2.9.onnx")),
+                roulade: Some(shipped_model("roulade_v3.22.onnx")),
+                handstand: Some(shipped_model("handstand.onnx")),
+                hop_stable: Some(shipped_model("hop_stable.onnx")),
+                ground_pick_period: 5.0,
+                ground_pick_auto_mouth: true,
+                ground_pick_mouth_open_s: 1.5,
+                ground_pick_mouth_close_s: 2.5,
+                roulade_duration: 3.0,
+                ..built_in.policy.resolved()
+            }
+        );
         assert_eq!(from_file.safety.limp_fall, built_in.safety.limp_fall);
         assert_eq!(
             from_file.safety.battery_empty_shutdown,
@@ -1899,7 +1940,7 @@ mod tests {
         std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
         params = Params::load(&path, true).unwrap();
         let roller = params.resolved_policy();
-        assert!(roller.walk.ends_with("rollerswalk_v1.20.onnx"));
+        assert!(roller.walk.ends_with("rollerswalk_v2.8.onnx"));
         assert_no_shoe_policies(&roller);
         assert!(params.policy.remember_mode);
         assert!(params.policy.roller_home.is_some());

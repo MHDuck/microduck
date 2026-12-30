@@ -88,12 +88,12 @@ obs [1, 61] → ONNX policy → actions [1, 14]
 | 配置项 | 模型 / 设置 | 用途 |
 | --- | --- | --- |
 | `walk` | `walk_v2.14.onnx` | 行走 |
-| `roller` | `rollerswalk_v1.18.onnx` | 轮滑 |
+| `roller` | `rollerswalk_v2.8.onnx` | 轮滑 |
 | `sitstand` | `sitstand_v3.1.onnx` | 坐下 / 站起 |
-| `stand` | `standup_v2.11.onnx` | 倒地起身和站姿保持 |
-| `ground_pick` | `ground_pick_v3.1.onnx` | 拾取 |
+| `stand` | `standup_v4.4.onnx` | 倒地起身和站姿保持 |
+| `ground_pick` | `ground_pick_v3.2.onnx` | 拾取 |
 | `kick_left` / `kick_right` | `kick_left_v2.9.onnx` / `kick_right_v2.9.onnx` | 左右踢腿均启用 |
-| `roulade` | `roulade_v3.12.onnx` | 前翻滚 |
+| `roulade` | `roulade_v3.22.onnx` | 前翻滚 |
 
 模型放在 [policies/](policies/)，板端路径通过 `/etc/robot/robotd.toml` 的 `[policy]` 配置。修改策略路径后需重启 `robotd`。
 
@@ -306,13 +306,13 @@ C 与 L 分别开关；只看运行日志时关闭 C，关闭两者后恢复简�
 终端没有按键松开事件，脚本通过按键重复估算长按；R/F/X 松开约 0.3 秒释放，
 Enter、Y/B、T、G、Z/V、C、L（日志开关）、H 两次点按需间隔 1 秒以上，以免长按被当成反复切换。
 M/P 单次长按只触发一次。动作缺少模型时显示拒绝原因，保留键盘会话。
-轮滑使用独立的 `policy.roller`，当前为 `rollerswalk_v1.18.onnx`；切回步行使用原来的
+轮滑使用独立的 `policy.roller`，当前为 `rollerswalk_v2.8.onnx`；切回步行使用原来的
 `policy.walk`（`walk_v2.14.onnx`）。网页与 APP 也提供步行 / 轮滑按钮，使用同一个
 `robot.setMode` 接口。部署与测试步骤见 [轮滑模式测试](docs/robot/web-control.md#轮滑模式测试)。
 T 使用 `policy.sitstand` 在坐姿与站姿之间切换，无需重启 robotd。倒地自主起身使用 Enter。
 普通 walk 的平滑速度指令幅值进入零速阈值（≤0.05）后，延时 1 秒切到 `policy.stand` 的 StandUp，期间重新移动会重置计时。SitStand 的起立阶段持续 0.5 秒，结束时若为零速则直接切到 StandUp。坐下时继续由 SitStand 保持坐姿。常规站立或行走中发起的踢腿、翻滚结束后，零速时接 StandUp，有移动指令则接 walk。拾取结束后先接 walk，再按同样的 1 秒零速规则切到 StandUp。StandUp 持续推理控制姿态。Enter 的起身时限与这些切换计时独立。
 
-前翻滚的执行时长由 `[policy].roulade_duration` 决定，随仓库交付的配置为 1.0 秒。随附的 `roulade_v3.12.onnx` 声明 `elapsed_plane_v1`，使用 5 秒相位周期和翻滚平面方向。另行加载声明 `roll_state_v2` 的 ONNX 时，驱动会给模型提供翻滚进度、方向及历史状态。这两种编码的相位周期均独立于动作执行时长。策略仍为 61 维观测、14 维动作，嘴部由独立接口控制。
+前翻滚使用 `roulade_v3.22.onnx`，执行时长由 `[policy].roulade_duration` 决定，出厂配置为 3 秒。
 先停 `padd` 是为了避免手柄与键盘争抢指令；恢复手柄控制时执行 `sudo systemctl start robotd padd`。
 
 `--walk-voice` 可在启动时开启行走发声，`--voice-sound-only` 关闭自动语音的嘴部动画，

@@ -157,10 +157,10 @@ roller_home = [
     0.0,  0.0873,  0.4579,  0.0049, -0.4530,
 ]
 walk = "/opt/robot/daemon/current/policies/walk_v2.14.onnx"
-roller = "/opt/robot/daemon/current/policies/rollerswalk_v1.20.onnx"
+roller = "/opt/robot/daemon/current/policies/rollerswalk_v2.8.onnx"
 stand = "/opt/robot/daemon/current/policies/standup_v4.4.onnx"
 sitstand = "/opt/robot/daemon/current/policies/sitstand_v3.1.onnx"
-ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.1.onnx"
+ground_pick = "/opt/robot/daemon/current/policies/ground_pick_v3.2.onnx"
 kick_left = "/opt/robot/daemon/current/policies/kick_left_v2.9.onnx"
 kick_right = "/opt/robot/daemon/current/policies/kick_right_v2.9.onnx"
 roulade = "/opt/robot/daemon/current/policies/roulade_v3.22.onnx"
@@ -360,7 +360,7 @@ stop_on_obstacle = true
 obstacle_min_mm = 150
 obstacle_max_mm = 200
 # 每帧落在距离范围内的有效格子总数，可设 1 到 64。命中位置可以随帧变化。
-obstacle_min_zones = 10
+obstacle_min_zones = 4
 # 连续达标帧需要覆盖的时长，单位为毫秒，须大于零。
 obstacle_confirm_ms = 300
 # 从障碍确认起至少禁止前进的时长，单位为毫秒。设为 0 可取消最短保持时间。
