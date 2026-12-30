@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -212,12 +213,27 @@ def check_voice_access(user, flag, path):
     probe = ('import os, sys; '
              'sys.exit(0 if os.access(sys.argv[1], int(sys.argv[2])) else 1)')
     mode = {'-x': os.X_OK, '-r': os.R_OK, '-w': os.W_OK}[flag]
+    command = [sys.executable, '-I', '-B', '-c', probe, str(path), str(mode)]
+    method = 'subprocess'
     try:
-        subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(path), str(mode)], check=True,
-                       user=user, group='mediad', extra_groups=groups)
-    except (KeyError, OSError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(f'XiaoZhi access check failed for {user}: {flag} {path}. '
-                           'Check service accounts and directory permissions.') from error
+        try:
+            subprocess.run(command, check=True, user=user, group='mediad', extra_groups=groups)
+        except PermissionError as error:
+            # Already-installed updaterd units can lack CAP_SETUID. Only retry
+            # credential setup, never a failed os.access() or a denied executable.
+            if error.errno != errno.EPERM or error.filename is not None:
+                raise
+            method = 'systemd-run'
+            report(f'XiaoZhi: cannot switch user (EPERM), checking {flag} {path} as {user} via systemd-run')
+            unit = ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+                    f'--uid={user}', '--gid=mediad', '--property=NoNewPrivileges=yes',
+                    '--property=RuntimeMaxSec=10s']
+            if groups:
+                unit.append('--property=SupplementaryGroups=' + ' '.join(groups))
+            subprocess.run([*unit, '--', *command], check=True, timeout=15)
+    except (KeyError, OSError, subprocess.SubprocessError) as error:
+        detail = f'exit {error.returncode}' if isinstance(error, subprocess.CalledProcessError) else str(error)
+        raise RuntimeError(f'XiaoZhi access check failed for {user}: {flag} {path} ({method}: {detail})') from error
 
 
 def wait_voice():

@@ -211,6 +211,62 @@ class FactoryTests(unittest.TestCase):
         self.assertNotIn(('systemctl', 'start', installer.VOICE), self.events)
         self.assertFalse(installer.VOICE_BIN.exists())
         self.assertEqual(self.config.read_text(), 'value = "old"\n')
+        self.assertFalse(any(c.args[0][0] == '/usr/bin/systemd-run'
+                             for c in installer.subprocess.run.call_args_list))
+
+    def test_ota_without_setuid_checks_each_path_as_the_service_account(self):
+        self.voice_upload()
+        probes = []
+
+        def restricted_runner(args, **kwargs):
+            if 'user' in kwargs:
+                probes.append(args)
+                raise PermissionError(errno.EPERM, 'Operation not permitted')
+            if args[0] == '/usr/bin/systemd-run':
+                self.assertTrue(kwargs['check'])
+                self.assertGreater(kwargs['timeout'], 0)
+                self.assertIn('--wait', args)
+                self.assertIn('--gid=mediad', args)
+                self.assertIn('--property=NoNewPrivileges=yes', args)
+                self.assertEqual(args[args.index('--') + 1:], probes[-1])
+                if args[-2] == str(installer.VOICE_SOCKET):
+                    self.assertIn('--uid=mediad', args)
+                    self.assertNotIn('--property=SupplementaryGroups=voiced audio', args)
+                else:
+                    self.assertIn('--uid=voiced', args)
+                    self.assertIn('--property=SupplementaryGroups=voiced audio', args)
+                self.events.append(('probe', args[-2], args[-1]))
+
+        installer.subprocess.run.side_effect = restricted_runner
+        installer.install_voice_only(self.upload / 'bin/voiced', self.upload / 'systemd/voiced.service')
+        self.assertEqual([e for e in self.events if e[0] == 'probe'], [
+            ('probe', str(installer.VOICE_BIN), str(os.X_OK)),
+            ('probe', str(installer.VOICE_CONFIG), str(os.R_OK)),
+            ('probe', str(installer.VOICE_SOCKET), str(os.W_OK)),
+        ])
+        self.assertIn(('systemctl', 'start', installer.VOICE), self.events)
+
+    def test_ota_failed_systemd_probe_restores_voice_and_protection(self):
+        self.voice_upload()
+        self.write(self.unit_dir / installer.VOICE, 'old unit')
+        self.write(installer.VOICE_BIN, 'old voiced')
+        self.locks.add(installer.VOICE_BIN)
+        self.states[installer.VOICE] = 'active'
+
+        def deny_access(args, **kwargs):
+            if 'user' in kwargs:
+                raise PermissionError(errno.EPERM, 'Operation not permitted')
+            if args[0] == '/usr/bin/systemd-run':
+                raise subprocess.CalledProcessError(1, args)
+
+        installer.subprocess.run.side_effect = deny_access
+        with self.assertRaisesRegex(RuntimeError, 'access check failed for voiced.*systemd-run.*Restored'):
+            installer.install_voice_only(self.upload / 'bin/voiced', self.upload / 'systemd/voiced.service')
+        self.assertEqual(installer.VOICE_BIN.read_text(), 'old voiced')
+        self.assertEqual((self.unit_dir / installer.VOICE).read_text(), 'old unit')
+        self.assertIn(installer.VOICE_BIN, self.locks)
+        self.assertNotIn(('systemctl', 'start', installer.VOICE), self.events)
+        self.assertIn(('systemctl', 'start', '--job-mode=ignore-requirements', installer.VOICE), self.events)
 
     def test_personal_and_ota_voice_install_only_touch_voice_and_restore_locks(self):
         self.voice_upload()
