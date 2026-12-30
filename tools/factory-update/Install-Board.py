@@ -162,8 +162,11 @@ def prepare_voice_runtime():
 def check_voice_access(user, flag, path):
     # Match voiced.service's credentials. An access check as root misses blocked parents.
     groups = ['voiced', 'audio'] if user == 'voiced' else []
+    probe = ('import os, sys; '
+             'sys.exit(0 if os.access(sys.argv[1], int(sys.argv[2])) else 1)')
+    mode = {'-x': os.X_OK, '-r': os.R_OK, '-w': os.W_OK}[flag]
     try:
-        subprocess.run(['/usr/bin/test', flag, str(path)], check=True,
+        subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(path), str(mode)], check=True,
                        user=user, group='mediad', extra_groups=groups)
     except (KeyError, OSError, subprocess.CalledProcessError) as error:
         raise RuntimeError(f'XiaoZhi access check failed for {user}: {flag} {path}. '

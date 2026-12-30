@@ -146,13 +146,15 @@ class FactoryTests(unittest.TestCase):
             self.assertEqual(installer.VOICE_CONFIG.stat().st_mode & 0o777, 0o640)
         finally:
             os.umask(mask)
-        for flag, path in [('-x', installer.VOICE_BIN), ('-r', installer.VOICE_CONFIG)]:
-            installer.subprocess.run.assert_any_call(
-                ['/usr/bin/test', flag, str(path)], check=True,
-                user='voiced', group='mediad', extra_groups=['voiced', 'audio'])
-        installer.subprocess.run.assert_any_call(
-            ['/usr/bin/test', '-w', str(installer.VOICE_SOCKET)], check=True,
-            user='mediad', group='mediad', extra_groups=[])
+        checks = [(call.args[0][-2:], call.kwargs) for call in installer.subprocess.run.call_args_list
+                  if 'user' in call.kwargs]
+        voice = dict(check=True, user='voiced', group='mediad', extra_groups=['voiced', 'audio'])
+        media = dict(check=True, user='mediad', group='mediad', extra_groups=[])
+        self.assertEqual(checks, [
+            ([str(installer.VOICE_BIN), str(os.X_OK)], voice),
+            ([str(installer.VOICE_CONFIG), str(os.R_OK)], voice),
+            ([str(installer.VOICE_SOCKET), str(os.W_OK)], media),
+        ] * 2)
 
     def test_reject_voice_directory_symlink_before_service_stop(self):
         self.voice_upload()
@@ -170,7 +172,7 @@ class FactoryTests(unittest.TestCase):
     def test_voice_exec_access_failure_rolls_back_without_starting_voice(self):
         self.voice_upload()
         def deny_exec(args, **kwargs):
-            if args[:2] == ['/usr/bin/test', '-x']:
+            if args[-2:] == [str(installer.VOICE_BIN), str(os.X_OK)]:
                 raise subprocess.CalledProcessError(1, args)
         installer.subprocess.run.side_effect = deny_exec
         with self.assertRaisesRegex(RuntimeError, 'access check failed for voiced.*Restored'):
