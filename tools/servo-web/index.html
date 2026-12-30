@@ -127,7 +127,9 @@
       <h2>躯干姿态 · IMU <span id="imuMode" class="badge"></span><span id="imuStatus" class="badge" aria-live="polite">等待数据</span></h2>
       <div id="imuAngles">横滚 —° · 俯仰 —° · 偏航 —°</div>
       <div class="row muted">采样 <b id="imuSamples">—</b> · 读取 <b id="imuHz">—</b> Hz · 参考电压 <b id="imuVoltage">—</b> V</div>
-      <div class="row muted">加速度 g <span id="imuAccel">—</span> · 角速度 °/s <span id="imuGyro">—</span></div>
+      <div class="row muted">加速度 g <span id="imuAccel">—</span> · 角速度 °/s <span id="imuGyro">—</span>
+        <span id="bnoGyroAccuracy" class="badge" hidden>陀螺仪精度 —</span>
+      </div>
       <div class="row muted">错误：IMU <b id="imuErrors">—</b> · SPI <b id="imuSpiErrors">—</b> · FIFO <b id="imuFifoErrors">—</b></div>
       <p class="muted" id="imuMessage">等待姿态数据；关节仍使用上方选择的舵机数据。</p>
       <div class="row">

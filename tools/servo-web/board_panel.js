@@ -69,6 +69,12 @@
   function updateCalibrationLive(bno) {
     calibrationLive = bno?.status === 'live' && freshAge(bno.age_ms);
     accelerationLive = calibrationLive && freshAge(bno.accel_age_ms) && freshAge(bno.gyro_age_ms);
+    const gyro = el('bnoGyroAccuracy');
+    const level = calibrationLive && freshAge(bno.gyro_age_ms) ? bno.gyro_accuracy : null;
+    const known = Number.isInteger(level) && level >= 0 && level <= 3;
+    gyro.hidden = !enabled;
+    gyro.textContent = known ? `陀螺仪精度 ${level}/3 · ${['不可靠', '低', '中', '高'][level]}` : '陀螺仪精度 —';
+    gyro.style.color = level === 0 ? 'var(--bad)' : known && level >= 2 ? 'var(--acc)' : 'var(--warn)';
     const tilt = calibrationLive ? tiltText(bno.tilt) : null;
     el('imuLiveTilt').textContent = '实时机身姿态 · ' + (tilt ?? '俯仰 —° · 横滚 —°');
     setCalibrationButtons();
@@ -142,7 +148,13 @@
     const {bno085:bno, lsm6dsv16x:lsm, vl53l5cx:tof} = data.sensors;
     updateCalibrationLive(bno);
     if (!calibrationLoaded) loadCalibration();
-    badge('bnoStatus', bno.status); el('bnoMessage').textContent = bno.message;
+    badge('bnoStatus', bno.status);
+    el('bnoMessage').textContent = bno.message + ' · ' + el('bnoGyroAccuracy').textContent;
+    if (calibrationLive && freshAge(bno.gyro_age_ms) && bno.gyro_accuracy === 0) {
+      el('bnoStatus').textContent = '姿态实时 · 陀螺仪不可靠';
+      el('bnoStatus').style.color = 'var(--bad)';
+      el('bnoMessage').textContent += '。调试台独立初始化传感器，robotd 启动时会重新开启陀螺仪动态校准。';
+    }
     badge('lsmStatus', lsm.status); el('lsmMessage').textContent = lsm.message;
     el('lsmGyro').textContent = '角速度 XYZ：' + (lsm.status === 'live' && lsm.gyro_dps ?
       lsm.gyro_dps.map(v => v.toFixed(3)).join(' / ') + ' °/s · WHO_AM_I 0x' + lsm.who_am_i.toString(16).toUpperCase() : '—');
@@ -184,6 +196,7 @@
       el('boardConnection').textContent = '连接中断：' + error.message;
       el('boardConnection').style.color = 'var(--bad)';
       ['bnoStatus','lsmStatus','tofStatus'].forEach(id => badge(id, 'stale'));
+      el('bnoMessage').textContent = '连接中断，暂无有效陀螺仪精度';
       el('lsmGyro').textContent = '角速度 XYZ：—';
       cells.forEach(cell => { cell.textContent = '—'; cell.style.background = '#243029'; });
       el('tofRange').textContent = '连接中断，暂无有效距离';

@@ -18,6 +18,28 @@ const board = (bno={}) => ({enabled:true, sensors:{
   lsm6dsv16x:{status:'starting', message:''}, vl53l5cx:{status:'starting', message:''},
 }, media:{busy:false, audio:{status:'idle'}, camera:{status:'idle'}, files:{}}});
 
+test('gyro quality is independent of live attitude and expires with gyro data', async () => {
+  assert.match(html, /id="bnoGyroAccuracy"/);
+  const ui = await page();
+  const badge = ui.get('bnoGyroAccuracy');
+  assert.equal(badge.textContent, '陀螺仪精度 —');
+  for (const [level, name] of ['不可靠', '低', '中', '高'].entries()) {
+    ui.state.board = board({gyro_accuracy:level});
+    await ui.poll();
+    assert.equal(badge.textContent, `陀螺仪精度 ${level}/3 · ${name}`);
+    assert.equal(badge.style.color === 'var(--bad)', level === 0);
+    assert.equal(ui.get('bnoStatus').textContent.includes('不可靠'), level === 0);
+  }
+  for (const extra of [{gyro_age_ms:101}, {status:'stale'}, {gyro_accuracy:4}]) {
+    ui.state.board = board({gyro_accuracy:3, ...extra});
+    await ui.poll();
+    assert.equal(badge.textContent, '陀螺仪精度 —');
+  }
+  ui.state.boardError = new Error('offline');
+  await ui.poll();
+  assert.equal(badge.hidden, true);
+});
+
 async function page(calibration=status()) {
   const elements = new Map(), requests = [], timers = [];
   function element() {

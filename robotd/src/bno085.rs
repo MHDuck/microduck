@@ -20,6 +20,9 @@ use reports::{ACCELEROMETER, GYROSCOPE, Report};
 
 const MAX_AGE: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(8);
 // Oversample the asynchronous 50 Hz consumer, keeping the nominal 0.5 s warmup.
 const REPORT_INTERVAL_US: u32 = 10_000;
 const RATE_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -50,11 +53,8 @@ impl Bno085 {
                 "BNO085 address must be 0x4A or 0x4B",
             ));
         }
-        let file = OpenOptions::new().read(true).write(true).open(&cfg.bus)?;
-        // I2C_SLAVE: leave a device already owned by a kernel driver alone.
-        if unsafe { libc::ioctl(file.as_raw_fd(), 0x0703, libc::c_ulong::from(cfg.address)) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let bus = cfg.bus.clone();
+        let address = cfg.address;
         let stop = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(None));
         let stopped = Arc::clone(&stop);
@@ -62,14 +62,9 @@ impl Bno085 {
         let worker = thread::Builder::new()
             .name("bno085".into())
             .spawn(move || {
-                let mut sensor = Sensor {
-                    file,
-                    sequence: [0; 6],
-                };
-                if let Err(error) = sensor.run(mount, &stopped, &shared) {
-                    tracing::error!(%error, "BNO085 reader stopped");
-                }
-                *shared.lock().unwrap() = None;
+                read_with_retry(&stopped, &shared, |sequence| {
+                    Sensor::open(&bus, address)?.run(mount, &stopped, &shared, sequence)
+                });
             })?;
         tracing::info!(bus = %cfg.bus.display(), address = cfg.address, "BNO085 reader started");
         Ok(Self {
@@ -143,8 +138,79 @@ impl Drop for Bno085 {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
+    }
+}
+
+// Retry in the reader only. Never restart the control loop or renew its startup grace period.
+fn read_with_retry(
+    stop: &AtomicBool,
+    latest: &Mutex<Sample>,
+    mut attempt: impl FnMut(&mut u64) -> io::Result<()>,
+) {
+    let mut sequence = 0;
+    let mut delay = RETRY_MIN;
+    while !stop.load(Ordering::Relaxed) {
+        let before = sequence;
+        let result = attempt(&mut sequence);
+        *latest.lock().unwrap() = None;
+        let Err(error) = result else { break };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // A successful open alone does not mean we recovered. Require a fresh pose.
+        if sequence != before {
+            delay = RETRY_MIN;
+        }
+        tracing::warn!(%error, retry_ms = delay.as_millis() as u64, "BNO085 retrying");
+        thread::park_timeout(delay);
+        delay = (delay * 2).min(RETRY_MAX);
+    }
+}
+
+// Track the two SH-2 streams separately. Motion can prevent a quiet start even when
+// both streams are healthy, so a missing host pose alone must never trigger a reset.
+struct ReportWatchdog {
+    last: Instant,
+    zero_since: Option<Instant>,
+}
+
+impl ReportWatchdog {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            zero_since: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, status: u8) {
+        self.last = now;
+        if status == 0 {
+            self.zero_since.get_or_insert(now);
+        } else {
+            self.zero_since = None;
+        }
+    }
+
+    fn check(&self, now: Instant, name: &str) -> io::Result<()> {
+        if now.duration_since(self.last) >= REPORT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("BNO085 {name} reports missing"),
+            ));
+        }
+        if self
+            .zero_since
+            .is_some_and(|start| self.last.duration_since(start) >= REPORT_TIMEOUT)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("BNO085 invalid_{name}_status: sustained accuracy 0"),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -154,6 +220,18 @@ struct Sensor {
 }
 
 impl Sensor {
+    fn open(bus: &std::path::Path, address: u8) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(bus)?;
+        // I2C_SLAVE: leave a device already owned by a kernel driver alone.
+        if unsafe { libc::ioctl(file.as_raw_fd(), 0x0703, libc::c_ulong::from(address)) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            sequence: [0; 6],
+        })
+    }
+
     fn send(&mut self, channel: usize, payload: &[u8]) -> io::Result<()> {
         let mut packet = Vec::with_capacity(payload.len() + 4);
         packet.extend_from_slice(&((payload.len() + 4) as u16).to_le_bytes());
@@ -197,32 +275,90 @@ impl Sensor {
         Ok(Some((header[2], length - 4)))
     }
 
+    // SH-2 §6.4.6: match the command sequence, not the SHTP packet sequence.
+    fn calibration(
+        &mut self,
+        buffer: &mut [u8; 8192],
+        current: Option<[u8; 5]>,
+    ) -> io::Result<[u8; 5]> {
+        let seq = self.sequence[2];
+        self.send(2, &calibration_request(seq, current))?;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if let Some((2, length)) = self.packet(buffer)?
+                && let Some(flags) = calibration_response(&buffer[..length], seq)?
+            {
+                return Ok(flags);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "BNO085 ME calibration response timeout",
+        ))
+    }
+
+    fn configure_after_reset(
+        &mut self,
+        buffer: &mut [u8; 8192],
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        thread::sleep(Duration::from_millis(800));
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+            let _ = self.packet(buffer);
+            thread::sleep(Duration::from_millis(1));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        // Reset loses the gyro enable. Preserve the other calibration modes and never save DCD.
+        let current = self.calibration(buffer, None)?;
+        if current[1] != 1 {
+            self.calibration(buffer, Some(current))?;
+            if self.calibration(buffer, None)?[1] != 1 {
+                return Err(io::Error::other("BNO085 gyro calibration still disabled"));
+            }
+        }
+        tracing::info!("BNO085 gyro dynamic calibration enabled");
+        for report in [ACCELEROMETER, GYROSCOPE] {
+            self.send(2, &feature_request(report))?;
+        }
+        Ok(())
+    }
+
     fn run(
         &mut self,
         mount: [f64; 4],
         stop: &AtomicBool,
         latest: &Mutex<Sample>,
+        sequence: &mut u64,
     ) -> io::Result<()> {
         self.send(1, &[1])?;
-        thread::sleep(Duration::from_millis(800));
         let mut buffer = [0_u8; 8192];
-        let deadline = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-            let _ = self.packet(&mut buffer);
-            thread::sleep(Duration::from_millis(1));
-        }
-        for report in [ACCELEROMETER, GYROSCOPE] {
-            self.send(2, &feature_request(report))?;
-        }
+        self.configure_after_reset(&mut buffer, stop)?;
         let mut attitude = HostAttitude::new(mount);
         let mut packet_sequence = 0;
-        let mut sequence = 0;
         let clock_start = Instant::now();
+        let mut accel_watch = ReportWatchdog::new(clock_start);
+        let mut gyro_watch = ReportWatchdog::new(clock_start);
         let mut last_error = Instant::now();
         let mut rate_start = Instant::now();
         let mut report_counts = [0_u64; 4];
         while !stop.load(Ordering::Relaxed) {
             match self.packet(&mut buffer) {
+                Ok(Some((1, 1))) if buffer[0] == 1 => {
+                    // Reset complete: discard the previous pose and require a new quiet interval.
+                    *latest.lock().unwrap() = None;
+                    attitude = HostAttitude::new(mount);
+                    tracing::warn!("BNO085 reset detected, reconfiguring");
+                    self.configure_after_reset(&mut buffer, stop)?;
+                    report_counts = [0; 4];
+                    rate_start = Instant::now();
+                    accel_watch = ReportWatchdog::new(rate_start);
+                    gyro_watch = ReportWatchdog::new(rate_start);
+                }
                 Ok(Some((2, length))) => {
                     if let Some((report, interval_us)) = feature_response(&buffer[..length]) {
                         tracing::info!(
@@ -241,19 +377,21 @@ impl Sensor {
                         match report {
                             Report::Accelerometer(accel) => {
                                 report_counts[0] += 1;
+                                accel_watch.observe(now, accel.status);
                                 attitude.observe_accel(accel);
                             }
                             Report::Gyroscope(gyro) => {
                                 report_counts[1] += 1;
+                                gyro_watch.observe(now, gyro.status);
                                 match attitude.observe_gyro(gyro) {
                                     HostUpdate::Ignore => {}
                                     HostUpdate::Unavailable => *latest.lock().unwrap() = None,
                                     HostUpdate::Ready(data, sample_time_us) => {
                                         let age_us = (received_us - sample_time_us).max(0);
                                         let when = now - Duration::from_micros(age_us as u64);
-                                        sequence += 1;
+                                        *sequence += 1;
                                         report_counts[2] += 1;
-                                        *latest.lock().unwrap() = Some((when, data, sequence));
+                                        *latest.lock().unwrap() = Some((when, data, *sequence));
                                     }
                                 }
                             }
@@ -270,7 +408,10 @@ impl Sensor {
                 }
                 _ => {}
             }
-            let elapsed = rate_start.elapsed();
+            let now = Instant::now();
+            gyro_watch.check(now, "gyroscope")?;
+            accel_watch.check(now, "accelerometer")?;
+            let elapsed = now.duration_since(rate_start);
             if elapsed >= RATE_LOG_INTERVAL {
                 let seconds = elapsed.as_secs_f64();
                 tracing::info!(
@@ -296,6 +437,32 @@ impl Sensor {
         }
         Ok(())
     }
+}
+
+fn calibration_request(seq: u8, current: Option<[u8; 5]>) -> [u8; 12] {
+    let mut request = [0; 12];
+    request[..3].copy_from_slice(&[0xf2, seq, 0x07]);
+    if let Some([accel, _, mag, planar, on_table]) = current {
+        request[3..9].copy_from_slice(&[accel, 1, mag, 0, planar, on_table]);
+    } else {
+        request[6] = 1; // Get ME Calibration
+    }
+    request
+}
+
+fn calibration_response(payload: &[u8], seq: u8) -> io::Result<Option<[u8; 5]>> {
+    for response in payload.chunks_exact(16) {
+        if response[0] == 0xf1 && response[2] == 0x07 && response[3] == seq {
+            if response[5] != 0 {
+                return Err(io::Error::other(format!(
+                    "BNO085 ME calibration failed, status {}",
+                    response[5]
+                )));
+            }
+            return Ok(Some(response[6..11].try_into().unwrap()));
+        }
+    }
+    Ok(None)
 }
 
 fn feature_request(report: u8) -> [u8; 17] {
@@ -387,6 +554,82 @@ mod tests {
     }
 
     #[test]
+    fn sustained_zero_accuracy_and_missing_reports_are_distinct() {
+        let start = Instant::now();
+        let mut watch = ReportWatchdog::new(start);
+        let mut now = start;
+        for status in 1..=3 {
+            watch.observe(now, 0);
+            now += REPORT_TIMEOUT - Duration::from_millis(1);
+            watch.observe(now, 0);
+            watch.check(now, "gyroscope").unwrap();
+            watch.observe(now, status);
+            now += Duration::from_millis(10);
+        }
+        watch.observe(now, 0);
+        now += REPORT_TIMEOUT;
+        watch.observe(now, 0);
+        let error = watch.check(now, "gyroscope").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("invalid_gyroscope_status"));
+        let mut accel = ReportWatchdog::new(now);
+        accel.observe(now, 2);
+        let error = accel
+            .check(now + REPORT_TIMEOUT, "accelerometer")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn failed_attempt_clears_pose_and_retries_without_reusing_sequences() {
+        let stop = AtomicBool::new(false);
+        let latest = Mutex::new(None);
+        let mut attempts = 0;
+        read_with_retry(&stop, &latest, |sequence| {
+            attempts += 1;
+            assert!(latest.lock().unwrap().is_none());
+            match attempts {
+                1 => Err(io::Error::from_raw_os_error(libc::ENXIO)),
+                2 => {
+                    assert_eq!(*sequence, 0);
+                    *sequence += 1;
+                    *latest.lock().unwrap() = Some((Instant::now(), ImuData::default(), *sequence));
+                    Err(io::Error::other("lost stream"))
+                }
+                3 => {
+                    assert_eq!(*sequence, 1);
+                    stop.store(true, Ordering::Relaxed);
+                    Ok(())
+                }
+                _ => panic!("unexpected retry after shutdown"),
+            }
+        });
+        assert_eq!(attempts, 3);
+        assert!(latest.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_bus_keeps_worker_alive_but_never_bypasses_startup_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = robotd_params::Imu {
+            bus: dir.path().join("missing-bus"),
+            address: 0x4b,
+            ..Default::default()
+        };
+        let mut imu = Bno085::open(&cfg).unwrap();
+        assert!(matches!(imu.read(), Err(IoError::ImuInitializing(_))));
+        imu.started -= STARTUP_TIMEOUT;
+        assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+        assert!(!imu.ready());
+        assert!(imu.sample_sequence().is_none());
+        cfg.address = 0x42;
+        assert_eq!(
+            Bno085::open(&cfg).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn startup_is_distinct_from_timeout_and_worker_failure() {
         let mut imu = reader(None);
         assert!(matches!(imu.read(), Err(IoError::ImuInitializing(_))));
@@ -416,6 +659,28 @@ mod tests {
         assert!(!imu.ready()); // A publication alone cannot validate the failed control tick.
         *imu.latest.lock().unwrap() = None;
         assert!(matches!(imu.read(), Err(IoError::Bus(_))));
+    }
+
+    #[test]
+    fn gyro_calibration_preserves_the_other_modes_and_checks_reply_identity() {
+        assert_eq!(
+            calibration_request(4, None),
+            [0xf2, 4, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+        );
+        let mut reply = [0xf1, 93, 7, 4, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0];
+        let flags = calibration_response(&reply, 4).unwrap().unwrap();
+        assert_eq!(flags, [0, 0, 1, 1, 1]);
+        assert_eq!(
+            calibration_request(5, Some(flags)),
+            [0xf2, 5, 7, 0, 1, 1, 0, 1, 1, 0, 0, 0]
+        );
+        assert_eq!(calibration_response(&reply, 5).unwrap(), None);
+        assert_eq!(calibration_response(&reply[..15], 4).unwrap(), None);
+        reply[2] = 6;
+        assert_eq!(calibration_response(&reply, 4).unwrap(), None);
+        reply[2] = 7;
+        reply[5] = 4;
+        assert!(calibration_response(&reply, 4).is_err());
     }
 
     #[test]

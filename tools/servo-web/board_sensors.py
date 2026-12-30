@@ -203,14 +203,13 @@ class BoardSensors:
                     payload, offset = packet[1], 0
                     while offset < len(payload):
                         report = payload[offset]
-                        size = {0xFB: 5, 0x08: 12, 0x05: 14, 0x01: 10, 0x02: 10}.get(report)
+                        size = {0xFB: 5, 0xFA: 5, 0x08: 12, 0x05: 14, 0x01: 10, 0x02: 10}.get(report)
                         if size is None:
-                            offset += 1
-                            continue
+                            break  # Unknown report length: never read a payload byte as gyro status.
                         if offset + size > len(payload):
                             break
                         seq = payload[offset + 1]
-                        if report != 0xFB and seen.get(report) != seq:
+                        if report not in (0xFB, 0xFA) and seen.get(report) != seq:
                             seen[report] = seq
                             if report in (0x08, 0x05):
                                 q = [v / 16384 for v in struct.unpack_from("<hhhh", payload, offset + 4)]
@@ -223,7 +222,9 @@ class BoardSensors:
                                 key, scale = ("gyro_dps", 180 / math.pi / 512) if report == 2 else ("accel_g", 1 / 256 / 9.80665)
                                 values[key] = [v * scale for v in struct.unpack_from("<hhh", payload, offset + 4)]
                                 stamps[key] = now
-                                if report == 0x01:
+                                if report == 0x02:
+                                    values["gyro_accuracy"] = payload[offset + 2] & 0x03
+                                else:
                                     accel_count += 1
                         offset += size
                     if "quat" in stamps and "gyro_dps" in stamps:

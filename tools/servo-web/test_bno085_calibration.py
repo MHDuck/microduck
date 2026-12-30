@@ -21,6 +21,7 @@ class FakeBno:
         self.features = 0
         self.sequence = 0
         self.save_status = 4
+        self.gyro_status = 0xFC
 
     def open(self, _path, _mode):
         return 1
@@ -55,7 +56,8 @@ class FakeBno:
             self.sequence = (self.sequence + 1) % 256
             channel = 3
             payload = struct.pack("<BBBBhhhh", 8, self.sequence, 0, 0, 0, 0, 0, 16384)
-            payload += struct.pack("<BBBBhhh", 2, self.sequence, 0, 0, 0, 0, 0)
+            payload += struct.pack("<Bi", 0xFA, 2)
+            payload += struct.pack("<BBBBhhh", 2, self.sequence, self.gyro_status, 0, 0, 0, 0)
             payload += struct.pack("<BBBBhhh", 1, self.sequence, 3, 0, 2511, 0, 0)
         else:
             return bytes(4)
@@ -76,6 +78,13 @@ class BnoCalibrationTests(unittest.TestCase):
                 while not service.get_status()["live"] and time.monotonic() < deadline:
                     time.sleep(0.01)
                 session = service.get_status()["sample_session"]
+                self.assertEqual(service.get_status()["gyro_accuracy"], 0)
+                for level in (1, 2, 3):
+                    chip.gyro_status = 0xFC | level
+                    deadline = time.monotonic() + 1
+                    while service.get_status()["gyro_accuracy"] != level and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(service.get_board_status()["bno085"]["gyro_accuracy"], level)
                 service.enable_accel_calibration(session)
                 self.assertEqual(chip.commands, [
                     b"\xf2\x00\x07\x00\x00\x00\x01" + bytes(5),
