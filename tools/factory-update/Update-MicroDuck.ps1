@@ -28,7 +28,7 @@ try {
     $files = @(
         Get-Item -LiteralPath $installer
         if ($Quick) {
-            Write-Host '精简更新模式'
+            Write-Host '精简更新模式会跳过小智服务。首次安装或升级小智，请使用 Update-MicroDuck.cmd 全量更新。' -ForegroundColor Yellow
             foreach ($name in @('bin/robotd', 'bin/mediad', 'bin/configd', 'systemd/configd.service', 'deploy/robotd.toml',
                 'scripts/keyboard-control.py')) {
                 $path = Join-Path $PSScriptRoot $name
@@ -145,7 +145,9 @@ rm -rf -- "$upload_dir" || echo "Could not remove temporary directory: $upload_d
     if ($status -ne 0) { throw "板端未确认完成（SSH 退出码 $status）。请保留上面的提示和备份路径。" }
 
     Write-Host '[3/3] 更新完成，已恢复原有文件保护。请保留过程日志及板端备份路径。' -ForegroundColor Green
-    if (-not $Quick -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin/voiced'))) {
+    if ($Quick) {
+        Write-Host '本次精简更新未安装或升级小智服务（voiced）。' -ForegroundColor Yellow
+    } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'bin/voiced')) {
         Write-Host '小智服务已通过本机状态检查。请重新连接 App，在「功能 → 小智对话」开启，首次使用按提示绑定设备。'
     }
     exit 0
