@@ -126,6 +126,59 @@ class FactoryTests(unittest.TestCase):
         self.start_patch(patch.object(installer.shutil, 'chown'))
         self.start_patch(patch.object(installer, 'rpc', return_value={'enabled': False, 'state': 'disabled'}))
 
+    def test_restrictive_umask_and_leftover_root_only_voice_directories(self):
+        self.voice_upload()
+        root = installer.VOICE_BIN.parent.parent
+        root.parent.mkdir(parents=True, exist_ok=True)
+        parent_mode = root.parent.stat().st_mode
+        mask = os.umask(0o077)
+        try:
+            installer.apply(self.upload, {})
+            for path in (root, root / 'bin'):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+                installer.shutil.chown.assert_any_call(path, user='root', group='voiced')
+                path.chmod(0o700)
+            installer.VOICE_BIN.unlink()
+            installer.install_voice_only(self.upload / 'bin/voiced', self.upload / 'systemd/voiced.service')
+            for path in (root, root / 'bin'):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(root.parent.stat().st_mode, parent_mode)
+            self.assertEqual(installer.VOICE_CONFIG.stat().st_mode & 0o777, 0o640)
+        finally:
+            os.umask(mask)
+        for flag, path in [('-x', installer.VOICE_BIN), ('-r', installer.VOICE_CONFIG)]:
+            installer.subprocess.run.assert_any_call(
+                ['/usr/bin/test', flag, str(path)], check=True,
+                user='voiced', group='mediad', extra_groups=['voiced', 'audio'])
+        installer.subprocess.run.assert_any_call(
+            ['/usr/bin/test', '-w', str(installer.VOICE_SOCKET)], check=True,
+            user='mediad', group='mediad', extra_groups=[])
+
+    def test_reject_voice_directory_symlink_before_service_stop(self):
+        self.voice_upload()
+        root = installer.VOICE_BIN.parent.parent
+        root.mkdir(parents=True)
+        other = self.root / 'other'
+        other.mkdir(mode=0o700)
+        (root / 'bin').symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected XiaoZhi directory'):
+            installer.apply(self.upload, {})
+        self.assertFalse(any(e[:2] == ('systemctl', 'stop') for e in self.events))
+        self.assertEqual(other.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((other / 'voiced').exists())
+
+    def test_voice_exec_access_failure_rolls_back_without_starting_voice(self):
+        self.voice_upload()
+        def deny_exec(args, **kwargs):
+            if args[:2] == ['/usr/bin/test', '-x']:
+                raise subprocess.CalledProcessError(1, args)
+        installer.subprocess.run.side_effect = deny_exec
+        with self.assertRaisesRegex(RuntimeError, 'access check failed for voiced.*Restored'):
+            installer.apply(self.upload, {})
+        self.assertNotIn(('systemctl', 'start', installer.VOICE), self.events)
+        self.assertFalse(installer.VOICE_BIN.exists())
+        self.assertEqual(self.config.read_text(), 'value = "old"\n')
+
     def test_personal_and_ota_voice_install_only_touch_voice_and_restore_locks(self):
         self.voice_upload()
         unit = self.unit_dir / installer.VOICE

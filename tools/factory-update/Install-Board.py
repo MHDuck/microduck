@@ -145,6 +145,29 @@ def prepare_voice_runtime():
     subprocess.run(['systemd-sysusers', '-'], input='u voiced - "MicroDuck voice" /var/lib/voiced -\n',
                    text=True, check=True)
     subprocess.run(['install', '-d', '-o', 'root', '-g', 'voiced', '-m', '0750', '/var/lib/voiced'], check=True)
+    # The factory uploader uses umask 077. copy_atomic's implicit mkdir would
+    # leave both parents root-only, including after a failed first install.
+    # Restrict traversal to the service group, without changing /opt/robot.
+    dirs = (VOICE_BIN.parent.parent, VOICE_BIN.parent)
+    for directory in dirs:
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise RuntimeError(f'Unexpected XiaoZhi directory: {directory}')
+    for directory in dirs:
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.chown(directory, user='root', group='voiced')
+        directory.chmod(0o750)
+    report(f'XiaoZhi: prepared {dirs[0]} and {dirs[1]} (root:voiced 0750)')
+
+
+def check_voice_access(user, flag, path):
+    # Match voiced.service's credentials. An access check as root misses blocked parents.
+    groups = ['voiced', 'audio'] if user == 'voiced' else []
+    try:
+        subprocess.run(['/usr/bin/test', flag, str(path)], check=True,
+                       user=user, group='mediad', extra_groups=groups)
+    except (KeyError, OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f'XiaoZhi access check failed for {user}: {flag} {path}. '
+                           'Check service accounts and directory permissions.') from error
 
 
 def wait_voice():
@@ -159,6 +182,7 @@ def wait_voice():
             continue
         if status.get('state') != 'disabled' or status.get('enabled') is not False:
             raise RuntimeError('Unexpected voiced startup state')
+        check_voice_access('mediad', '-w', VOICE_SOCKET)
         systemctl('is-active', VOICE)
         systemctl('is-enabled', VOICE)
         report('XiaoZhi ready: voiced active, enabled at boot, voice.chat status=disabled')
@@ -473,6 +497,8 @@ def install_targets(targets, units, *, upload=None, updater=None, release=None, 
             set_immutable(target, True)
         report('[6/7] Starting packaged voice service and restoring previously running services')
         if voice:
+            check_voice_access('voiced', '-x', VOICE_BIN)
+            check_voice_access('voiced', '-r', VOICE_CONFIG)
             if not was_enabled:
                 systemctl('enable', VOICE)
                 voice_enabled = True
